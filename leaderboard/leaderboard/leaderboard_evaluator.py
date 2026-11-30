@@ -20,7 +20,6 @@ from distutils.version import LooseVersion
 import importlib
 import os
 import sys
-import gc
 import pkg_resources
 import sys
 import carla
@@ -408,13 +407,6 @@ class LeaderboardEvaluator(object):
 
             # run
             self._load_and_run_scenario(args, config)
-
-            for obj in gc.get_objects():
-                try:
-                    if torch.is_tensor(obj) or (hasattr(obj, 'data') and torch.is_tensor(obj.data)):
-                        print(type(obj), obj.size())
-                except:
-                    pass
 
             route_indexer.save_state(args.checkpoint)
 
