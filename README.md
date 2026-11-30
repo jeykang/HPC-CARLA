@@ -265,6 +265,8 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
   `21bdb7eaf3aa9fa95219329883d520b3d48e4892`. Historical runs on these maps used the old files.
   [Source annotations](https://github.com/autonomousvision/transfuser/tree/21bdb7eaf3aa9fa95219329883d520b3d48e4892/leaderboard/data/training/scenarios)
   · [License](leaderboard/data/scenarios/TransFuser-LICENSE)
+- **Weather and statistics.** The evaluator now uses the queued preset when setting up the route
+  and its headlights.
 - **Launcher.** The non-persistent ("original") mode and its two scripts were removed.
 
 ---

@@ -145,6 +145,9 @@ class ContinuousManager:
         if weather_list is None:
             weather_list = list(range(21))  # 0-20
         
+        if not weather_list or any(w < 0 or w >= 21 for w in weather_list):
+            raise ValueError("Weather indices must be in the range 0 through 20")
+
         # Filter routes if specific ones requested
         if routes_list is not None:
             filtered_town_routes = {}
