@@ -40,7 +40,7 @@ def _write_checkpoint(dataset_dir, stem, done, total, entry_status, run_summary=
     """A results.json as the leaderboard leaves it after `done` of `total` routes."""
     run_dir = os.path.join(dataset_dir, "tcp", "weather_0", "map_02", stem)
     os.makedirs(run_dir)
-    records = [{"route_id": "RouteScenario_%d" % i, "status": "Completed",
+    records = [{"index": i, "route_id": "RouteScenario_%d" % i, "status": "Completed",
                 "scores": {"score_composed": 100.0, "score_route": 100.0, "score_penalty": 1.0}}
                for i in range(done)]
     with open(os.path.join(run_dir, "results.json"), "w") as f:

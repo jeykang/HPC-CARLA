@@ -1,10 +1,10 @@
-import json
 try:
     import simplejson as json
 except ImportError:
     import json
-import requests
-import os.path
+import os
+import stat
+import uuid
 
 
 def autodetect_proxy():
@@ -24,6 +24,7 @@ def autodetect_proxy():
 def fetch_dict(endpoint):
     data = None
     if endpoint.startswith(('http:', 'https:', 'ftp:')):
+        import requests
         proxies = autodetect_proxy()
 
         if proxies:
@@ -66,6 +67,7 @@ def create_default_json_msg():
 
 def save_dict(endpoint, data):
     if endpoint.startswith(('http:', 'https:', 'ftp:')):
+        import requests
         proxies = autodetect_proxy()
 
         if proxies:
@@ -73,5 +75,16 @@ def save_dict(endpoint, data):
         else:
             _ = requests.patch(url=endpoint, headers={'content-type':'application/json'}, data=json.dumps(data, indent=4, sort_keys=True))
     else:
-        with open(endpoint, 'w') as fd:
-            json.dump(data, fd, indent=4, sort_keys=True)
+        directory = os.path.dirname(os.path.abspath(endpoint))
+        tmp = os.path.join(directory, '.checkpoint-' + uuid.uuid4().hex + '.tmp')
+        with open(tmp, 'x') as fd:
+            try:
+                if os.path.exists(endpoint):
+                    os.fchmod(fd.fileno(), stat.S_IMODE(os.stat(endpoint).st_mode))
+                json.dump(data, fd, indent=4, sort_keys=True)
+                fd.flush()
+                os.fsync(fd.fileno())
+                os.replace(tmp, endpoint)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)

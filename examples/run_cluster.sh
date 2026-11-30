@@ -66,22 +66,48 @@ _routes() {   # emit the route-file basenames for ROUTES_KIND (empty => all)
 case "${1:-help}" in
   setup)
     echo "== prerequisite check for '$CLUSTER_NAME' =="
-    command -v singularity >/dev/null 2>&1 || command -v apptainer >/dev/null 2>&1 \
-      && echo "  [ok] singularity/apptainer found" || echo "  [MISSING] singularity/apptainer"
-    command -v squeue >/dev/null 2>&1 && echo "  [ok] SLURM (squeue) found" || echo "  [MISSING] SLURM"
-    if [ -f "$CARLA_SIF" ]; then echo "  [ok] CARLA image: $CARLA_SIF"
-    else echo "  [MISSING] CARLA image at $CARLA_SIF — build it: singularity build carla_official.sif carla_official_u2004.def"; fi
-    echo "  -- agent weights (fetched from public sources if absent) --"
-    for ag in "${AGENTS[@]}"; do
-      w=$(ls leaderboard/team_code/"$ag"/*.pth leaderboard/team_code/"$ag"/*.ckpt \
-             leaderboard/team_code/"$ag"/weights/* 2>/dev/null | head -1)
-      if [ -n "$w" ]; then echo "    [ok]   $ag ($(basename "$w"))"
-      elif [ -x leaderboard/team_code/"$ag"/fetch_weights.sh ]; then
-        echo "    [fetch] $ag: running fetch_weights.sh"; bash leaderboard/team_code/"$ag"/fetch_weights.sh || echo "      (fetch failed — see script)"
-      else echo "    [??]   $ag: no weights and no fetch_weights.sh"; fi
+    missing=0
+    for executable in singularity sbatch; do
+      if command -v "$executable" >/dev/null; then echo "  [ok] $executable"
+      else echo "  [MISSING] $executable"; missing=1; fi
     done
-    echo "  -- validating agent pipeline configs --"
+    if [ -f "$CARLA_SIF" ]; then echo "  [ok] CARLA image: $CARLA_SIF"
+    else echo "  [MISSING] CARLA image at $CARLA_SIF"; missing=1; fi
+    echo "  -- agent weights (fetched from public sources if absent) --"
+    check_weights() {
+      python3 - "$1" <<'PYWEIGHTS'
+import sys
+from pathlib import Path
+import yaml
+
+agent = sys.argv[1]
+config = yaml.safe_load(Path(f"leaderboard/team_code/configs/{agent}.yaml").read_text())
+missing = []
+for step in config["pipeline"]:
+    for key, value in step.get("args", {}).items():
+        if key in ("checkpoint_path", "encoder_checkpoint", "decoder_checkpoint", "bev_checkpoint_path"):
+            path = Path(value)
+            if path.parts[:2] == ("/", "workspace"):
+                path = Path(*path.parts[2:])
+            if not path.is_file():
+                missing.append(str(path))
+for path in missing:
+    print("    [MISSING]", path)
+sys.exit(bool(missing))
+PYWEIGHTS
+    }
+    for ag in "${AGENTS[@]}"; do
+      if check_weights "$ag"; then
+        echo "    [ok] $ag"
+      elif [ -f "leaderboard/team_code/$ag/fetch_weights.sh" ]; then
+        echo "    [fetch] $ag"
+        if ! bash "leaderboard/team_code/$ag/fetch_weights.sh" || ! check_weights "$ag"; then missing=1; fi
+      else
+        missing=1
+      fi
+    done
     python3 continuous_cli.py validate-config --all
+    if ((missing)); then exit 1; fi
     echo "== setup check done. Next: ./examples/run_cluster.sh smoke =="
     ;;
 

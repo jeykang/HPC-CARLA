@@ -94,7 +94,15 @@ separately; for a job that ran more than once, its rows carry the status of the 
 If an allocation ends while jobs are running, the next `start` puts those jobs back in the queue.
 The exception is a job whose `results.json` shows that its whole route file had already been
 evaluated, which is recorded as completed. A requeued job starts its route file from the first
-route again and replaces its job directory.
+route again. Each attempt writes a fresh job directory. When the worker finds previous output,
+it moves the directory intact under `DATASET_DIR/.previous_attempts/` before starting the evaluator.
+A worker holds an exclusive file lock through evaluation, so another allocation can reclaim only
+abandoned attempts. Finish any allocation running the older worker before upgrading a shared queue.
+
+The harvester reads each attempt's seed from its manifest or queue entry. Older results without a
+recorded seed have a blank CSV field. The CSV also includes `route_geometry_id`, a hash of the town
+and ordered XYZ waypoints. The difficulty model comparison holds a geometry in one fold across
+route IDs, agents, weather conditions, and repeats.
 
 ### Scheduling — job-first, hardest-first, coverage-aware
 `manage_continuous.py` sorts pending jobs by
@@ -113,6 +121,7 @@ route again and replaces its job directory.
   `COVERAGE_QUOTA=0` restores the original sort exactly.
 
 ### Difficulty and per-model sensitivity
+Queue creation and additions precompute the route and scenario terms once per distinct route file.
 Each job gets a scalar difficulty (route geometry + scenario density + weather) used for scheduling
 and pruning. But a *single scalar* washes out against performance because different architectures
 fail on different axes. So difficulty is also analysed as a **vector**:
@@ -260,6 +269,17 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
 - **Interrupted jobs.** With data collection on, `reclaim` used to record an interrupted job as
   completed once one of its routes had finished. It now requeues the job unless the whole route
   file was evaluated.
+- **Town07 and Town10HD.** The previous files contained Town02 triggers. The replacements combine
+  the seven town-specific scenario definitions from TransFuser at revision
+  `21bdb7eaf3aa9fa95219329883d520b3d48e4892`. Historical runs on these maps used the old files.
+  [Source annotations](https://github.com/autonomousvision/transfuser/tree/21bdb7eaf3aa9fa95219329883d520b3d48e4892/leaderboard/data/training/scenarios)
+  · [License](leaderboard/data/scenarios/TransFuser-LICENSE)
+- **Weather and statistics.** The evaluator now uses the queued preset when setting up the route
+  and its headlights. Agent tick errors produce a route record. Global infraction rates divide
+  total events by total driven kilometres. Archived scores retain the calculation used at collection.
+- **Sensor recovery.** If the final shard write fails, the evaluator exits with an error and logs
+  the node-local staging path containing the frames. Recover those frames while that node and
+  staging volume are available.
 - **Launcher.** The non-persistent ("original") mode and its two scripts were removed.
 
 ---

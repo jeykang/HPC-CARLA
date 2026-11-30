@@ -41,6 +41,7 @@ import re
 import json
 import shutil
 import tarfile
+import uuid
 
 _SHARD_RE = re.compile(r"^shard_(\d+)\.tar(\.gz)?$")
 
@@ -104,7 +105,7 @@ class SensorStager:
             self._roll()
 
     # -- roll everything staged so far into one tar on /scratch -------------
-    def _roll(self):
+    def _roll(self, final=False):
         files = []
         for root, _dirs, names in os.walk(self.stage):
             for name in names:
@@ -127,6 +128,8 @@ class SensorStager:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+            if final:
+                raise
             return
         for f in files:
             try:
@@ -142,7 +145,16 @@ class SensorStager:
     def finalize(self):
         if not self.enabled:
             return
-        self._roll()
+        # Move the stage out of the worker's disposable staging path first.
+        # A failed final flush then survives both worker and next-route cleanup.
+        recovery = os.path.join(os.path.dirname(self.stage), 'final-' + uuid.uuid4().hex)
+        os.rename(self.stage, recovery)
+        self.stage = recovery
+        try:
+            self._roll(final=True)
+        except OSError:
+            self._log("[stager] final flush failed; recover staged frames from " + recovery)
+            raise
         manifest_path = os.path.join(self.final_dir, "shard_manifest.json")
         # Earlier routes of this job already indexed their shards here; extend
         # that index (dropping entries whose shard is gone) rather than replace it.
@@ -164,11 +176,14 @@ class SensorStager:
             "total_ticks": prior_ticks + self._tick,
             "shards": shards,
         }
+        tmp = manifest_path + ".tmp"
         try:
-            with open(manifest_path, "w") as f:
+            with open(tmp, "w") as f:
                 json.dump(manifest, f, indent=2)
+            os.replace(tmp, manifest_path)
         except OSError as exc:
             self._log("[stager] manifest write failed: %s" % exc)
+            raise
         shutil.rmtree(self.stage, ignore_errors=True)
         self.enabled = False
         return manifest

@@ -9,6 +9,7 @@ Module used to parse all the route and scenario configuration parameters.
 from collections import OrderedDict
 import json
 import math
+import os
 import xml.etree.ElementTree as ET
 
 import carla
@@ -19,23 +20,34 @@ from srunner.scenarioconfigs.route_scenario_configuration import RouteScenarioCo
 TRIGGER_THRESHOLD = 2.0  # Threshold to say if a trigger position is new or repeated, works for matching positions
 TRIGGER_ANGLE_THRESHOLD = 10  # Threshold to say if two angles can be considering matching when matching transforms.
 
-# for loading predefined weathers while parsing routes
-WEATHERS = {
-        '1': carla.WeatherParameters.ClearNoon,
-        '2': carla.WeatherParameters.ClearSunset,
-        '3': carla.WeatherParameters.CloudyNoon,
-        '4': carla.WeatherParameters.CloudySunset,
-        '5': carla.WeatherParameters.WetNoon,
-        '6': carla.WeatherParameters.WetSunset,
-        '7': carla.WeatherParameters.MidRainyNoon,
-        '8': carla.WeatherParameters.MidRainSunset,
-        '9': carla.WeatherParameters.WetCloudyNoon,
-        '10': carla.WeatherParameters.WetCloudySunset,
-        '11': carla.WeatherParameters.HardRainNoon,
-        '12': carla.WeatherParameters.HardRainSunset,
-        '13': carla.WeatherParameters.SoftRainNoon,
-        '14': carla.WeatherParameters.SoftRainSunset,
+# Weather presets — mirrors auto_pilot.py WEATHERS / WEATHERS_IDS exactly.
+# Index 0–13 match leaderboard training splits; 14–20 are night variants.
+_WEATHERS = {
+    "ClearNoon":       carla.WeatherParameters.ClearNoon,
+    "ClearSunset":     carla.WeatherParameters.ClearSunset,
+    "CloudyNoon":      carla.WeatherParameters.CloudyNoon,
+    "CloudySunset":    carla.WeatherParameters.CloudySunset,
+    "WetNoon":         carla.WeatherParameters.WetNoon,
+    "WetSunset":       carla.WeatherParameters.WetSunset,
+    "MidRainyNoon":    carla.WeatherParameters.MidRainyNoon,
+    "MidRainSunset":   carla.WeatherParameters.MidRainSunset,
+    "WetCloudyNoon":   carla.WeatherParameters.WetCloudyNoon,
+    "WetCloudySunset": carla.WeatherParameters.WetCloudySunset,
+    "HardRainNoon":    carla.WeatherParameters.HardRainNoon,
+    "HardRainSunset":  carla.WeatherParameters.HardRainSunset,
+    "SoftRainNoon":    carla.WeatherParameters.SoftRainNoon,
+    "SoftRainSunset":  carla.WeatherParameters.SoftRainSunset,
+    "ClearNight":      carla.WeatherParameters(5.0,   0.0,  0.0,  10.0, -1.0, -90.0, 60.0, 75.0,  1.0,   0.0),
+    "CloudyNight":     carla.WeatherParameters(60.0,  0.0,  0.0,  10.0, -1.0, -90.0, 60.0, 0.75,  0.1,   0.0),
+    "WetNight":        carla.WeatherParameters(5.0,   0.0, 50.0,  10.0, -1.0, -90.0, 60.0, 75.0,  1.0,  60.0),
+    "WetCloudyNight":  carla.WeatherParameters(60.0,  0.0, 50.0,  10.0, -1.0, -90.0, 60.0, 0.75,  0.1,  60.0),
+    "SoftRainNight":   carla.WeatherParameters(60.0, 30.0, 50.0,  30.0, -1.0, -90.0, 60.0, 0.75,  0.1,  60.0),
+    "MidRainyNight":   carla.WeatherParameters(80.0, 60.0, 60.0,  60.0, -1.0, -90.0, 60.0, 0.75,  0.1,  80.0),
+    "HardRainNight":   carla.WeatherParameters(100.0,100.0, 90.0, 100.0, -1.0, -90.0,100.0, 0.75,  0.1, 100.0),
 }
+_WEATHER_IDS = list(_WEATHERS)
+
+WEATHERS = {str(i + 1): _WEATHERS[name] for i, name in enumerate(_WEATHER_IDS[:14])}
 
 
 class RouteParser(object):
@@ -81,7 +93,7 @@ class RouteParser(object):
             new_config = RouteScenarioConfiguration()
             new_config.town = route.attrib['town']
             new_config.name = "RouteScenario_{}".format(route_id)
-            new_config.weather = RouteParser.parse_weather(route) # default: parse_weather(route)
+            new_config.weather = RouteParser.parse_weather(route)
             new_config.scenario_file = scenario_file
 
             waypoint_list = []  # the list of waypoints that can be found on this route
@@ -102,6 +114,14 @@ class RouteParser(object):
         Returns a carla.WeatherParameters with the corresponding weather for that route. If the route
         has no weather attribute, the default one is triggered.
         """
+
+        index = next((os.environ[key] for key in ('WEATHER_INDEX', 'WEATHER', 'WEATHERS')
+                      if os.environ.get(key, '').strip()), None)
+        if index is not None:
+            idx = int(index)
+            if not 0 <= idx < len(_WEATHER_IDS):
+                raise ValueError("Weather index out of range: {}".format(idx))
+            return _WEATHERS[_WEATHER_IDS[idx]]
 
         route_weather = route.find("weather")
 
@@ -310,6 +330,9 @@ class RouteParser(object):
         # Keep track of the trigger ids being added
         latest_trigger_id = 0
 
+        if world_annotations and route_name not in world_annotations:
+            raise ValueError("No scenario annotations for {} (found {})".format(
+                route_name, ", ".join(world_annotations)))
         for town_name in world_annotations.keys():
             if town_name != route_name:
                 continue

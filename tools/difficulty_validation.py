@@ -22,33 +22,17 @@ Usage:
                                          [--routes-dir DIR] [--scenarios-dir DIR]
                                          [--outdir paper_artifacts] [--no-write]
 
-# =============================================================================
-# FIDELITY NOTE — the difficulty model below is REPLICATED VERBATIM from
-# manage_continuous.py::ContinuousManager.run_next_job (nested functions).
-# It MUST be kept in sync with the scheduler; if the scheduler's scoring
-# changes, this file silently goes stale and the paper number is wrong.
-# Replicated (line numbers as of this writing):
-#   * _route_difficulty      manage_continuous.py ~ lines 997-1042
-#   * _WEATHER_DIFF (21 elt) manage_continuous.py ~ lines 1044-1072
-#   * _scenario_difficulty   manage_continuous.py ~ lines 1074-1164
-#   * _job_difficulty        manage_continuous.py ~ lines 1166-1171
-#   * routes_dir/scenarios_dir  manage_continuous.py __init__ ~ lines 43-44
-# RECOMMENDED REFACTOR: extract the four functions above into a shared module
-# (e.g. difficulty_model.py) and import it from BOTH the scheduler and this
-# tool, so there is a single source of truth instead of a copy that can drift.
-# =============================================================================
 """
 import argparse
 import csv
 import json
 import math
 import os
-import re
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from route_difficulty import DifficultyModel, _WEATHER_DIFF
 from classify_outcomes import is_driving_outcome  # noqa: E402
 
 # ---- optional acceleration / stats / plotting (ALL guarded) -----------------
@@ -73,195 +57,7 @@ except Exception:
     HAVE_MPL = False
 
 
-# =============================================================================
-# Difficulty model — REPLICATED from manage_continuous.py (see FIDELITY NOTE).
-# The scheduler defines these as nested functions of run_next_job with
-# per-process memo caches (_cache / _town_cache). We keep the exact arithmetic
-# and the memoisation, wrapped in a small class holding routes_dir/scenarios_dir
-# to mirror `self.routes_dir` / `self.scenarios_dir`.
-# =============================================================================
 
-# manage_continuous.py ~ lines 1050-1072 (copied verbatim, indices unchanged).
-# Weather difficulty table indexed by the job's integer `weather` value:
-# [ClearNoon, ClearSunset, CloudyNoon, CloudySunset, WetNoon, WetSunset,
-#  MidRainyNoon, MidRainSunset, WetCloudyNoon, WetCloudySunset,
-#  HardRainNoon, HardRainSunset, SoftRainNoon, SoftRainSunset,
-#  ClearNight, CloudyNight, WetNight, WetCloudyNight,
-#  SoftRainNight, MidRainyNight, HardRainNight]
-_WEATHER_DIFF = [
-    0.0,  # 0  ClearNoon        — baseline, full visibility
-    0.5,  # 1  ClearSunset      — low sun, mild glare
-    0.5,  # 2  CloudyNoon
-    1.0,  # 3  CloudySunset
-    1.5,  # 4  WetNoon          — slippery road surface
-    2.0,  # 5  WetSunset
-    2.5,  # 6  MidRainyNoon     — rain + reduced visibility
-    3.0,  # 7  MidRainSunset
-    1.5,  # 8  WetCloudyNoon
-    2.0,  # 9  WetCloudySunset
-    3.5,  # 10 HardRainNoon     — heavy rain, low visibility
-    4.0,  # 11 HardRainSunset
-    2.0,  # 12 SoftRainNoon
-    2.5,  # 13 SoftRainSunset
-    3.0,  # 14 ClearNight       — darkness, perception-heavy
-    3.5,  # 15 CloudyNight
-    4.0,  # 16 WetNight
-    4.5,  # 17 WetCloudyNight
-    4.5,  # 18 SoftRainNight
-    5.0,  # 19 MidRainyNight
-    5.5,  # 20 HardRainNight    — worst case
-]
-
-
-class DifficultyModel:
-    """Mirror of the scheduler's difficulty functions (agent-independent)."""
-
-    def __init__(self, routes_dir, scenarios_dir):
-        self.routes_dir = Path(routes_dir)
-        self.scenarios_dir = Path(scenarios_dir)
-        self._route_cache = {}
-        self._scen_cache = {}
-        self._town_cache = {}
-
-    # ---- manage_continuous.py ~ lines 997-1042 -----------------------------
-    def route_difficulty(self, route_name):
-        """Parse route XML -> mean per-route geometric difficulty score.
-
-        Score = sharp_turns*2 + path_length_m/500 + total_heading_change_deg/180
-        (memoised — each XML parsed at most once per process).
-        """
-        if route_name in self._route_cache:
-            return self._route_cache[route_name]
-        xml_path = self.routes_dir / route_name
-        try:
-            root = ET.parse(str(xml_path)).getroot()
-            route_scores = []
-            for route_el in root.findall('route'):
-                wps = route_el.findall('waypoint')
-                if len(wps) < 2:
-                    route_scores.append(0.0)
-                    continue
-                xs = [float(w.get('x', 0.0)) for w in wps]
-                ys = [float(w.get('y', 0.0)) for w in wps]
-                yaws = [float(w.get('yaw', 0.0)) % 360 for w in wps]
-
-                path_len = sum(
-                    math.hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i])
-                    for i in range(len(xs) - 1)
-                )
-                heading_deltas = []
-                for i in range(1, len(yaws)):
-                    d = abs(yaws[i] - yaws[i - 1])
-                    if d > 180:
-                        d = 360 - d
-                    heading_deltas.append(d)
-                total_heading = sum(heading_deltas)
-                sharp_turns = sum(1 for d in heading_deltas if d > 45)
-
-                route_scores.append(sharp_turns * 2.0 + path_len / 500.0 + total_heading / 180.0)
-
-            score = sum(route_scores) / len(route_scores) if route_scores else 0.0
-        except Exception:
-            score = 0.0
-        self._route_cache[route_name] = score
-        return score
-
-    # ---- manage_continuous.py ~ lines 1074-1164 ----------------------------
-    def scenario_difficulty(self, route_name):
-        """Count adversarial trigger locations within 25 m of the route,
-        weighted by mean scenario-type hazard weight. (memoised)."""
-        if route_name in self._scen_cache:
-            return self._scen_cache[route_name]
-
-        m = re.search(r'town(\d+)', route_name, re.IGNORECASE)
-        if not m:
-            self._scen_cache[route_name] = 0.0
-            return 0.0
-
-        town_tag = f"town{m.group(1).zfill(2)}"
-
-        if town_tag not in self._town_cache:
-            TYPE_WEIGHT = {
-                'Scenario1':  1.0,
-                'Scenario3':  3.0,
-                'Scenario4':  2.0,
-                'Scenario7':  2.5,
-                'Scenario8':  3.5,
-                'Scenario9':  4.5,
-                'Scenario10': 2.0,
-            }
-            try:
-                spath = self.scenarios_dir / f"{town_tag}_all_scenarios.json"
-                with open(str(spath)) as _f:
-                    sdata = json.load(_f)
-                town_key = list(sdata['available_scenarios'][0].keys())[0]
-                slist = sdata['available_scenarios'][0][town_key]
-
-                # Unique positions (all types share the same set — verified).
-                evt_pos = list({
-                    (round(ev['transform']['x'], 1), round(ev['transform']['y'], 1))
-                    for ev in slist[0]['available_event_configurations']
-                })
-
-                ws = [TYPE_WEIGHT.get(s['scenario_type'], 2.0) for s in slist]
-                mean_w = sum(ws) / len(ws) if ws else 2.0
-                self._town_cache[town_tag] = (evt_pos, mean_w)
-            except Exception:
-                self._town_cache[town_tag] = ([], 2.0)
-
-        evt_pos, mean_w = self._town_cache[town_tag]
-        if not evt_pos:
-            self._scen_cache[route_name] = 0.0
-            return 0.0
-
-        RADIUS = 25.0   # metres — distance from waypoint to trigger location
-        SCALE = 0.25    # per hit-cell contribution
-
-        try:
-            root = ET.parse(str(self.routes_dir / route_name)).getroot()
-            route_scores = []
-            for route_el in root.findall('route'):
-                wps = [
-                    (float(w.get('x', 0.0)), float(w.get('y', 0.0)))
-                    for w in route_el.findall('waypoint')
-                ]
-                hit_cells = set()
-                for ex, ey in evt_pos:
-                    for wx, wy in wps:
-                        if math.hypot(wx - ex, wy - ey) <= RADIUS:
-                            hit_cells.add((int(ex // 20), int(ey // 20)))
-                            break   # one waypoint match is enough per event
-                route_scores.append(len(hit_cells) * mean_w * SCALE)
-            score = sum(route_scores) / len(route_scores) if route_scores else 0.0
-        except Exception:
-            score = 0.0
-
-        self._scen_cache[route_name] = score
-        return score
-
-    # ---- manage_continuous.py ~ lines 1166-1171 ----------------------------
-    def weather_difficulty(self, weather):
-        weather_idx = int(weather)
-        return _WEATHER_DIFF[weather_idx] if weather_idx < len(_WEATHER_DIFF) else 2.5
-
-    def job_difficulty(self, job):
-        """_job_difficulty(job) = route + scenario + weather (verbatim)."""
-        route = job.get('route', '')
-        route_score = self.route_difficulty(route) + self.scenario_difficulty(route)
-        weather_score = self.weather_difficulty(job.get('weather', 0))
-        return route_score + weather_score
-
-    def components(self, job):
-        """Return the three difficulty components separately, for the breakdown."""
-        route = job.get('route', '')
-        return {
-            "route": self.route_difficulty(route),
-            "scenario": self.scenario_difficulty(route),
-            "weather": self.weather_difficulty(job.get('weather', 0)),
-        }
-
-
-# =============================================================================
 # Data loading — union completed_jobs.json + completed jobs in job_queue.json,
 # deduped by job id (both files carry the same completed records today).
 # =============================================================================

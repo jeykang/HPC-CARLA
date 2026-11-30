@@ -13,8 +13,7 @@ the ordinal into axes is the prerequisite for a per-model sensitivity fit
 
 Sources for the raw physical parameters:
   * Presets 14-20 (the *Night* variants): exact constructor args vendored in
-    leaderboard/team_code/consolidated_agent.py:65-71 (that is the table the run
-    actually applies via world.set_weather(_WEATHERS[_WEATHER_IDS[idx]])).
+    leaderboard/leaderboard/utils/route_parser.py, used when building the route config.
   * Presets 0-13 (Noon/Sunset built-ins): CARLA 0.9.10 `carla.WeatherParameters`
     documented presets. Absolute day magnitudes are approximate but the per-axis
     *ordering* is exact; every axis is min-max normalised below, and the current

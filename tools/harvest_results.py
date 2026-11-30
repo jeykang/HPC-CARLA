@@ -37,9 +37,9 @@ We enumerate the expected paths from the job records (NOT by walking the huge
     failed job that ``retry`` reset to ``pending`` still has its per-route data
     on disk, and only the archive remembers that it ran.
 
-Each job is labelled with the status of its LATEST finished attempt, because a
-retry replaces the job directory: the results.json on disk belongs to that
-attempt, not to an earlier one.
+Rows carry the status of the latest finished attempt. A retry archives the previous
+directory and starts a fresh one. For jobs with attempt IDs the harvester also
+checks that the active directory's manifest matches the selected job.
 
 RESULTS.JSON FORMAT (confirmed against real files on 2026-07-07)
 ---------------------------------------------------------------
@@ -86,6 +86,7 @@ from pathlib import Path
 # so illumination can be analysed apart from precipitation/fog downstream.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
+from route_geometry import geometry_ids
 
 
 # =============================================================================
@@ -199,7 +200,7 @@ WEATHER_AXIS_COLUMNS = ["weather_name", "time_of_day", "sun_altitude",
 FIELDS = [
     "agent", "route_file", "town", "weather",
 ] + WEATHER_AXIS_COLUMNS + [
-    "route_id",
+    "route_id", "route_geometry_id",
     "score_composed", "score_route", "score_penalty", "status",
 ] + [col for _, col in INFRACTION_COLUMNS] + [
     "route_length", "job_status", "job_id", "seed",
@@ -266,9 +267,8 @@ def rows_from_checkpoint(data, job):
             "route_length": _num(meta.get("route_length")),
             "job_status": job.get("status"),
             "job_id": job.get("id"),
-            # Per-job seed if present (P2 repeat-variance jobs), else the campaign
-            # RUN_SEED default (2000) — lets the paper split pre/post-P2 evals (§E).
-            "seed": job.get("seed", 2000),
+            # harvest() also checks the manifest from this attempt.
+            "seed": job.get("effective_seed", job.get("seed")),
         }
         for key, col in INFRACTION_COLUMNS:
             row[col] = _infraction_count(infr.get(key))
@@ -287,11 +287,12 @@ class Counters:
         self.files_missing = 0        # path does not exist
         self.files_corrupt = 0        # unreadable / bad JSON / no _checkpoint
         self.files_empty = 0          # valid but zero records
+        self.attempt_mismatches = 0  # job references to another attempt
         self.records_seen = 0         # records before dedupe
         self.dupes_dropped = 0        # records dropped by resume dedupe
 
 
-def harvest(jobs, dataset_dir):
+def harvest(jobs, dataset_dir, routes_dir=None):
     """Harvest per-route rows from every finished job's results.json.
 
     Dedupe key: (agent, weather, town, route_file, route_id, repeat). When the
@@ -303,11 +304,12 @@ def harvest(jobs, dataset_dir):
 
     Returns (rows, counters).
     """
+    routes_dir = Path(routes_dir or Path(__file__).resolve().parents[1] / "leaderboard/data/training_routes")
     counters = Counters()
     counters.jobs_finished = len(jobs)
 
     # Parse each unique path once (several jobs can map to one condition/path).
-    parse_cache = {}   # abs path -> (rows, progress_done, n_records) | None(corrupt/missing)
+    parse_cache = {}   # abs path -> (rows, progress_done, n_records, manifest) | None(corrupt/missing)
 
     by_key = {}        # dedupe key -> {"progress": int, "nrec": int, "row": row}
 
@@ -326,7 +328,12 @@ def harvest(jobs, dataset_dir):
         # Re-extract rows with THIS job's status/id (the file content is shared,
         # but job_status/job_id are per-job — matters when a path is referenced
         # by more than one finished job).
-        data_rows, progress_done, n_rec = parsed
+        data_rows, progress_done, n_rec, manifest = parsed
+        if manifest.get("attempt_id") != job.get("attempt_id"):
+            counters.attempt_mismatches += 1
+            continue
+        seed = manifest.get("seed", job.get("effective_seed", job.get("seed")))
+        geometries = geometry_ids(routes_dir / job["route"])
         for base in data_rows:
             counters.records_seen += 1
             row = dict(base)
@@ -336,7 +343,8 @@ def harvest(jobs, dataset_dir):
             row["weather"] = job.get("weather", row["weather"])
             row["job_status"] = job.get("status")
             row["job_id"] = job.get("id")
-            row["seed"] = job.get("seed", 2000)
+            row["seed"] = seed
+            row["route_geometry_id"] = geometries.get(row["route_id"])
             row.update(_weather_cols(row["weather"]))
 
             key = (row["agent"], str(row["weather"]), str(row["town"]),
@@ -372,7 +380,7 @@ def _route_id_sort(rid):
 
 
 def _parse_file(abspath, counters):
-    """Parse one results.json. Returns (rows, progress_done, n_records) or None."""
+    """Parse one results.json. Returns (rows, progress_done, n_records, manifest) or None."""
     if not os.path.isfile(abspath):
         counters.files_missing += 1
         return None
@@ -401,7 +409,12 @@ def _parse_file(abspath, counters):
             progress_done = n_rec
     else:
         progress_done = n_rec
-    return rows, progress_done, n_rec
+    try:
+        with open(Path(abspath).with_name("manifest.json")) as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        manifest = {}
+    return rows, progress_done, n_rec, manifest if isinstance(manifest, dict) else {}
 
 
 # =============================================================================
@@ -447,9 +460,13 @@ def print_summary(rows, counters, out_paths):
     print(f"  missing (never ran / no checkpoint)       : {counters.files_missing}")
     print(f"  corrupt / no _checkpoint                  : {counters.files_corrupt}")
     print(f"  empty (0 records)                         : {counters.files_empty}")
+    print(f"Job references to a different attempt       : {counters.attempt_mismatches}")
     print(f"Records seen (pre-dedupe)                   : {counters.records_seen}")
     print(f"Duplicate route-evals dropped (resumes)     : {counters.dupes_dropped}")
     print("-" * 74)
+    known = {row["route_geometry_id"] for row in rows if row.get("route_geometry_id")}
+    unmatched = sum(not row.get("route_geometry_id") for row in rows)
+    print(f"Distinct route geometries                  : {len(known)} ({unmatched} unmatched rows)")
     print(f"TOTAL ROUTE-EVALS HARVESTED                 : {total}")
     print("=" * 74)
 
@@ -515,10 +532,11 @@ def main(argv):
                     help="output dir for per_route_results.csv/.json (default: paper_artifacts)")
     ap.add_argument("--dataset-dir", default="dataset",
                     help="dataset root where results.json live (default: dataset)")
+    ap.add_argument("--routes-dir", help="route XML directory for this campaign")
     args = ap.parse_args(argv)
 
     jobs = load_finished_jobs(args.queue)
-    rows, counters = harvest(jobs, args.dataset_dir)
+    rows, counters = harvest(jobs, args.dataset_dir, args.routes_dir)
     out_paths = write_outputs(rows, args.out_dir)
     print_summary(rows, counters, out_paths)
     return 0

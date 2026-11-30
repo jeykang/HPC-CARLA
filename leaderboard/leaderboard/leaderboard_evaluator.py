@@ -20,7 +20,6 @@ from distutils.version import LooseVersion
 import importlib
 import os
 import sys
-import gc
 import pkg_resources
 import sys
 import carla
@@ -157,8 +156,9 @@ class LeaderboardEvaluator(object):
             self._agent_watchdog.stop()
 
         if hasattr(self, 'agent_instance') and self.agent_instance:
-            self.agent_instance.destroy()
+            agent = self.agent_instance
             self.agent_instance = None
+            agent.destroy()
 
         if hasattr(self, 'statistics_manager') and self.statistics_manager:
             self.statistics_manager.scenario = None
@@ -347,30 +347,25 @@ class LeaderboardEvaluator(object):
 
         print("\033[1m> Running the route\033[0m")
 
-        # Run the scenario
-        # try:
-        self.manager.run_scenario()
-
-        # except AgentError as e:
-        #     # The agent has failed -> stop the route
-        #     print("\n\033[91mStopping the route, the agent has crashed:")
-        #     print("> {}\033[0m\n".format(e))
-        #     traceback.print_exc()
-
-        #     crash_message = "Agent crashed"
-
-        # except Exception as e:
-        #     print("\n\033[91mError during the simulation:")
-        #     print("> {}\033[0m\n".format(e))
-        #     traceback.print_exc()
-
-        #     crash_message = "Simulation crashed"
-        #     entry_status = "Crashed"
+        try:
+            self.manager.run_scenario()
+        except AgentError:
+            traceback.print_exc()
+            crash_message = "Agent crashed"
+        except Exception:
+            traceback.print_exc()
+            crash_message = "Simulation crashed"
+            entry_status = "Crashed"
 
         # Stop the scenario
         try:
             print("\033[1m> Stopping the route\033[0m")
-            self.manager.stop_scenario()
+            try:
+                self.manager.stop_scenario()
+            except Exception:
+                traceback.print_exc()
+                crash_message = crash_message or "Simulation crashed"
+                entry_status = "Crashed"
             self._register_statistics(config, args.checkpoint, entry_status, crash_message)
 
             if args.record:
@@ -388,7 +383,7 @@ class LeaderboardEvaluator(object):
 
             crash_message = "Simulation crashed"
 
-        if crash_message == "Simulation crashed":
+        if entry_status == "Crashed" or crash_message == "Simulation crashed":
             sys.exit(-1)
 
     def run(self, args):
@@ -413,13 +408,6 @@ class LeaderboardEvaluator(object):
 
             # run
             self._load_and_run_scenario(args, config)
-
-            for obj in gc.get_objects():
-                try:
-                    if torch.is_tensor(obj) or (hasattr(obj, 'data') and torch.is_tensor(obj.data)):
-                        print(type(obj), obj.size())
-                except:
-                    pass
 
             route_indexer.save_state(args.checkpoint)
 

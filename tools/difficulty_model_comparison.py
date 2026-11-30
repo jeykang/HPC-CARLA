@@ -20,8 +20,10 @@ and compare held-out log-loss (lower=better) and AUC (higher=better). A NULL mod
 Pure stdlib; reuses tools/sensitivity_matrix.py (fit) + weather_axes + difficulty_validation.
 """
 import argparse, csv, math, os, sys
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes
+from route_geometry import geometry_ids
 from classify_outcomes import is_driving_outcome
 from difficulty_validation import DifficultyModel, _WEATHER_DIFF
 from sensitivity_matrix import fit_noisy_or, WX_AXES
@@ -38,6 +40,7 @@ def _num(x):
 def load(csv_path, model, count_crashes=False, stats=None):
     rows = []
     excluded = 0
+    missing_geometry = 0
     # Memoize the route/scenario difficulty (parses route XML) by route file and the
     # weather axes by index — both are O(distinct) not O(rows). Without this the parse
     # ran once per route-eval (13k×) and the tool timed out at full n; with ~27 route
@@ -65,20 +68,18 @@ def load(csv_path, model, count_crashes=False, stats=None):
                     "road_water": ax["road_water"], "cloud": ax["cloud"], "fog": ax["fog"]}
             status = (r.get("status") or "").strip().lower()
             fail = 0.0 if status.startswith("completed") else 1.0
-            key = f"{r.get('agent')}|{route}|w{w}|{r.get('route_id')}"
-            fold = sum(ord(c) for c in key) % FOLDS      # deterministic CV fold
-            rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail, "fold": fold})
+            geometry = r.get("route_geometry_id") or geometry_ids(
+                Path(model.routes_dir) / route).get(r.get("route_id"))
+            if not geometry:
+                missing_geometry += 1
+                continue
+            fold = int(geometry, 16) % FOLDS
+            rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail,
+                         "fold": fold, "geometry": geometry})
     if stats is not None:
         stats["excluded_non_driving"] = excluded
+        stats["missing_geometry"] = missing_geometry
     return rows
-
-
-def normalize(rows, keys):
-    for k in keys:
-        vs = [r["feat"][k] for r in rows]
-        lo, hi = min(vs), max(vs); span = (hi - lo) or 1.0
-        for r in rows:
-            r["feat"][k] = (r["feat"][k] - lo) / span
 
 
 def _auc(pairs):
@@ -112,21 +113,39 @@ def cv_predict(rows, keys):
     for f in range(FOLDS):
         train = [r for r in rows if r["fold"] != f]
         test = [r for r in rows if r["fold"] == f]
-        if not test: continue
-        if not train or len({r["fail"] for r in train}) < 2:
-            base = sum(r["fail"] for r in train) / len(train) if train else 0.5
+        if not train or not test:
+            continue
+        if not keys or len({r["fail"] for r in train}) < 2:
+            base = sum(r["fail"] for r in train) / len(train)
             pairs += [(base, r["fail"]) for r in test]; continue
-        X = [[r["feat"][k] for k in keys] for r in train]; y = [r["fail"] for r in train]
+        scales = {}
+        for key in set(keys).intersection(("geom", "scen", "scalar")):
+            values = [r["feat"][key] for r in train]
+            low = min(values)
+            scales[key] = (low, max(values) - low or 1.0)
+
+        def features(row):
+            values = []
+            for key in keys:
+                value = row["feat"][key]
+                if key in scales:
+                    low, span = scales[key]
+                    value = max(0.0, (value - low) / span)
+                values.append(value)
+            return values
+
+        X = [features(r) for r in train]
+        y = [r["fail"] for r in train]
         lam, _ = fit_noisy_or(X, y)
         for r in test:
-            eta = sum(lam[i] * r["feat"][k] for i, k in enumerate(keys))
+            eta = sum(weight * value for weight, value in zip(lam, features(r)))
             pairs.append((1.0 - math.exp(-min(max(eta, 0.0), 50.0)), r["fail"]))
     return pairs
 
 
 def evaluate(rows, label):
     n = len(rows); fr = sum(r["fail"] for r in rows) / n if n else 0.0
-    null_pairs = [(fr, r["fail"]) for r in rows]
+    null_pairs = cv_predict(rows, [])
     sc = cv_predict(rows, ["scalar"])
     mu = cv_predict(rows, MULTI_AXES)
     ll_null, ll_sc, ll_mu = _logloss(null_pairs), _logloss(sc), _logloss(mu)
@@ -154,23 +173,29 @@ def main(argv):
     model = DifficultyModel(args.routes_dir, args.scenarios_dir)
     stats = {}
     rows = load(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats)
+    if stats["missing_geometry"]:
+        print(f"Excluded {stats['missing_geometry']} rows without matching route geometry.", file=sys.stderr)
     if not rows:
         print("No usable rows in the CSV.", file=sys.stderr)
         return 1
-    normalize(rows, ["geom", "scen", "scalar"])   # weather axes already [0,1]
     if stats.get("excluded_non_driving"):
         print(f"Excluded {stats['excluded_non_driving']} route-evals that are not driving outcomes "
               f"(simulator crash / agent error).")
-    print(f"Loaded {len(rows)} route-evals.  Predicting FAILURE; 5-fold CV.")
+    print(f"Loaded {len(rows)} route-evals.  Predicting FAILURE with 5 folds grouped by {len({r['geometry'] for r in rows})} distinct geometries.")
     print("Lower log-loss = better; AUC 0.5 = no better than base rate.\n")
 
+    if len({row["fold"] for row in rows}) < 2:
+        print("Need geometries in at least two folds for held-out predictions.", file=sys.stderr)
+        return 1
     print("POOLED:")
     res = [evaluate(rows, "all-agents")]
     print("\nPER-AGENT:")
     by = {}
     for r in rows: by.setdefault(r["agent"], []).append(r)
     for a in sorted(by):
-        if len(by[a]) >= args.min_n: res.append(evaluate(by[a], a))
+        if len({row["fold"] for row in by[a]}) < 2:
+            print(f"  {a:12s} too few occupied folds — skipped")
+        elif len(by[a]) >= args.min_n: res.append(evaluate(by[a], a))
         else: print(f"  {a:12s} n={len(by[a])} < {args.min_n} — skipped")
 
     # verdict

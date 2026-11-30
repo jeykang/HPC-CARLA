@@ -11,7 +11,6 @@ This module contains a statistics manager for the CARLA AD leaderboard
 
 from __future__ import print_function
 
-from dictor import dictor
 import math
 import sys
 
@@ -90,7 +89,7 @@ class StatisticsManager(object):
     def resume(self, endpoint):
         data = fetch_dict(endpoint)
 
-        if data and dictor(data, '_checkpoint.records'):
+        if data and data.get('_checkpoint', {}).get('records'):
             records = data['_checkpoint']['records']
 
             for record in records:
@@ -127,6 +126,7 @@ class StatisticsManager(object):
         # fetch latest record to fill in
         route_record = self._registry_route_records[index]
 
+        evaluation_error = failure
         target_reached = False
         score_penalty = 1.0
         score_route = 0.0
@@ -192,7 +192,9 @@ class StatisticsManager(object):
         route_record.scores['score_composed'] = max(score_route*score_penalty, 0.0)
 
         # update status
-        if target_reached:
+        if evaluation_error:
+            route_record.status = 'Failed - ' + evaluation_error
+        elif target_reached:
             route_record.status = 'Completed'
         else:
             route_record.status = 'Failed'
@@ -207,26 +209,28 @@ class StatisticsManager(object):
         global_record.index = -1
         global_record.status = 'Completed'
 
+        driven_km = 0.0
         if self._registry_route_records:
             for route_record in self._registry_route_records:
                 global_record.scores['score_route'] += route_record.scores['score_route']
                 global_record.scores['score_penalty'] += route_record.scores['score_penalty']
                 global_record.scores['score_composed'] += route_record.scores['score_composed']
 
-                for key in global_record.infractions.keys():
-                    route_length_kms = max(route_record.scores['score_route'] * route_record.meta['route_length'] / 1000.0, 0.001)
-                    if isinstance(global_record.infractions[key], list):
-                        global_record.infractions[key] = len(route_record.infractions[key]) / route_length_kms
-                    else:
-                        global_record.infractions[key] += len(route_record.infractions[key]) / route_length_kms
+                driven_km += (route_record.scores['score_route'] / 100.0
+                              * route_record.meta['route_length'] / 1000.0)
+                for key, events in route_record.infractions.items():
+                    global_record.infractions[key].extend(events)
 
-                if route_record.status is not 'Completed':
+                if route_record.status != 'Completed':
                     global_record.status = 'Failed'
                     if 'exceptions' not in global_record.meta:
                         global_record.meta['exceptions'] = []
                     global_record.meta['exceptions'].append((route_record.route_id,
                                                              route_record.index,
                                                              route_record.status))
+
+        for key, events in global_record.infractions.items():
+            global_record.infractions[key] = len(events) / max(driven_km, 0.001)
 
         global_record.scores['score_route'] /= float(total_routes)
         global_record.scores['score_penalty'] /= float(total_routes)
@@ -295,16 +299,16 @@ class StatisticsManager(object):
         route_records = data["_checkpoint"]["records"]
         progress = data["_checkpoint"]["progress"]
 
-        if progress[1] != total_routes:
-            raise Exception('Critical error with the route registry.')
-
-        if len(route_records) != total_routes or progress[0] != progress[1]:
+        if (total_routes <= 0 or progress != [total_routes, total_routes]
+                or len(route_records) != total_routes
+                or any(route.get('index') != i for i, route in enumerate(route_records))):
             entry_status = "Finished with missing data"
             eligible = False
         else:
             for route in route_records:
                 route_status = route["status"]
-                if "Agent" in route_status:
+                if route_status in ("Failed - Agent crashed", "Failed - Agent couldn't be set up",
+                                    "Failed - Agent's sensors were invalid"):
                     entry_status = "Finished with agent errors"
                     break
 
@@ -312,6 +316,8 @@ class StatisticsManager(object):
         data['eligible'] = eligible
 
         save_dict(endpoint, data)
+        if not eligible:
+            raise ValueError('Incomplete route records in {}'.format(endpoint))
 
     @staticmethod
     def save_sensors(sensors, endpoint):
@@ -337,5 +343,4 @@ class StatisticsManager(object):
     @staticmethod
     def clear_record(endpoint):
         if not endpoint.startswith(('http:', 'https:', 'ftp:')):
-            with open(endpoint, 'w') as fd:
-                fd.truncate(0)
+            save_dict(endpoint, create_default_json_msg())
