@@ -100,7 +100,9 @@ A worker holds an exclusive file lock through evaluation, so another allocation 
 abandoned attempts. Finish any allocation running the older worker before upgrading a shared queue.
 
 The harvester reads each attempt's seed from its manifest or queue entry. Older results without a
-recorded seed have a blank CSV field.
+recorded seed have a blank CSV field. The CSV also includes `route_geometry_id`, a hash of the town
+and ordered XYZ waypoints. The difficulty model comparison holds a geometry in one fold across
+route IDs, agents, weather conditions, and repeats.
 
 ### Scheduling — job-first, hardest-first, coverage-aware
 `manage_continuous.py` sorts pending jobs by

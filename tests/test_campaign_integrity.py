@@ -1,4 +1,5 @@
 """Campaign regressions that exercise the real scheduler and file formats without CARLA."""
+import csv
 import fcntl
 import json
 from pathlib import Path
@@ -19,7 +20,10 @@ from leaderboard.utils import checkpoint_tools
 from leaderboard.utils.statistics_manager import StatisticsManager
 from manage_continuous import ContinuousManager, _attempt_checkpoint
 from team_code import sensor_stager
+from tools import difficulty_model_comparison as comparison
 from tools import harvest_results
+from tools.route_difficulty import DifficultyModel
+from tools.route_geometry import geometry_ids
 
 
 def checkpoint(n=1):
@@ -95,6 +99,32 @@ def test_final_shard_failure_preserves_frames_through_worker_cleanup(tmp_path, m
     assert not (Path(final_dir) / "shard_manifest.json").exists()
 
 
+def test_legacy_geometry_and_grouped_folds(tmp_path):
+    def xml(town, number, x):
+        return (f'<routes><route id="{number}" town="{town}"><waypoint x="{x}" y="0" z="1"/>'
+                '<waypoint x="3" y="4" z="1"/></route></routes>')
+
+    names = ["routes_town07_a.xml", "routes_town07_b.xml", "routes_town10_b.xml"]
+    for name, town, i, x in zip(names, ("Town07", "Town07", "Town10HD"), (1, 2, 3), ("0.0", "-0", "0")):
+        (tmp_path / name).write_text(xml(town, i, x))
+    path = tmp_path / "rows.csv"
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["route_file", "route_id", "status", "weather", "agent"])
+        writer.writeheader()
+        for i, name in enumerate(names, 1):
+            writer.writerow(dict(route_file=name, route_id=f"RouteScenario_{i}", status="Completed",
+                                 weather=i, agent=f"agent{i}"))
+    rows = comparison.load(path, DifficultyModel(tmp_path, tmp_path))
+    assert rows[0]["geometry"] == rows[1]["geometry"] != rows[2]["geometry"]
+    assert rows[0]["fold"] == rows[1]["fold"]
+
+    (tmp_path / "town07_all_scenarios.json").write_text(json.dumps({"available_scenarios": [{"Town02": []}]}))
+    with pytest.raises(ValueError, match="no scenarios for Town07"):
+        DifficultyModel(tmp_path, tmp_path, strict=True).route_terms(names[0])
+    town03 = geometry_ids(ROOT / "leaderboard/data/training_routes/routes_town03_tiny.xml")
+    assert (len(town03), len(set(town03.values()))) == (442, 104)
+
+
 @pytest.mark.parametrize("valid", [True, False])
 def test_worker_attempt_isolation_and_seed(tmp_path, monkeypatch, valid):
     # Use a listening socket for the pre-flight probe and a stand-in evaluator
@@ -139,7 +169,7 @@ def test_worker_attempt_isolation_and_seed(tmp_path, monkeypatch, valid):
     archived, = (dataset / ".previous_attempts").rglob("old.tar")
     assert archived.read_bytes() == b"previous"
     rows, _ = harvest_results.harvest([job], dataset)
-    assert rows[0]["seed"] == 407
+    assert rows[0]["seed"] == 407 and rows[0]["route_geometry_id"]
     assert harvest_results.harvest([dict(job, attempt_id="old")], dataset)[0] == []
 
 

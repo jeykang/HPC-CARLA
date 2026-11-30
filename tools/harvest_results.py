@@ -86,6 +86,7 @@ from pathlib import Path
 # so illumination can be analysed apart from precipitation/fog downstream.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
+from route_geometry import geometry_ids
 
 
 # =============================================================================
@@ -199,7 +200,7 @@ WEATHER_AXIS_COLUMNS = ["weather_name", "time_of_day", "sun_altitude",
 FIELDS = [
     "agent", "route_file", "town", "weather",
 ] + WEATHER_AXIS_COLUMNS + [
-    "route_id",
+    "route_id", "route_geometry_id",
     "score_composed", "score_route", "score_penalty", "status",
 ] + [col for _, col in INFRACTION_COLUMNS] + [
     "route_length", "job_status", "job_id", "seed",
@@ -291,7 +292,7 @@ class Counters:
         self.dupes_dropped = 0        # records dropped by resume dedupe
 
 
-def harvest(jobs, dataset_dir):
+def harvest(jobs, dataset_dir, routes_dir=None):
     """Harvest per-route rows from every finished job's results.json.
 
     Dedupe key: (agent, weather, town, route_file, route_id, repeat). When the
@@ -303,6 +304,7 @@ def harvest(jobs, dataset_dir):
 
     Returns (rows, counters).
     """
+    routes_dir = Path(routes_dir or Path(__file__).resolve().parents[1] / "leaderboard/data/training_routes")
     counters = Counters()
     counters.jobs_finished = len(jobs)
 
@@ -331,6 +333,7 @@ def harvest(jobs, dataset_dir):
             counters.attempt_mismatches += 1
             continue
         seed = manifest.get("seed", job.get("effective_seed", job.get("seed")))
+        geometries = geometry_ids(routes_dir / job["route"])
         for base in data_rows:
             counters.records_seen += 1
             row = dict(base)
@@ -341,6 +344,7 @@ def harvest(jobs, dataset_dir):
             row["job_status"] = job.get("status")
             row["job_id"] = job.get("id")
             row["seed"] = seed
+            row["route_geometry_id"] = geometries.get(row["route_id"])
             row.update(_weather_cols(row["weather"]))
 
             key = (row["agent"], str(row["weather"]), str(row["town"]),
@@ -460,6 +464,9 @@ def print_summary(rows, counters, out_paths):
     print(f"Records seen (pre-dedupe)                   : {counters.records_seen}")
     print(f"Duplicate route-evals dropped (resumes)     : {counters.dupes_dropped}")
     print("-" * 74)
+    known = {row["route_geometry_id"] for row in rows if row.get("route_geometry_id")}
+    unmatched = sum(not row.get("route_geometry_id") for row in rows)
+    print(f"Distinct route geometries                  : {len(known)} ({unmatched} unmatched rows)")
     print(f"TOTAL ROUTE-EVALS HARVESTED                 : {total}")
     print("=" * 74)
 
@@ -525,10 +532,11 @@ def main(argv):
                     help="output dir for per_route_results.csv/.json (default: paper_artifacts)")
     ap.add_argument("--dataset-dir", default="dataset",
                     help="dataset root where results.json live (default: dataset)")
+    ap.add_argument("--routes-dir", help="route XML directory for this campaign")
     args = ap.parse_args(argv)
 
     jobs = load_finished_jobs(args.queue)
-    rows, counters = harvest(jobs, args.dataset_dir)
+    rows, counters = harvest(jobs, args.dataset_dir, args.routes_dir)
     out_paths = write_outputs(rows, args.out_dir)
     print_summary(rows, counters, out_paths)
     return 0
