@@ -37,10 +37,9 @@ We enumerate the expected paths from the job records (NOT by walking the huge
     failed job that ``retry`` reset to ``pending`` still has its per-route data
     on disk, and only the archive remembers that it ran.
 
-Each job is labelled with the status of its LATEST finished attempt, because a
-retry replaces the job directory: the results.json on disk belongs to that
-attempt, not to an earlier one.
-For jobs with attempt IDs, the active manifest must match the selected attempt.
+Rows carry the status of the latest finished attempt. A retry archives the previous
+directory and starts a fresh one. For jobs with attempt IDs the harvester also
+checks that the active directory's manifest matches the selected job.
 
 RESULTS.JSON FORMAT (confirmed against real files on 2026-07-07)
 ---------------------------------------------------------------

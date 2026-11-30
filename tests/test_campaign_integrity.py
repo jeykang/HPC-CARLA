@@ -108,6 +108,8 @@ def test_worker_attempt_isolation_and_seed(tmp_path, monkeypatch, valid):
     name = "routes_town07_tiny.xml"
     assert manager.reset_queue(["tcp"], [14], [name]) == 1
     run = dataset / "tcp/weather_14/map_07/routes_town07_tiny"
+    (run / "shards").mkdir(parents=True)
+    (run / "shards/old.tar").write_bytes(b"previous")
 
     fixture = tmp_path / "fixture.json"
     data = checkpoint()
@@ -133,6 +135,9 @@ def test_worker_attempt_isolation_and_seed(tmp_path, monkeypatch, valid):
     manifest = json.loads((run / "manifest.json").read_text())
     assert manifest["attempt_id"] == job["attempt_id"]
     assert manifest["seed"] == job["effective_seed"] == 407
+    assert not (run / "shards").exists()
+    archived, = (dataset / ".previous_attempts").rglob("old.tar")
+    assert archived.read_bytes() == b"previous"
     rows, _ = harvest_results.harvest([job], dataset)
     assert rows[0]["seed"] == 407
     assert harvest_results.harvest([dict(job, attempt_id="old")], dataset)[0] == []

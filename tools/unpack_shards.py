@@ -88,6 +88,8 @@ def main():
     routes = []
     if a.recursive:
         for root, dirs, _files in os.walk(a.path):
+            if ".previous_attempts" in dirs:
+                dirs.remove(".previous_attempts")
             if "shards" in dirs:
                 routes.append(root)
     else:

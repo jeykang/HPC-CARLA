@@ -142,6 +142,8 @@ def walk_metadata(dataset_root: Path) -> pd.DataFrame:
     """
     rows = []
     for dirpath, dirnames, filenames in os.walk(dataset_root):
+        if ".previous_attempts" in dirnames:
+            dirnames.remove(".previous_attempts")
         if "metadata.json" not in filenames:
             continue
         route_dir = Path(dirpath)

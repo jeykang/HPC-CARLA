@@ -470,7 +470,7 @@ class ContinuousManager:
             the job completed and add an entry to completed_jobs.json.
           - Otherwise reset it to pending so it is retried. (The retry starts the
             route file from its first route again and, being a later attempt,
-            replaces the job directory.)
+            archives the previous output before starting a fresh job directory.)
 
         run_summary.json is deliberately not the completion signal: the agent
         writes it at the end of every route (and only when data collection is
@@ -1344,21 +1344,6 @@ class ContinuousManager:
         # Prepare the output dir only now that the server answered: a job skipped
         # above must not have its previous attempt's results wiped for nothing.
         #
-        # On retry (attempts > 1), wipe the previous run's artefacts so sensor
-        # frames from the failed attempt don't intermingle with the new run.
-        if job.get('attempts', 1) > 1 and Path(save_path).exists():
-            import shutil
-            shutil.rmtree(save_path)
-
-        # The leaderboard opens --checkpoint for writing at the very start of
-        # run() (clear_record), BEFORE the agent creates its save dir, so the
-        # parent must exist now or the evaluator dies with FileNotFoundError.
-        os.makedirs(save_path, exist_ok=True)
-
-        # Provenance manifest next to results.json: exactly what produced this run.
-        self._write_manifest(save_path, job, agent_cfg, routes_file, scenarios_file,
-                             weather_idx, save_path, seed, gpu=job.get('gpu'))
-
         # --- Launch with a hard wall-clock cap ---
         # The leaderboard's route timeout is measured in *game* time; on a node
         # where the sim runs ~8-12x slower than real-time (observed median ratio
@@ -1370,6 +1355,24 @@ class ContinuousManager:
         rc = None
         proc = None
         try:
+            # A directory is owned by exactly one attempt. Preserve previous data
+            # outside the active dataset glob, including pre-upgrade directories.
+            if Path(save_path).exists():
+                relative = Path(save_path).relative_to(env['DATASET_DIR'])
+                archived = Path(env['DATASET_DIR']) / '.previous_attempts' / job['attempt_id'] / relative
+                archived.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(save_path, archived)
+                print(f"[run] preserved previous output at {archived}")
+
+            # The leaderboard opens --checkpoint for writing at the very start of
+            # run() (clear_record), BEFORE the agent creates its save dir, so the
+            # parent must exist now or the evaluator dies with FileNotFoundError.
+            os.makedirs(save_path, exist_ok=True)
+
+            # Provenance manifest next to results.json: exactly what produced this run.
+            self._write_manifest(save_path, job, agent_cfg, routes_file, scenarios_file,
+                                 weather_idx, save_path, seed, gpu=job.get('gpu'))
+
             # start_new_session => own process group, so we can kill the whole
             # singularity->python subtree on timeout (the persistent CARLA
             # server runs in a separate group and is left untouched).
@@ -1398,6 +1401,9 @@ class ContinuousManager:
                         rc = 124
                 if rc is None:
                     rc = 124  # conventional 'timed out' exit code
+        except OSError as exc:
+            print(f"[run] evaluation setup failed: {exc}", file=sys.stderr)
+            rc = 1
         except KeyboardInterrupt:
             if proc is not None:
                 try:
