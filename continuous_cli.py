@@ -11,6 +11,7 @@ import sys
 import json
 import subprocess
 import signal
+import shutil
 import time
 import argparse
 import tempfile
@@ -133,7 +134,7 @@ class SLURMConfig:
 
 class ContinuousCLI:
     def __init__(self, project_root: str = None):
-        self.project_root = Path(project_root or os.environ.get('PROJECT_ROOT', os.getcwd()))
+        self.project_root = Path(project_root or os.environ.get('PROJECT_ROOT', os.getcwd())).resolve()
         self.state_dir = self.project_root / 'collection_state'
         self.log_dir = self.project_root / 'logs'
         self.dataset_dir = self.project_root / 'dataset'
@@ -159,7 +160,7 @@ class ContinuousCLI:
     def check_prerequisites(self) -> bool:
         """Check if the required files exist"""
         required_files = [
-            'carla_official.sif',
+            Path(os.environ.get('CARLA_SIF') or self.project_root / 'carla_official.sif').expanduser().resolve(),
             'leaderboard/team_code/consolidated_agent.py',
             self.manager_script,
             'continuous_collection_persistent.sh',
@@ -170,7 +171,7 @@ class ContinuousCLI:
         
         missing = []
         for file in required_files:
-            if not (self.project_root / file).exists():
+            if not (self.project_root / file).is_file():
                 missing.append(file)
         
         if missing:
@@ -436,7 +437,7 @@ class ContinuousCLI:
         evaluator inside the container with /workspace bound and the GL stack
         usable. Idempotent; safe to call repeatedly.
         """
-        sif = os.environ.get('CARLA_SIF', str(self.project_root / 'carla_official.sif'))
+        sif = str(Path(os.environ.get('CARLA_SIF') or self.project_root / 'carla_official.sif').expanduser().resolve())
         os.environ['CARLA_SIF'] = sif
         if not Path(sif).is_file():
             print(f"[start][WARN] CARLA image not found: {sif}")
@@ -447,7 +448,6 @@ class ContinuousCLI:
         # leaderboard/team_code could silently have no effect (old .pyc ran).
         # With PYTHONDONTWRITEBYTECODE=1 in EVAL_CMD_TEMPLATE, no stale .pyc
         # re-accumulates after this one-time purge.
-        import shutil
         _purged = 0
         for base in ('leaderboard', 'scenario_runner'):
             for pc in (self.project_root / base).rglob('__pycache__'):
@@ -506,25 +506,25 @@ class ContinuousCLI:
 
     def start(self, use_slurm: bool = None, agents: list = None,
              weather: list = None, routes: list = None,
-             slurm_config: SLURMConfig = None):
+             slurm_config: SLURMConfig = None, reset_queue=False, smoke=False, limit=None):
         """Start continuous collection"""
-        # Set up the container/eval environment (replaces start_job.sh).
-        self._setup_eval_env()
-
-        # Check prerequisites
         if not self.check_prerequisites():
             print("\nPlease ensure all required files are in place.")
             return False
         
-        # Initialize queue if needed
-        if not (self.state_dir / 'job_queue.json').exists():
-            print("Initializing job queue...")
-            self.reset(agents, weather, routes)
-        
-        # Auto-detect SLURM if not specified
+        sbatch = shutil.which('sbatch')
+        if use_slurm and not sbatch:
+            print("Cannot submit the job because sbatch was not found on PATH.", file=sys.stderr)
+            return False
         if use_slurm is None:
-            use_slurm = subprocess.run(['which', 'sbatch'], 
-                                     capture_output=True).returncode == 0
+            use_slurm = sbatch is not None
+        self._setup_eval_env()
+
+        # Initialize queue if needed
+        if reset_queue or smoke or limit is not None or not (self.state_dir / 'job_queue.json').exists():
+            print("Initializing job queue...")
+            if not self.reset(agents, weather, routes, smoke=smoke, limit=limit):
+                return False
         
         if use_slurm:
             print("Starting collection with SLURM...")
@@ -706,7 +706,7 @@ class ContinuousCLI:
         if limit:
             cmd.extend(['--limit', str(limit)])
 
-        subprocess.run(cmd)
+        return subprocess.run(cmd).returncode == 0
 
     def reclaim(self, stale_hours: float = 6.0):
         """Recover jobs stuck in 'running' after a worker crash."""
@@ -1198,17 +1198,14 @@ Examples:
             if v is not None:
                 os.environ[env_name] = str(v)
 
-        # Reset the queue only if explicitly requested.
-        if getattr(args, 'reset', False) or getattr(args, 'smoke', False) or getattr(args, 'limit', None):
-            cli.reset(args.agents, args.weather, args.routes,
-                      smoke=getattr(args, 'smoke', False), limit=getattr(args, 'limit', None))
-
         # Always build the SLURM config: SLURM may still be auto-detected in
         # start() (neither --slurm nor --local given), and a local run reads the
         # GPU count from it.
         slurm_config = SLURMConfig.from_args(args)
 
-        cli.start(use_slurm, args.agents, args.weather, args.routes, slurm_config)
+        started = cli.start(use_slurm, args.agents, args.weather, args.routes, slurm_config,
+                            reset_queue=args.reset, smoke=args.smoke, limit=args.limit)
+        sys.exit(0 if started else 1)
     
     elif args.command == 'stop':
         cli.stop(args.force)
@@ -1229,9 +1226,7 @@ Examples:
         cli.restart_gpu(args.gpu_id)
     
     elif args.command == 'reset':
-        cli.reset(args.agents, args.weather, args.routes,
-                  smoke=getattr(args, 'smoke', False),
-                  limit=getattr(args, 'limit', None))
+        sys.exit(0 if cli.reset(args.agents, args.weather, args.routes, smoke=args.smoke, limit=args.limit) else 1)
 
     elif args.command == 'reclaim':
         cli.reclaim(args.stale_hours)

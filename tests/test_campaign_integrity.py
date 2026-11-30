@@ -2,6 +2,7 @@
 import csv
 import fcntl
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -187,6 +188,37 @@ def test_active_lease_blocks_reset_and_reclaim(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="Cannot reset"):
             manager.reset_queue(["tcp"], [0], [route])
     assert manager.reclaim_stale(0) == (0, 1)
+
+
+def test_launcher_checks_selected_image_before_reset_and_propagates_failures(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    for name in ("continuous_collection_persistent.sh", "persistent_carla_worker.sh",
+                 "carla_server_manager.py", "carla_health_manager.py", "leaderboard/team_code/consolidated_agent.py"):
+        path = project / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text((ROOT / name).read_text())
+    reset = project / "manage_continuous.py"
+    reset.write_text("raise SystemExit(23)")
+    sif = tmp_path / "external image.sif"
+    state = project / "collection_state"
+    state.mkdir()
+    (state / "job_queue.json").write_text("original")
+    submit = tmp_path / "sbatch"
+    submit.write_text("#!/bin/sh\necho 'submission rejected' >&2\nexit 17\n")
+    submit.chmod(0o755)
+    env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+    command = [sys.executable, str(ROOT / "continuous_cli.py"), "--project-root", str(project),
+               "start", "--slurm", "--sif", str(sif)]
+    result = subprocess.run(command + ["--reset"], capture_output=True, text=True, env=env)
+    assert result.returncode and "Missing required files" in result.stdout
+    assert (state / "job_queue.json").read_text() == "original"
+    sif.touch()
+    result = subprocess.run(command + ["--reset"], capture_output=True, text=True, env=env)
+    assert result.returncode and "prerequisites found" in result.stdout
+    assert not list((project / "logs").glob("slurm_submission*.sh"))
+    result = subprocess.run(command, capture_output=True, text=True, env=env)
+    assert result.returncode and "submission rejected" in result.stdout
 
 
 def test_weather_resolved_when_parsing_route(tmp_path, monkeypatch):

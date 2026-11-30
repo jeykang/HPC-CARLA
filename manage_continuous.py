@@ -1599,9 +1599,10 @@ def main():
         else:
             print("No active collection found")
     elif args.command == 'reset':
-        manager.reset_queue(args.agents, args.weather, args.routes,
+        count = manager.reset_queue(args.agents, args.weather, args.routes,
                             smoke=getattr(args, 'smoke', False),
                             limit=getattr(args, 'limit', None))
+        sys.exit(0 if count else 1)
     elif args.command == 'retry':
         manager.retry_failed(args.max_attempts)
     elif args.command == 'add':

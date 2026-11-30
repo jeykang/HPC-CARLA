@@ -32,6 +32,10 @@ routes add to the earlier routes' tar shards and manifest instead of replacing t
 harvester labels a job by its latest attempt and finds repeat-variance jobs, and a
 simulator crash is classified as an infrastructure failure.
 
+`test_campaign_integrity.py` exercises atomic checkpoints, failure accounting, weather selection,
+shard recovery, effective seeds, geometry grouping and launcher errors. It also kills a worker
+process while its stand-in evaluator is active and checks recovery on either side of completion.
+
 ## Tier 2 — heavy, in-container (`heavy` marker, excluded by default)
 
 Builds each agent's real pipeline from its YAML, instantiating every module
