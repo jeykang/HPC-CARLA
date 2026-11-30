@@ -11,6 +11,7 @@ import sys
 import json
 import subprocess
 import signal
+import shlex
 import shutil
 import time
 import argparse
@@ -284,10 +285,10 @@ class ContinuousCLI:
         # Add environment setup with proper multi-node support
         script_parts.extend([
             "# Environment setup",
-            f"export PROJECT_ROOT={self.project_root}",
-            f"export STATE_DIR={self.state_dir}",
-            f"export LOG_DIR={self.log_dir}",
-            f"export DATASET_DIR={self.dataset_dir}",
+            f"export PROJECT_ROOT={shlex.quote(str(self.project_root))}",
+            f"export STATE_DIR={shlex.quote(str(self.state_dir))}",
+            f"export LOG_DIR={shlex.quote(str(self.log_dir))}",
+            f"export DATASET_DIR={shlex.quote(str(self.dataset_dir))}",
             "",
             "# Multi-node GPU configuration",
             f"export GPUS_PER_NODE={gpus_per_node}",
@@ -330,7 +331,7 @@ class ContinuousCLI:
             # WekaFS-friendly sensor sharding (node-local staging + tar shards).
             'HPC_CARLA_SHARD_SENSORS', 'HPC_CARLA_SHARD_SIZE', 'HPC_CARLA_STAGE_ROOT',
         ]
-        _fwd = [f'export {k}="{os.environ[k]}"' for k in _passthrough if os.environ.get(k)]
+        _fwd = [f"export {k}={shlex.quote(os.environ[k])}" for k in _passthrough if os.environ.get(k)]
         if _fwd:
             script_parts.append("# Forwarded runtime knobs (from launcher env)")
             script_parts.extend(_fwd)
@@ -392,7 +393,7 @@ class ContinuousCLI:
         # If multi-node, launch one coordinator per node via srun; else inline
         if int(num_nodes) > 1:
             script_parts.extend([
-                f'export COORDINATOR_SCRIPT="{self.coordinator_script}"',
+                f"export COORDINATOR_SCRIPT={shlex.quote(str(self.coordinator_script))}",
                 'echo "Launching per-node coordinators with srun..."',
                 'srun --nodes=$NUM_NODES --ntasks-per-node=1 bash -c \'',
                 '  set -e',
@@ -406,7 +407,6 @@ class ContinuousCLI:
                 '  export BASE_TM_PORT=$((8000 + ${SLURM_NODEID:-0} * 1000))',
                 '  bash "$COORDINATOR_SCRIPT"',
                 '\'',
-                'wait',
                 ''
             ])
         else:
