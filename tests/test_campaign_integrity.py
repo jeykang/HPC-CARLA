@@ -1,7 +1,9 @@
 """Campaign regressions that exercise the real scheduler and file formats without CARLA."""
+import fcntl
 import json
 from pathlib import Path
 import socket
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -27,7 +29,7 @@ def checkpoint(n=1):
              "scores": {"score_composed": 100, "score_route": 100}} for i in range(n)]}}
 
 
-@pytest.mark.parametrize("fault", ["record_count", "duplicate_index", "missing_data"])
+@pytest.mark.parametrize("fault", ["record_count", "duplicate_index", "missing_data", "stale_attempt"])
 def test_reject_inconsistent_completion(tmp_path, fault):
     data = checkpoint(2)
     manifest = {"attempt_id": "current"}
@@ -37,6 +39,8 @@ def test_reject_inconsistent_completion(tmp_path, fault):
         data["_checkpoint"]["records"][1]["index"] = 0
     elif fault == "missing_data":
         data["entry_status"] = "Finished with missing data"
+    else:
+        manifest["attempt_id"] = "previous"
     (tmp_path / "results.json").write_text(json.dumps(data))
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     assert not _attempt_checkpoint(tmp_path, {"attempt_id": "current"})[0]
@@ -93,7 +97,8 @@ def test_final_shard_failure_preserves_frames_through_worker_cleanup(tmp_path, m
 
 @pytest.mark.parametrize("valid", [True, False])
 def test_worker_attempt_isolation_and_seed(tmp_path, monkeypatch, valid):
-    # Exercise the normal worker command with a stand-in evaluator.
+    # Use a listening socket for the pre-flight probe and a stand-in evaluator
+    # that takes a real child-side lease across the scheduler's normal run path.
     dataset = tmp_path / "dataset"
     state = tmp_path / "state"
     monkeypatch.setenv("PROJECT_ROOT", str(ROOT))
@@ -109,10 +114,12 @@ def test_worker_attempt_isolation_and_seed(tmp_path, monkeypatch, valid):
     if not valid:
         data["entry_status"] = "Finished with missing data"
     fixture.write_text(json.dumps(data))
+    # Reclaim while the worker is evaluating, even with a zero stale threshold.
     evaluator = tmp_path / "evaluate.py"
     evaluator.write_text(
         "import sys, shutil\nfrom manage_continuous import ContinuousManager\n"
         "assert sys.argv[3:] == ['407', '407']\n"
+        f"assert ContinuousManager({str(state)!r}).reclaim_stale(0) == (0, 0)\n"
         "shutil.copyfile(sys.argv[1], sys.argv[2])\n")
     monkeypatch.setenv("PYTHONPATH", str(ROOT))
     monkeypatch.setenv("EVAL_CMD_TEMPLATE", f'"{sys.executable}" "{evaluator}" "{fixture}" "{{CHECKPOINT}}" {{TM_SEED}} {{PROVIDER_SEED}}')
@@ -124,9 +131,27 @@ def test_worker_attempt_isolation_and_seed(tmp_path, monkeypatch, valid):
     job, = json.loads(manager.queue_file.read_text())["jobs"]
     assert job["status"] == ("completed" if valid else "failed")
     manifest = json.loads((run / "manifest.json").read_text())
+    assert manifest["attempt_id"] == job["attempt_id"]
     assert manifest["seed"] == job["effective_seed"] == 407
     rows, _ = harvest_results.harvest([job], dataset)
     assert rows[0]["seed"] == 407
+    assert harvest_results.harvest([dict(job, attempt_id="old")], dataset)[0] == []
+
+
+def test_active_lease_blocks_reset_and_reclaim(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_ROOT", str(ROOT))
+    manager = ContinuousManager(tmp_path / "state")
+    route = "routes_town07_tiny.xml"
+    manager.reset_queue(["tcp"], [0], [route])
+    data = json.loads(manager.queue_file.read_text())
+    data["jobs"][0]["status"] = "running"
+    manager.queue_file.write_text(json.dumps(data))
+    with manager._attempt_lock(0) as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        assert manager.reclaim_stale(0) == (0, 0)
+        with pytest.raises(RuntimeError, match="Cannot reset"):
+            manager.reset_queue(["tcp"], [0], [route])
+    assert manager.reclaim_stale(0) == (0, 1)
 
 
 def test_weather_resolved_when_parsing_route(tmp_path, monkeypatch):
@@ -220,3 +245,54 @@ def test_evaluator_checkpoints_tick_errors_and_uses_night_lights(tmp_path, monke
     assert data["entry_status"] == ("Started" if agent_error else "Crashed")
     ev.manager.stop_scenario.assert_called_once_with()
     vehicle.set_light_state.assert_called_once_with(3)
+
+
+def test_orphaned_evaluator_keeps_lease_until_checkpoint_is_written(tmp_path, monkeypatch):
+    import time
+
+    def wait_until(predicate):
+        deadline = time.monotonic() + 8
+        while not predicate():
+            if time.monotonic() >= deadline:
+                pytest.fail("timed out waiting for child process")
+            time.sleep(0.02)
+
+    monkeypatch.setenv("PROJECT_ROOT", str(ROOT))
+    monkeypatch.setenv("DATASET_DIR", str(tmp_path / "dataset"))
+    state = tmp_path / "state"
+    manager = ContinuousManager(state)
+    manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"])
+    # Exercise migration of a pre-cache queue as well as child-side ownership.
+    data = json.loads(manager.queue_file.read_text())
+    del data["route_difficulty"]
+    manager.queue_file.write_text(json.dumps(data))
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    evaluator = tmp_path / "evaluate.py"
+    evaluator.write_text(
+        "import os, sys, time\nfrom pathlib import Path\n"
+        "os.closerange(3, 1024)\n"
+        f"Path({str(ready)!r}).touch()\n"
+        "deadline = time.monotonic() + 10\n"
+        f"while not Path({str(release)!r}).exists() and time.monotonic() < deadline: time.sleep(0.02)\n"
+        f"Path(sys.argv[1]).write_text({json.dumps(checkpoint())!r})\n")
+    monkeypatch.setenv("EVAL_CMD_TEMPLATE", f'"{sys.executable}" "{evaluator}" "{{CHECKPOINT}}"')
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        worker = subprocess.Popen([sys.executable, str(ROOT / "manage_continuous.py"), "--state-dir",
+                                   str(state), "run", "--port", str(listener.getsockname()[1])])
+        try:
+            wait_until(ready.exists)
+            worker.kill()
+            worker.wait(timeout=5)
+            assert manager.reclaim_stale(0) == (0, 0)
+            job, = json.loads(manager.queue_file.read_text())["jobs"]
+            assert job["status"] == "running"
+        finally:
+            release.touch()
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+    wait_until(lambda: not manager._attempt_is_live(job))
+    assert manager.reclaim_stale(0) == (1, 0)
+    assert "routes_town07_tiny.xml" in json.loads(manager.queue_file.read_text())["route_difficulty"]

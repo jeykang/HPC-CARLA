@@ -95,6 +95,8 @@ If an allocation ends while jobs are running, the next `start` puts those jobs b
 The exception is a job whose `results.json` shows that its whole route file had already been
 evaluated, which is recorded as completed. A requeued job starts its route file from the first
 route again and replaces its job directory.
+A worker holds an exclusive file lock through evaluation, so another allocation can reclaim only
+abandoned attempts. Finish any allocation running the older worker before upgrading a shared queue.
 
 The harvester reads each attempt's seed from its manifest or queue entry. Older results without a
 recorded seed have a blank CSV field.

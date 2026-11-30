@@ -40,6 +40,7 @@ We enumerate the expected paths from the job records (NOT by walking the huge
 Each job is labelled with the status of its LATEST finished attempt, because a
 retry replaces the job directory: the results.json on disk belongs to that
 attempt, not to an earlier one.
+For jobs with attempt IDs, the active manifest must match the selected attempt.
 
 RESULTS.JSON FORMAT (confirmed against real files on 2026-07-07)
 ---------------------------------------------------------------
@@ -286,6 +287,7 @@ class Counters:
         self.files_missing = 0        # path does not exist
         self.files_corrupt = 0        # unreadable / bad JSON / no _checkpoint
         self.files_empty = 0          # valid but zero records
+        self.attempt_mismatches = 0  # job references to another attempt
         self.records_seen = 0         # records before dedupe
         self.dupes_dropped = 0        # records dropped by resume dedupe
 
@@ -326,6 +328,9 @@ def harvest(jobs, dataset_dir):
         # but job_status/job_id are per-job — matters when a path is referenced
         # by more than one finished job).
         data_rows, progress_done, n_rec, manifest = parsed
+        if manifest.get("attempt_id") != job.get("attempt_id"):
+            counters.attempt_mismatches += 1
+            continue
         seed = manifest.get("seed", job.get("effective_seed", job.get("seed")))
         for base in data_rows:
             counters.records_seen += 1
@@ -452,6 +457,7 @@ def print_summary(rows, counters, out_paths):
     print(f"  missing (never ran / no checkpoint)       : {counters.files_missing}")
     print(f"  corrupt / no _checkpoint                  : {counters.files_corrupt}")
     print(f"  empty (0 records)                         : {counters.files_empty}")
+    print(f"Job references to a different attempt       : {counters.attempt_mismatches}")
     print(f"Records seen (pre-dedupe)                   : {counters.records_seen}")
     print(f"Duplicate route-evals dropped (resumes)     : {counters.dupes_dropped}")
     print("-" * 74)

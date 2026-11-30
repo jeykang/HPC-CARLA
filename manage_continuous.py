@@ -5,6 +5,8 @@ Provides control over job queue, retries, and collection parameters
 """
 
 import json
+import uuid
+from contextlib import ExitStack
 import os
 import sys
 import subprocess
@@ -26,7 +28,7 @@ class ContinuousManager:
     def __init__(self, state_dir: str = None):
         if state_dir is None:
             project_root = os.environ.get('PROJECT_ROOT', os.getcwd())
-            state_dir = os.path.join(project_root, 'collection_state')
+            state_dir = os.environ.get('STATE_DIR') or os.path.join(project_root, 'collection_state')
         
         self.project_root = Path(os.environ.get('PROJECT_ROOT', os.getcwd()))
         self.state_dir = Path(state_dir)
@@ -78,6 +80,20 @@ class ContinuousManager:
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
     
+    def _attempt_lock(self, job_id):
+        locks = self.state_dir / 'worker_locks'
+        locks.mkdir(exist_ok=True)
+        return (locks / ('%d.lock' % job_id)).open('a+')
+
+    def _attempt_is_live(self, job):
+        # Caller holds the scheduler lock, so a new owner cannot intervene.
+        with self._attempt_lock(job['id']) as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
     def _discover_routes_and_scenarios(self, include_smoke: bool = False) -> Dict[str, List[str]]:
         """
         Discover available route files and their corresponding scenarios.
@@ -240,44 +256,41 @@ class ContinuousManager:
 
         Records exactly what produced the run: agent + config (with content hash),
         route/scenario files, weather, seed, image, git SHA, host/gpu, time.
-        Best-effort — never blocks the run.
         """
+        import hashlib
+        cfg_sha = None
         try:
-            import hashlib
-            cfg_sha = None
-            try:
-                with open(agent_cfg, 'rb') as f:
-                    cfg_sha = hashlib.sha256(f.read()).hexdigest()
-            except Exception:
-                pass
-            sha, dirty = self._git_provenance()
-            manifest = {
-                'agent': job.get('agent'),
-                'agent_config': str(agent_cfg),
-                'agent_config_sha256': cfg_sha,
-                'route_file': str(routes_file),
-                'route_name': job.get('route'),
-                'scenarios_file': str(scenarios_file),
-                'town': job.get('town'),
-                'weather_index': weather_idx,
-                'weather_preset': os.environ.get('WEATHER_PRESET'),
-                'seed': seed,
-                'tm_seed': seed,
-                'provider_seed': seed,
-                'carla_sif': os.environ.get('CARLA_SIF'),
-                'git_sha': sha,
-                'git_dirty': dirty,
-                'node': self.node_name,
-                'gpu': gpu,
-                'job_id': job.get('id'),
-                'attempt': job.get('attempts'),
-                'created_at': datetime.utcnow().isoformat() + 'Z',
-                'checkpoint': os.path.join(run_dir, 'results.json'),
-            }
-            with open(os.path.join(save_path, 'manifest.json'), 'w') as f:
-                json.dump(manifest, f, indent=2)
+            with open(agent_cfg, 'rb') as f:
+                cfg_sha = hashlib.sha256(f.read()).hexdigest()
         except Exception:
             pass
+        sha, dirty = self._git_provenance()
+        manifest = {
+            'agent': job.get('agent'),
+            'agent_config': str(agent_cfg),
+            'agent_config_sha256': cfg_sha,
+            'route_file': str(routes_file),
+            'route_name': job.get('route'),
+            'scenarios_file': str(scenarios_file),
+            'town': job.get('town'),
+            'weather_index': weather_idx,
+            'weather_preset': os.environ.get('WEATHER_PRESET'),
+            'seed': seed,
+            'tm_seed': seed,
+            'provider_seed': seed,
+            'carla_sif': os.environ.get('CARLA_SIF'),
+            'git_sha': sha,
+            'git_dirty': dirty,
+            'node': self.node_name,
+            'gpu': gpu,
+            'job_id': job.get('id'),
+            'attempt': job.get('attempts'),
+            'attempt_id': job.get('attempt_id'),
+            'allocation_id': job.get('allocation_id'),
+            'created_at': datetime.utcnow().isoformat() + 'Z',
+            'checkpoint': os.path.join(run_dir, 'results.json'),
+        }
+        _atomic_write_json(Path(save_path) / 'manifest.json', manifest)
 
     def _derive_gpu_id(self, fallback_port: int) -> int:
         env_gpu = os.environ.get('GPU_ID')
@@ -375,6 +388,11 @@ class ContinuousManager:
         route_scores = self._route_scores(j['route'] for j in combinations)
 
         def _reset(combinations):
+            if self.queue_file.exists():
+                with self.queue_file.open() as f:
+                    existing = json.load(f)['jobs']
+                if any(j.get('status') == 'running' and self._attempt_is_live(j) for j in existing):
+                    raise RuntimeError("Cannot reset while workers own running jobs")
             # Cap total jobs, interleaving by agent so a small limit stays balanced.
             if limit and limit > 0 and len(combinations) > limit:
                 from collections import defaultdict, deque
@@ -479,6 +497,8 @@ class ContinuousManager:
             for job in q['jobs']:
                 if job.get('status') != 'running':
                     continue
+                if self._attempt_is_live(job):
+                    continue
                 start = job.get('start_time')
                 if start:
                     try:
@@ -521,7 +541,8 @@ class ContinuousManager:
                     job['end_time'] = None
                     reclaimed_pending += 1
 
-            _atomic_write_json(self.queue_file, q)
+            if newly_completed or reclaimed_pending:
+                _atomic_write_json(self.queue_file, q)
 
             # Archive the recovered completions. Appended even if the job already
             # has an entry from an earlier failed attempt, so the archive's latest
@@ -958,7 +979,10 @@ class ContinuousManager:
         Pop the next pending job from the queue and execute it via the CARLA leaderboard evaluator.
         Returns process return code (0 on success), or 2 if no pending jobs.
         """
-        extra_args = extra_args or []
+        with ExitStack() as leases:
+            return self._run_with_lease(leases, host, port, tm_port)
+
+    def _run_with_lease(self, leases, host, port, tm_port):
 
         _runtime_estimates = []   # loaded once; see _estimate_sec
 
@@ -1002,7 +1026,12 @@ class ContinuousManager:
             #      interleaves them, so concurrent workers spread evenly across agents instead
             #      of one agent monopolising the fleet (the old interfuser-priority=0 hogged
             #      all GPUs and starved cilrs/neat/roach, which defaulted to 99).
-            pending = [j for j in q['jobs'] if j.get('status') == 'pending']
+            def output_key(j):
+                return (j['agent'], str(j.get('weather', 0)), str(j.get('town', '')).lstrip('0'),
+                        Path(j['route']).stem, j.get('repeat'))
+
+            occupied = {output_key(j) for j in q['jobs'] if j.get('status') == 'running'}
+            pending = [j for j in q['jobs'] if j.get('status') == 'pending' and output_key(j) not in occupied]
             if not pending:
                 return None
 
@@ -1044,6 +1073,10 @@ class ContinuousManager:
                 )
 
             job = min(pending, key=_sort_key)
+            lease = leases.enter_context(self._attempt_lock(job['id']))
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            job['attempt_id'] = uuid.uuid4().hex
+            job['allocation_id'] = os.environ.get('SLURM_JOB_ID')
             seed = job.get('seed')
             job['effective_seed'] = int(os.environ.get('RUN_SEED', '2000') if seed is None else seed)
             job['status'] = 'running'
@@ -1056,7 +1089,7 @@ class ContinuousManager:
 
             job['start_time'] = datetime.utcnow().isoformat() + 'Z'
             _atomic_write_json(self.queue_file, q)
-            return job
+            return job, lease
 
         reservation = self._with_lock(_reserve_next)
         while isinstance(reservation, set):
@@ -1066,8 +1099,11 @@ class ContinuousManager:
             print("No pending job is available on this worker.")
             return 2
 
-        job = reservation
+        job, lease = reservation
 
+        def owns_attempt(record):
+            return (record['id'] == job['id'] and record.get('status') == 'running'
+                    and record.get('attempt_id') == job['attempt_id'])
 
         # Resolve paths
         agent_name = job['agent']
@@ -1101,12 +1137,13 @@ class ContinuousManager:
                 with open(self.queue_file, 'r') as f:
                     q = json.load(f)
                 for j in q['jobs']:
-                    if j['id'] == job['id']:
+                    if owns_attempt(j):
                         j['status'] = 'failed'
                         j['end_time'] = datetime.utcnow().isoformat() + 'Z'
                         j['duration'] = 0
                         break
                 _atomic_write_json(self.queue_file, q)
+                lease.close()
             self._with_lock(_fail)
             return 1
 
@@ -1277,12 +1314,13 @@ class ContinuousManager:
                 with open(self.queue_file, 'r') as f:
                     q = json.load(f)
                 for j in q['jobs']:
-                    if j['id'] == job['id']:
+                    if owns_attempt(j):
                         j['status'] = 'pending'
                         j['attempts'] = max(0, int(j.get('attempts', 1)) - 1)
                         j['start_time'] = None
                         break
                 _atomic_write_json(self.queue_file, q)
+                lease.close()
             self._with_lock(_requeue)
             # Request a server restart: the persistent CARLA servers segfault over
             # time (cluster render/glibc instability) and nothing else brings them
@@ -1335,7 +1373,10 @@ class ContinuousManager:
             # start_new_session => own process group, so we can kill the whole
             # singularity->python subtree on timeout (the persistent CARLA
             # server runs in a separate group and is left untouched).
-            proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+            # Keep a child-side lease holder even when the container runtime
+            # closes inherited descriptors and the parent worker is interrupted.
+            supervisor = ['bash', '-c', '"$@"; exit $?', 'evaluate'] + cmd
+            proc = subprocess.Popen(supervisor, env=env, start_new_session=True, pass_fds=(lease.fileno(),))
             try:
                 rc = proc.wait(timeout=job_timeout)
             except subprocess.TimeoutExpired:
@@ -1382,11 +1423,13 @@ class ContinuousManager:
             with open(self.queue_file, 'r') as f:
                 q = json.load(f)
             for j in q['jobs']:
-                if j['id'] == job['id']:
+                if owns_attempt(j):
                     j['status'] = 'completed' if rc == 0 else 'failed'
                     j['end_time'] = datetime.utcnow().isoformat() + 'Z'
                     j['duration'] = duration
                     break
+            else:
+                return
             _atomic_write_json(self.queue_file, q)
 
             if self.completed_file.exists():
@@ -1428,6 +1471,7 @@ class ContinuousManager:
                 tm_port=int(tm_port),
                 current_job=None
             )
+            lease.close()
 
         self._with_lock(_finish)
         return rc
@@ -1435,6 +1479,9 @@ class ContinuousManager:
 def _attempt_checkpoint(save_path, job):
     """Return completion and available route records belonging to this attempt."""
     directory = Path(save_path)
+    manifest = _safe_read_json(directory / 'manifest.json')
+    if not isinstance(manifest, dict) or manifest.get('attempt_id') != job.get('attempt_id'):
+        return False, {}
     data = _safe_read_json(directory / 'results.json')
     checkpoint = data.get('_checkpoint') if isinstance(data, dict) else None
     if not isinstance(checkpoint, dict):
