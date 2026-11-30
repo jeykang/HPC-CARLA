@@ -268,6 +268,9 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
 - **Weather and statistics.** The evaluator now uses the queued preset when setting up the route
   and its headlights. Agent tick errors produce a route record. Global infraction rates divide
   total events by total driven kilometres. Archived scores retain the calculation used at collection.
+- **Sensor recovery.** If the final shard write fails, the evaluator exits with an error and logs
+  the node-local staging path containing the frames. Recover those frames while that node and
+  staging volume are available.
 - **Launcher.** The non-persistent ("original") mode and its two scripts were removed.
 
 ---

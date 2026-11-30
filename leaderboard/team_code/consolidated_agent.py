@@ -514,10 +514,7 @@ class ConsolidatedAgent(AutonomousAgent):
             # before anything else, so staged sensor data is persisted even if the
             # inner agent's destroy() raises.
             if self._stager is not None:
-                try:
-                    self._stager.finalize()
-                except Exception:
-                    pass
+                self._stager.finalize()
 
             # Best-effort run summary for plotting / joining dataset to job logs.
             if self.collect_data and self.save_path is not None:
@@ -539,11 +536,10 @@ class ConsolidatedAgent(AutonomousAgent):
                 except Exception:
                     pass
 
+        finally:
             self._call_extension_hook("on_destroy")
             if self._inner_agent is not None and hasattr(self._inner_agent, "destroy"):
                 self._inner_agent.destroy()
-        finally:
-            return
 
     def _coerce_control(self, control) -> carla.VehicleControl:
         """Coerce pipeline/agent output into carla.VehicleControl.

@@ -14,7 +14,8 @@ sys.path.insert(0, str(ROOT / "scenario_runner"))
 
 from leaderboard.utils import checkpoint_tools
 from leaderboard.utils.statistics_manager import StatisticsManager
-from manage_continuous import _attempt_checkpoint
+from manage_continuous import ContinuousManager, _attempt_checkpoint
+from team_code import sensor_stager
 
 
 def checkpoint(n=1):
@@ -71,6 +72,21 @@ def test_statistics_kilometres_and_failure_reason(tmp_path):
     with pytest.raises(ValueError, match="Incomplete"):
         stats.save_global_record(overall, [], 2, str(path))
     assert json.loads(path.read_text())["entry_status"] == "Finished with missing data"
+
+
+def test_final_shard_failure_preserves_frames_through_worker_cleanup(tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    final_dir = str(tmp_path / "out")
+    monkeypatch.setenv("HPC_CARLA_STAGE_ROOT", str(stage))
+    stager = sensor_stager.SensorStager(final_dir, stage_root=str(stage))
+    (Path(stager.dir_for("rgb")) / "image").write_bytes(b"frame")
+    monkeypatch.setattr(sensor_stager.tarfile, "open", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        stager.finalize()
+    ContinuousManager(tmp_path / "state")._purge_sensor_stage(final_dir)
+    sensor_stager.SensorStager(final_dir, stage_root=str(stage))
+    assert (Path(stager.stage) / "rgb/image").read_bytes() == b"frame"
+    assert not (Path(final_dir) / "shard_manifest.json").exists()
 
 
 def test_weather_resolved_when_parsing_route(tmp_path, monkeypatch):

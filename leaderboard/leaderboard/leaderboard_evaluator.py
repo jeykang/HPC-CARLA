@@ -156,8 +156,9 @@ class LeaderboardEvaluator(object):
             self._agent_watchdog.stop()
 
         if hasattr(self, 'agent_instance') and self.agent_instance:
-            self.agent_instance.destroy()
+            agent = self.agent_instance
             self.agent_instance = None
+            agent.destroy()
 
         if hasattr(self, 'statistics_manager') and self.statistics_manager:
             self.statistics_manager.scenario = None
