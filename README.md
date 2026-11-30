@@ -113,6 +113,7 @@ route again and replaces its job directory.
   `COVERAGE_QUOTA=0` restores the original sort exactly.
 
 ### Difficulty and per-model sensitivity
+Queue creation and additions precompute the route and scenario terms once per distinct route file.
 Each job gets a scalar difficulty (route geometry + scenario density + weather) used for scheduling
 and pruning. But a *single scalar* washes out against performance because different architectures
 fail on different axes. So difficulty is also analysed as a **vector**:

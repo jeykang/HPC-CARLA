@@ -19,6 +19,9 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Tuple
 
+from tools.route_difficulty import DifficultyModel
+
+
 class ContinuousManager:
     def __init__(self, state_dir: str = None):
         if state_dir is None:
@@ -332,6 +335,10 @@ class ContinuousManager:
         _atomic_write_json(self.gpu_status_file, st)
 
         
+    def _route_scores(self, route_names):
+        model = DifficultyModel(self.routes_dir, self.scenarios_dir, strict=True)
+        return {name: sum(model.route_terms(name)) for name in sorted(set(route_names))}
+
     def reset_queue(self, agents: List[str] = None, weather: List[int] = None,
                    routes: List[str] = None, smoke: bool = False, limit: int = None):
         """Reset the job queue with specified combinations.
@@ -342,29 +349,32 @@ class ContinuousManager:
         limit=N caps the queue at N jobs, interleaved across agents so a small
         cap still exercises every agent.
         """
-        def _reset(agents_list, weather_list, routes_list):
-            # Smoke preset: smallest representative slice that still touches
-            # every agent. Only fills in defaults the caller didn't specify.
-            # NB: *_tiny.xml files contain hundreds of short routes each, so we
-            # generate single-route *_smoke.xml files instead of using them.
-            if smoke:
-                if routes_list is None:
-                    routes_list = self._ensure_smoke_routes()
-                    if not routes_list:
-                        print("ERROR: could not generate any smoke routes")
-                        return 0
-                    print(f"[smoke] using single-route files: {routes_list}")
-                if weather_list is None:
-                    weather_list = [0]
-                    print("[smoke] using weather [0]")
+        agents_list, weather_list, routes_list = agents, weather, routes
+        # Smoke preset: smallest representative slice that still touches
+        # every agent. Only fills in defaults the caller didn't specify.
+        # NB: *_tiny.xml files contain hundreds of short routes each, so we
+        # generate single-route *_smoke.xml files instead of using them.
+        if smoke:
+            if routes_list is None:
+                routes_list = self._ensure_smoke_routes()
+                if not routes_list:
+                    print("ERROR: could not generate any smoke routes")
+                    return 0
+                print(f"[smoke] using single-route files: {routes_list}")
+            if weather_list is None:
+                weather_list = [0]
+                print("[smoke] using weather [0]")
 
-            # Get valid combinations
-            combinations = self._get_valid_combinations(agents_list, weather_list, routes_list,
-                                                        include_smoke=smoke)
-            if not combinations:
-                print("ERROR: No valid combinations could be generated!")
-                return 0
+        # Get valid combinations
+        combinations = self._get_valid_combinations(agents_list, weather_list, routes_list,
+                                                    include_smoke=smoke)
+        if not combinations:
+            print("ERROR: No valid combinations could be generated!")
+            return 0
 
+        route_scores = self._route_scores(j['route'] for j in combinations)
+
+        def _reset(combinations):
             # Cap total jobs, interleaving by agent so a small limit stays balanced.
             if limit and limit > 0 and len(combinations) > limit:
                 from collections import defaultdict, deque
@@ -399,7 +409,8 @@ class ContinuousManager:
                     'duration': None
                 })
             
-            _atomic_write_json(self.queue_file, {'jobs': jobs, 'total': len(jobs), 'completed': 0})
+            _atomic_write_json(self.queue_file, {'jobs': jobs, 'total': len(jobs), 'completed': 0,
+                                                 'route_difficulty': route_scores})
             
             # IMPORTANT: write an EMPTY gpu status skeleton (no fake login-node rows)
             _atomic_write_json(self.gpu_status_file, self._init_gpu_status_skeleton())
@@ -429,7 +440,7 @@ class ContinuousManager:
                 print(f"  Town {town}: {jobs_by_town[town]} jobs")
             return len(jobs)
         
-        return self._with_lock(lambda: _reset(agents, weather, routes))
+        return self._with_lock(lambda: _reset(combinations))
     
     def reclaim_stale(self, stale_hours: float = 6.0):
         """Recover jobs stuck in 'running' state whose workers are no longer alive.
@@ -547,16 +558,15 @@ class ContinuousManager:
     
     def add_jobs(self, agent: str, weather: List[int] = None, routes: List[str] = None):
         """Add new jobs to the queue"""
-        def _add(agent_name, weather_list, routes_list):
+        combinations = self._get_valid_combinations([agent], weather, routes)
+        if not combinations:
+            return 0
+        route_scores = self._route_scores(j['route'] for j in combinations)
+        def _add(agent_name):
             with open(self.queue_file, 'r') as f:
                 queue_data = json.load(f)
             max_id = max((j['id'] for j in queue_data['jobs']), default=-1)
             job_id = max_id + 1
-            
-            combinations = self._get_valid_combinations([agent_name], weather_list, routes_list)
-            if not combinations:
-                print("ERROR: No valid combinations could be generated!")
-                return 0
             
             new_jobs = []
             for combo in combinations:
@@ -575,6 +585,7 @@ class ContinuousManager:
                 })
                 job_id += 1
             
+            queue_data.setdefault('route_difficulty', {}).update(route_scores)
             queue_data['jobs'].extend(new_jobs)
             queue_data['total'] = len(queue_data['jobs'])
             _atomic_write_json(self.queue_file, queue_data)
@@ -594,7 +605,7 @@ class ContinuousManager:
             
             print(f"Added {len(new_jobs)} new valid jobs for agent '{agent_name}'")
             return len(new_jobs)
-        return self._with_lock(lambda: _add(agent, weather, routes))
+        return self._with_lock(lambda: _add(agent))
     
     def cancel_pending(self, agent: str = None):
         """Cancel pending jobs"""
@@ -765,46 +776,7 @@ class ContinuousManager:
 
         Returns the number of jobs pruned.  Pass dry_run=True to report without writing.
         """
-        import math as _math
-        import xml.etree.ElementTree as _ET
-
-        # ── Difficulty helpers (duplicated locally so this method is self-contained) ─
-        _WEATHER_DIFF = [
-            0.0, 0.5, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 1.5, 2.0,
-            3.5, 4.0, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 4.5, 5.0, 5.5,
-        ]
-
-        def _geo(route_name, _cache={}):
-            if route_name in _cache:
-                return _cache[route_name]
-            try:
-                root = _ET.parse(str(self.routes_dir / route_name)).getroot()
-                scores = []
-                for el in root.findall('route'):
-                    wps = el.findall('waypoint')
-                    if len(wps) < 2:
-                        scores.append(0.0); continue
-                    xs   = [float(w.get('x', 0)) for w in wps]
-                    ys   = [float(w.get('y', 0)) for w in wps]
-                    yaws = [float(w.get('yaw', 0)) % 360 for w in wps]
-                    path = sum(_math.hypot(xs[i+1]-xs[i], ys[i+1]-ys[i]) for i in range(len(xs)-1))
-                    deltas = []
-                    for i in range(1, len(yaws)):
-                        d = abs(yaws[i] - yaws[i-1])
-                        if d > 180: d = 360 - d
-                        deltas.append(d)
-                    scores.append(sum(1 for d in deltas if d > 45) * 2.0
-                                  + path / 500.0 + sum(deltas) / 180.0)
-                v = sum(scores) / len(scores) if scores else 0.0
-            except Exception:
-                v = 0.0
-            _cache[route_name] = v
-            return v
-
-        def _difficulty(agent, route, weather):
-            w = _WEATHER_DIFF[weather] if weather < len(_WEATHER_DIFF) else 2.5
-            return _geo(route) + w
-
+        # All comparisons are within one route, so its constant term cancels.
         def _do_prune():
             try:
                 with open(self.completed_file) as f:
@@ -821,7 +793,7 @@ class ContinuousManager:
             for j in completed_jobs:
                 if j.get('status') == 'completed':
                     key = (j['agent'], j['route'])
-                    d = _difficulty(j['agent'], j['route'], int(j.get('weather', 0)))
+                    d = DifficultyModel.weather_difficulty(j.get('weather', 0))
                     best[key] = max(best.get(key, 0.0), d)
 
             pruned = 0
@@ -831,14 +803,14 @@ class ContinuousManager:
                 key = (j['agent'], j['route'])
                 if key not in best:
                     continue
-                d = _difficulty(j['agent'], j['route'], int(j.get('weather', 0)))
+                d = DifficultyModel.weather_difficulty(j.get('weather', 0))
                 if d < best[key]:
                     if not dry_run:
                         j['status'] = 'skipped'
                     pruned += 1
                     print(f"  {'[dry] ' if dry_run else ''}skip job {j['id']}"
                           f" {j['agent']}/{j['route']} w{j['weather']}"
-                          f" (difficulty {d:.2f} < best {best[key]:.2f})")
+                          f" (weather difficulty {d:.2f} < best {best[key]:.2f})")
 
             if not dry_run and pruned:
                 _atomic_write_json(self.queue_file, q)
@@ -1005,187 +977,15 @@ class ContinuousManager:
             est = rt.get("combinations", {}).get(key, rt.get("default", 3600))
             return int(est)
 
-        def _route_difficulty(route_name, _cache={}):
-            """Parse route XML and return mean per-route geometric difficulty score.
-
-            Score = sharp_turns*2 + path_length_m/500 + total_heading_change_deg/180
-              - sharp_turns: waypoint-to-waypoint heading jumps > 45° (intersections)
-              - path_length: total Euclidean distance along waypoints
-              - total_heading_change: accumulated absolute heading change (curves/loops)
-            Result is memoised — each XML file is parsed at most once per process.
-            """
-            import xml.etree.ElementTree as _ET
-            import math as _math
-            if route_name in _cache:
-                return _cache[route_name]
-            xml_path = self.routes_dir / route_name
-            try:
-                root = _ET.parse(str(xml_path)).getroot()
-                route_scores = []
-                for route_el in root.findall('route'):
-                    wps = route_el.findall('waypoint')
-                    if len(wps) < 2:
-                        route_scores.append(0.0)
-                        continue
-                    xs   = [float(w.get('x',   0.0)) for w in wps]
-                    ys   = [float(w.get('y',   0.0)) for w in wps]
-                    yaws = [float(w.get('yaw', 0.0)) % 360 for w in wps]
-
-                    path_len = sum(
-                        _math.hypot(xs[i+1] - xs[i], ys[i+1] - ys[i])
-                        for i in range(len(xs) - 1)
-                    )
-                    heading_deltas = []
-                    for i in range(1, len(yaws)):
-                        d = abs(yaws[i] - yaws[i - 1])
-                        if d > 180:
-                            d = 360 - d
-                        heading_deltas.append(d)
-                    total_heading = sum(heading_deltas)
-                    sharp_turns   = sum(1 for d in heading_deltas if d > 45)
-
-                    route_scores.append(sharp_turns * 2.0 + path_len / 500.0 + total_heading / 180.0)
-
-                score = sum(route_scores) / len(route_scores) if route_scores else 0.0
-            except Exception:
-                score = 0.0
-            _cache[route_name] = score
-            return score
-
-        # Weather difficulty table indexed by position in _WEATHER_IDS from consolidated_agent.py:
-        # [ClearNoon, ClearSunset, CloudyNoon, CloudySunset, WetNoon, WetSunset,
-        #  MidRainyNoon, MidRainSunset, WetCloudyNoon, WetCloudySunset,
-        #  HardRainNoon, HardRainSunset, SoftRainNoon, SoftRainSunset,
-        #  ClearNight, CloudyNight, WetNight, WetCloudyNight,
-        #  SoftRainNight, MidRainyNight, HardRainNight]
-        _WEATHER_DIFF = [
-            0.0,  # 0  ClearNoon        — baseline, full visibility
-            0.5,  # 1  ClearSunset      — low sun, mild glare
-            0.5,  # 2  CloudyNoon
-            1.0,  # 3  CloudySunset
-            1.5,  # 4  WetNoon          — slippery road surface
-            2.0,  # 5  WetSunset
-            2.5,  # 6  MidRainyNoon     — rain + reduced visibility
-            3.0,  # 7  MidRainSunset
-            1.5,  # 8  WetCloudyNoon
-            2.0,  # 9  WetCloudySunset
-            3.5,  # 10 HardRainNoon     — heavy rain, low visibility
-            4.0,  # 11 HardRainSunset
-            2.0,  # 12 SoftRainNoon
-            2.5,  # 13 SoftRainSunset
-            3.0,  # 14 ClearNight       — darkness, perception-heavy
-            3.5,  # 15 CloudyNight
-            4.0,  # 16 WetNight
-            4.5,  # 17 WetCloudyNight
-            4.5,  # 18 SoftRainNight
-            5.0,  # 19 MidRainyNight
-            5.5,  # 20 HardRainNight    — worst case
-        ]
-
-        def _scenario_difficulty(route_name, _cache={}, _town_cache={}):
-            """Count adversarial trigger locations within 25 m of the route.
-
-            All scenario types (Scenario1..Scenario10) share identical spawn
-            positions in each town JSON — confirmed by inspection. We therefore:
-              1. Extract unique event positions from any one type.
-              2. For each route, count how many of those positions are within
-                 RADIUS metres of at least one waypoint (inner loop short-circuits).
-              3. Deduplicate hits at 20 m grid resolution to avoid over-counting
-                 the multiple offset variations clustered around each road point.
-              4. Scale by mean scenario-type difficulty weight × SCALE.
-
-            TYPE_WEIGHT reflects hazard severity:
-              Scenario1  — slow leading vehicle (low challenge)
-              Scenario3  — cut-in vehicle
-              Scenario4  — stationary obstacle
-              Scenario7  — pedestrian at marked crossing
-              Scenario8  — jaywalking pedestrian
-              Scenario9  — sudden appearance (pedestrian/cyclist from occluded area)
-              Scenario10 — slow vehicle + secondary hazard
-            """
-            import re as _re, xml.etree.ElementTree as _ET, math as _math
-
-            if route_name in _cache:
-                return _cache[route_name]
-
-            m = _re.search(r'town(\d+)', route_name, _re.IGNORECASE)
-            if not m:
-                _cache[route_name] = 0.0
-                return 0.0
-
-            town_tag = f"town{m.group(1).zfill(2)}"
-
-            if town_tag not in _town_cache:
-                TYPE_WEIGHT = {
-                    'Scenario1':  1.0,
-                    'Scenario3':  3.0,
-                    'Scenario4':  2.0,
-                    'Scenario7':  2.5,
-                    'Scenario8':  3.5,
-                    'Scenario9':  4.5,
-                    'Scenario10': 2.0,
-                }
-                try:
-                    spath = self.scenarios_dir / f"{town_tag}_all_scenarios.json"
-                    with open(str(spath)) as _f:
-                        sdata = json.load(_f)
-                    town_key = list(sdata['available_scenarios'][0].keys())[0]
-                    slist = sdata['available_scenarios'][0][town_key]
-
-                    # Unique positions (all types share the same set — verified)
-                    evt_pos = list({
-                        (round(ev['transform']['x'], 1), round(ev['transform']['y'], 1))
-                        for ev in slist[0]['available_event_configurations']
-                    })
-
-                    ws = [TYPE_WEIGHT.get(s['scenario_type'], 2.0) for s in slist]
-                    mean_w = sum(ws) / len(ws) if ws else 2.0
-                    _town_cache[town_tag] = (evt_pos, mean_w)
-                except Exception:
-                    _town_cache[town_tag] = ([], 2.0)
-
-            evt_pos, mean_w = _town_cache[town_tag]
-            if not evt_pos:
-                _cache[route_name] = 0.0
-                return 0.0
-
-            RADIUS = 25.0   # metres — distance from waypoint to trigger location
-            SCALE  = 0.25   # per hit-cell contribution (calibrated to geometry score scale)
-
-            try:
-                root = _ET.parse(str(self.routes_dir / route_name)).getroot()
-                route_scores = []
-                for route_el in root.findall('route'):
-                    wps = [
-                        (float(w.get('x', 0.0)), float(w.get('y', 0.0)))
-                        for w in route_el.findall('waypoint')
-                    ]
-                    hit_cells = set()
-                    for ex, ey in evt_pos:
-                        for wx, wy in wps:
-                            if _math.hypot(wx - ex, wy - ey) <= RADIUS:
-                                hit_cells.add((int(ex // 20), int(ey // 20)))
-                                break   # one waypoint match is enough per event
-                    route_scores.append(len(hit_cells) * mean_w * SCALE)
-                score = sum(route_scores) / len(route_scores) if route_scores else 0.0
-            except Exception:
-                score = 0.0
-
-            _cache[route_name] = score
-            return score
-
-        def _job_difficulty(job):
-            route        = job.get('route', '')
-            route_score  = _route_difficulty(route) + _scenario_difficulty(route)
-            weather_idx  = int(job.get('weather', 0))
-            weather_score = _WEATHER_DIFF[weather_idx] if weather_idx < len(_WEATHER_DIFF) else 2.5
-            return route_score + weather_score
-
         def _illum_bin(job):
             # Illumination bin of a job's weather preset (see tools/weather_axes.py):
             #   idx 0-13 alternate Noon (even) / Sunset (odd); 14-20 are Night (sun -90).
             w = int(job.get('weather', 0))
             return 'night' if w >= 14 else ('sunset' if w % 2 else 'noon')
+
+        # Legacy queues acquire their cache on first use. Parse outside the
+        # scheduler lock and merge only route names still present on reservation.
+        recovered_scores = {}
 
         def _reserve_next():
             with open(self.queue_file, 'r') as f:
@@ -1225,6 +1025,12 @@ class ContinuousManager:
                         k = (j.get('agent', ''), _illum_bin(j))
                         _cov[k] = _cov.get(k, 0) + 1
 
+            route_scores = q.setdefault('route_difficulty', {})
+            missing = {j['route'] for j in pending} - route_scores.keys()
+            if missing - recovered_scores.keys():
+                return missing
+            route_scores.update((name, recovered_scores[name]) for name in missing)
+
             def _sort_key(j):
                 c = _cov.get((j.get('agent', ''), _illum_bin(j)), 0)
                 under = _quota > 0 and c < _quota
@@ -1232,14 +1038,12 @@ class ContinuousManager:
                     j.get('attempts', 0),      # fewest attempts first (fair retries)
                     0 if under else 1,         # coverage-deficit bins first (until quota)
                     c if under else 0,         # within coverage: least-covered bin first
-                    -_job_difficulty(j),       # hardest first (primary once quotas met)
+                    -(route_scores[j['route']] + DifficultyModel.weather_difficulty(j['weather'])),       # hardest first (primary once quotas met)
                     j.get('agent', ''),        # interleave agents within a tier
                     -_estimate_sec(j),         # longest first (tiebreak)
                 )
 
-            pending.sort(key=_sort_key)
-
-            job = pending[0]
+            job = min(pending, key=_sort_key)
             job['status'] = 'running'
             job['attempts'] = int(job.get('attempts', 0)) + 1
 
@@ -1252,11 +1056,16 @@ class ContinuousManager:
             _atomic_write_json(self.queue_file, q)
             return job
 
-
-        job = self._with_lock(_reserve_next)
-        if not job:
-            print("No pending jobs remain. Nothing to run.")
+        reservation = self._with_lock(_reserve_next)
+        while isinstance(reservation, set):
+            recovered_scores.update(self._route_scores(reservation))
+            reservation = self._with_lock(_reserve_next)
+        if not reservation:
+            print("No pending job is available on this worker.")
             return 2
+
+        job = reservation
+
 
         # Resolve paths
         agent_name = job['agent']
