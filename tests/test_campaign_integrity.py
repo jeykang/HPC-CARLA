@@ -35,6 +35,20 @@ def test_atomic_checkpoint_keeps_previous_contents_and_mode(tmp_path):
     assert list(tmp_path.iterdir()) == [path]
 
 
+def test_statistics_kilometres_and_failure_reason(tmp_path):
+    stats = StatisticsManager()
+    for i, (length, pct) in enumerate([(1000, 50), (250, 100)]):
+        stats.set_route(str(i), i)
+        config = SimpleNamespace(index=i, trajectory=[SimpleNamespace(x=x, y=0, z=0) for x in (0, length)])
+        stats.set_scenario(SimpleNamespace(timeout_node=SimpleNamespace(timeout=True), get_criteria=lambda: []))
+        record = stats.compute_route_statistics(config, failure="Agent crashed")
+        assert record.status == "Failed - Agent crashed"
+        record.scores["score_route"] = pct
+        record.infractions["red_light"].append("light")
+    overall = stats.compute_global_statistics(2)
+    assert overall.infractions["red_light"] == pytest.approx(2 / 0.75)
+
+
 def test_weather_resolved_when_parsing_route(tmp_path, monkeypatch):
     import importlib.util
     from unittest.mock import MagicMock

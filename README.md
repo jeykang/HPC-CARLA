@@ -266,7 +266,8 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
   [Source annotations](https://github.com/autonomousvision/transfuser/tree/21bdb7eaf3aa9fa95219329883d520b3d48e4892/leaderboard/data/training/scenarios)
   · [License](leaderboard/data/scenarios/TransFuser-LICENSE)
 - **Weather and statistics.** The evaluator now uses the queued preset when setting up the route
-  and its headlights. Agent tick errors produce a route record.
+  and its headlights. Agent tick errors produce a route record. Global infraction rates divide
+  total events by total driven kilometres. Archived scores retain the calculation used at collection.
 - **Launcher.** The non-persistent ("original") mode and its two scripts were removed.
 
 ---

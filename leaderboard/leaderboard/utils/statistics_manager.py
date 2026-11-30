@@ -209,26 +209,28 @@ class StatisticsManager(object):
         global_record.index = -1
         global_record.status = 'Completed'
 
+        driven_km = 0.0
         if self._registry_route_records:
             for route_record in self._registry_route_records:
                 global_record.scores['score_route'] += route_record.scores['score_route']
                 global_record.scores['score_penalty'] += route_record.scores['score_penalty']
                 global_record.scores['score_composed'] += route_record.scores['score_composed']
 
-                for key in global_record.infractions.keys():
-                    route_length_kms = max(route_record.scores['score_route'] * route_record.meta['route_length'] / 1000.0, 0.001)
-                    if isinstance(global_record.infractions[key], list):
-                        global_record.infractions[key] = len(route_record.infractions[key]) / route_length_kms
-                    else:
-                        global_record.infractions[key] += len(route_record.infractions[key]) / route_length_kms
+                driven_km += (route_record.scores['score_route'] / 100.0
+                              * route_record.meta['route_length'] / 1000.0)
+                for key, events in route_record.infractions.items():
+                    global_record.infractions[key].extend(events)
 
-                if route_record.status is not 'Completed':
+                if route_record.status != 'Completed':
                     global_record.status = 'Failed'
                     if 'exceptions' not in global_record.meta:
                         global_record.meta['exceptions'] = []
                     global_record.meta['exceptions'].append((route_record.route_id,
                                                              route_record.index,
                                                              route_record.status))
+
+        for key, events in global_record.infractions.items():
+            global_record.infractions[key] = len(events) / max(driven_km, 0.001)
 
         global_record.scores['score_route'] /= float(total_routes)
         global_record.scores['score_penalty'] /= float(total_routes)
