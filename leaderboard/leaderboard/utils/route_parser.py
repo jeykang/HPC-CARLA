@@ -310,6 +310,9 @@ class RouteParser(object):
         # Keep track of the trigger ids being added
         latest_trigger_id = 0
 
+        if world_annotations and route_name not in world_annotations:
+            raise ValueError("No scenario annotations for {} (found {})".format(
+                route_name, ", ".join(world_annotations)))
         for town_name in world_annotations.keys():
             if town_name != route_name:
                 continue

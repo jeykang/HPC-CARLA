@@ -260,6 +260,11 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
 - **Interrupted jobs.** With data collection on, `reclaim` used to record an interrupted job as
   completed once one of its routes had finished. It now requeues the job unless the whole route
   file was evaluated.
+- **Town07 and Town10HD.** The previous files contained Town02 triggers. The replacements combine
+  the seven town-specific scenario definitions from TransFuser at revision
+  `21bdb7eaf3aa9fa95219329883d520b3d48e4892`. Historical runs on these maps used the old files.
+  [Source annotations](https://github.com/autonomousvision/transfuser/tree/21bdb7eaf3aa9fa95219329883d520b3d48e4892/leaderboard/data/training/scenarios)
+  · [License](leaderboard/data/scenarios/TransFuser-LICENSE)
 - **Launcher.** The non-persistent ("original") mode and its two scripts were removed.
 
 ---
