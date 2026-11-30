@@ -38,10 +38,11 @@ process while its stand-in evaluator is active and checks recovery on either sid
 
 ## Tier 2 — heavy, in-container (`heavy` marker, excluded by default)
 
-Builds each agent's real pipeline from its YAML, instantiating every module
-including model-weight loading. Catches construction/shape bugs (e.g. a
-state_dict size mismatch) without a cluster round-trip. Needs `numpy`, `torch`,
-and the model weights, so run it inside the SIF:
+Each agent's YAML goes through setup and at least one full inference tick with synthetic
+sensor packets and a route plan. The test advances past warm-up and checks steering,
+throttle and brake, exercising models that load their weights on the first forward pass.
+It requires the configured weights, model dependencies and a CUDA GPU. Missing weight
+files on a GPU fail the test.
 
 ```bash
 singularity exec --nv carla_official.sif bash -lc \
