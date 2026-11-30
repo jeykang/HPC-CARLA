@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "scenario_runner"))
 
 from leaderboard.utils import checkpoint_tools
 from leaderboard.utils.statistics_manager import StatisticsManager
+from manage_continuous import _attempt_checkpoint
 
 
 def checkpoint(n=1):
@@ -21,6 +22,21 @@ def checkpoint(n=1):
         "progress": [n, n], "records": [
             {"index": i, "route_id": "RouteScenario_%d" % i, "status": "Completed",
              "scores": {"score_composed": 100, "score_route": 100}} for i in range(n)]}}
+
+
+@pytest.mark.parametrize("fault", ["record_count", "duplicate_index", "missing_data"])
+def test_reject_inconsistent_completion(tmp_path, fault):
+    data = checkpoint(2)
+    manifest = {"attempt_id": "current"}
+    if fault == "record_count":
+        data["_checkpoint"]["progress"] = [1, 1]
+    elif fault == "duplicate_index":
+        data["_checkpoint"]["records"][1]["index"] = 0
+    elif fault == "missing_data":
+        data["entry_status"] = "Finished with missing data"
+    (tmp_path / "results.json").write_text(json.dumps(data))
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    assert not _attempt_checkpoint(tmp_path, {"attempt_id": "current"})[0]
 
 
 def test_atomic_checkpoint_keeps_previous_contents_and_mode(tmp_path):
@@ -47,6 +63,14 @@ def test_statistics_kilometres_and_failure_reason(tmp_path):
         record.infractions["red_light"].append("light")
     overall = stats.compute_global_statistics(2)
     assert overall.infractions["red_light"] == pytest.approx(2 / 0.75)
+
+    data = checkpoint(2)
+    data["_checkpoint"]["records"][1]["index"] = 0
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Incomplete"):
+        stats.save_global_record(overall, [], 2, str(path))
+    assert json.loads(path.read_text())["entry_status"] == "Finished with missing data"
 
 
 def test_weather_resolved_when_parsing_route(tmp_path, monkeypatch):

@@ -455,25 +455,6 @@ class ContinuousManager:
             try: return f"map_{int(tn):02d}"
             except: return f"map_{tn or 'unknown'}"
 
-        def _read_checkpoint(results_path):
-            """(whole_file_done, _checkpoint dict) from a leaderboard results.json.
-
-            The evaluator advances _checkpoint.progress = [done, total] after each
-            route and writes entry_status 'Finished...' only after the last one,
-            which is the same condition under which it exits 0.
-            """
-            try:
-                with open(results_path) as rf:
-                    lb = json.load(rf)
-                cp = lb.get('_checkpoint') or {}
-                progress = cp.get('progress') or []
-                all_routes = (len(progress) == 2 and int(progress[1]) > 0
-                              and int(progress[0]) >= int(progress[1]))
-                finished = str(lb.get('entry_status') or '').startswith('Finished')
-                return (all_routes and finished), cp
-            except Exception:
-                return False, {}
-
         def _reclaim():
             with open(self.queue_file, 'r') as f:
                 q = json.load(f)
@@ -503,7 +484,7 @@ class ContinuousManager:
                 if job.get('repeat') is not None:  # same suffix run_next_job applies
                     save_path = '%s_rep%02d' % (save_path, int(job['repeat']))
 
-                whole_file_done, cp = _read_checkpoint(Path(save_path) / 'results.json')
+                whole_file_done, cp = _attempt_checkpoint(save_path, job)
                 if whole_file_done:
                     # The evaluation finished — mark completed and archive it.
                     job['status']   = 'completed'
@@ -1586,6 +1567,11 @@ class ContinuousManager:
         # otherwise only cleared if this same job reruns on this node.
         self._purge_sensor_stage(save_path)
 
+        complete, checkpoint = _attempt_checkpoint(save_path, job)
+        if rc == 0 and not complete:
+            print("[run] evaluator exited successfully with an incomplete checkpoint", file=sys.stderr)
+            rc = 1
+
         def _finish():
             duration = int(end_ts - start_ts)
             with open(self.queue_file, 'r') as f:
@@ -1609,11 +1595,8 @@ class ContinuousManager:
             entry['duration'] = int(end_ts - start_ts)
 
             # Parse leaderboard scores from results.json if available.
-            results_path = Path(save_path) / 'results.json'
             try:
-                with open(results_path) as _rf:
-                    lb = json.load(_rf)
-                records = lb.get('_checkpoint', {}).get('records', [])
+                records = checkpoint.get('records', [])
                 if records:
                     composed = [r['scores']['score_composed'] for r in records if 'scores' in r]
                     route_pct = [r['scores']['score_route']    for r in records if 'scores' in r]
@@ -1643,6 +1626,24 @@ class ContinuousManager:
 
         self._with_lock(_finish)
         return rc
+
+def _attempt_checkpoint(save_path, job):
+    """Return completion and available route records belonging to this attempt."""
+    directory = Path(save_path)
+    data = _safe_read_json(directory / 'results.json')
+    checkpoint = data.get('_checkpoint') if isinstance(data, dict) else None
+    if not isinstance(checkpoint, dict):
+        return False, {}
+    progress = checkpoint.get('progress')
+    records = checkpoint.get('records')
+    complete = (data.get('entry_status') in ('Finished', 'Finished with agent errors')
+                and isinstance(progress, list) and len(progress) == 2
+                and all(type(n) is int for n in progress) and progress[1] > 0
+                and isinstance(records, list) and progress[0] == progress[1] == len(records)
+                and all(isinstance(r, dict) and type(r.get('index')) is int and r['index'] == i
+                        for i, r in enumerate(records)))
+    return complete, checkpoint
+
 
 def _safe_read_json(path: Path):
     try:

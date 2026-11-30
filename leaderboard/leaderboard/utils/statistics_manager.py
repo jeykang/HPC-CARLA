@@ -299,10 +299,9 @@ class StatisticsManager(object):
         route_records = data["_checkpoint"]["records"]
         progress = data["_checkpoint"]["progress"]
 
-        if progress[1] != total_routes:
-            raise Exception('Critical error with the route registry.')
-
-        if len(route_records) != total_routes or progress[0] != progress[1]:
+        if (total_routes <= 0 or progress != [total_routes, total_routes]
+                or len(route_records) != total_routes
+                or any(route.get('index') != i for i, route in enumerate(route_records))):
             entry_status = "Finished with missing data"
             eligible = False
         else:
@@ -317,6 +316,8 @@ class StatisticsManager(object):
         data['eligible'] = eligible
 
         save_dict(endpoint, data)
+        if not eligible:
+            raise ValueError('Incomplete route records in {}'.format(endpoint))
 
     @staticmethod
     def save_sensors(sensors, endpoint):
