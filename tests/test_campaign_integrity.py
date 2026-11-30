@@ -1,4 +1,5 @@
 """Campaign regressions that exercise the real scheduler and file formats without CARLA."""
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -10,6 +11,27 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "scenario_runner"))
+
+from leaderboard.utils import checkpoint_tools
+
+
+def checkpoint(n=1):
+    return {"entry_status": "Finished", "_checkpoint": {
+        "progress": [n, n], "records": [
+            {"index": i, "route_id": "RouteScenario_%d" % i, "status": "Completed",
+             "scores": {"score_composed": 100, "score_route": 100}} for i in range(n)]}}
+
+
+def test_atomic_checkpoint_keeps_previous_contents_and_mode(tmp_path):
+    path = tmp_path / "results.json"
+    checkpoint_tools.save_dict(str(path), checkpoint())
+    path.chmod(0o640)
+    with pytest.raises(TypeError):
+        checkpoint_tools.save_dict(str(path), {"records": [object()]})
+    assert json.loads(path.read_text()) == checkpoint()
+    checkpoint_tools.save_dict(str(path), checkpoint(2))
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_weather_resolved_when_parsing_route(tmp_path, monkeypatch):

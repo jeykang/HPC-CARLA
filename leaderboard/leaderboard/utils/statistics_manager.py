@@ -11,7 +11,6 @@ This module contains a statistics manager for the CARLA AD leaderboard
 
 from __future__ import print_function
 
-from dictor import dictor
 import math
 import sys
 
@@ -90,7 +89,7 @@ class StatisticsManager(object):
     def resume(self, endpoint):
         data = fetch_dict(endpoint)
 
-        if data and dictor(data, '_checkpoint.records'):
+        if data and data.get('_checkpoint', {}).get('records'):
             records = data['_checkpoint']['records']
 
             for record in records:
@@ -337,5 +336,4 @@ class StatisticsManager(object):
     @staticmethod
     def clear_record(endpoint):
         if not endpoint.startswith(('http:', 'https:', 'ftp:')):
-            with open(endpoint, 'w') as fd:
-                fd.truncate(0)
+            save_dict(endpoint, create_default_json_msg())
