@@ -82,14 +82,6 @@ def load(csv_path, model, count_crashes=False, stats=None):
     return rows
 
 
-def normalize(rows, keys):
-    for k in keys:
-        vs = [r["feat"][k] for r in rows]
-        lo, hi = min(vs), max(vs); span = (hi - lo) or 1.0
-        for r in rows:
-            r["feat"][k] = (r["feat"][k] - lo) / span
-
-
 def _auc(pairs):
     """Mann-Whitney AUC from (pred, label) pairs; None if one class absent."""
     pos = [p for p, y in pairs if y == 1.0]; neg = [p for p, y in pairs if y == 0.0]
@@ -121,21 +113,39 @@ def cv_predict(rows, keys):
     for f in range(FOLDS):
         train = [r for r in rows if r["fold"] != f]
         test = [r for r in rows if r["fold"] == f]
-        if not test: continue
-        if not train or len({r["fail"] for r in train}) < 2:
-            base = sum(r["fail"] for r in train) / len(train) if train else 0.5
+        if not train or not test:
+            continue
+        if not keys or len({r["fail"] for r in train}) < 2:
+            base = sum(r["fail"] for r in train) / len(train)
             pairs += [(base, r["fail"]) for r in test]; continue
-        X = [[r["feat"][k] for k in keys] for r in train]; y = [r["fail"] for r in train]
+        scales = {}
+        for key in set(keys).intersection(("geom", "scen", "scalar")):
+            values = [r["feat"][key] for r in train]
+            low = min(values)
+            scales[key] = (low, max(values) - low or 1.0)
+
+        def features(row):
+            values = []
+            for key in keys:
+                value = row["feat"][key]
+                if key in scales:
+                    low, span = scales[key]
+                    value = max(0.0, (value - low) / span)
+                values.append(value)
+            return values
+
+        X = [features(r) for r in train]
+        y = [r["fail"] for r in train]
         lam, _ = fit_noisy_or(X, y)
         for r in test:
-            eta = sum(lam[i] * r["feat"][k] for i, k in enumerate(keys))
+            eta = sum(weight * value for weight, value in zip(lam, features(r)))
             pairs.append((1.0 - math.exp(-min(max(eta, 0.0), 50.0)), r["fail"]))
     return pairs
 
 
 def evaluate(rows, label):
     n = len(rows); fr = sum(r["fail"] for r in rows) / n if n else 0.0
-    null_pairs = [(fr, r["fail"]) for r in rows]
+    null_pairs = cv_predict(rows, [])
     sc = cv_predict(rows, ["scalar"])
     mu = cv_predict(rows, MULTI_AXES)
     ll_null, ll_sc, ll_mu = _logloss(null_pairs), _logloss(sc), _logloss(mu)
@@ -168,7 +178,6 @@ def main(argv):
     if not rows:
         print("No usable rows in the CSV.", file=sys.stderr)
         return 1
-    normalize(rows, ["geom", "scen", "scalar"])   # weather axes already [0,1]
     if stats.get("excluded_non_driving"):
         print(f"Excluded {stats['excluded_non_driving']} route-evals that are not driving outcomes "
               f"(simulator crash / agent error).")
