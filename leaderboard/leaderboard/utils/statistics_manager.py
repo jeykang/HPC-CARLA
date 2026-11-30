@@ -126,6 +126,7 @@ class StatisticsManager(object):
         # fetch latest record to fill in
         route_record = self._registry_route_records[index]
 
+        evaluation_error = failure
         target_reached = False
         score_penalty = 1.0
         score_route = 0.0
@@ -191,7 +192,9 @@ class StatisticsManager(object):
         route_record.scores['score_composed'] = max(score_route*score_penalty, 0.0)
 
         # update status
-        if target_reached:
+        if evaluation_error:
+            route_record.status = 'Failed - ' + evaluation_error
+        elif target_reached:
             route_record.status = 'Completed'
         else:
             route_record.status = 'Failed'
@@ -303,7 +306,8 @@ class StatisticsManager(object):
         else:
             for route in route_records:
                 route_status = route["status"]
-                if "Agent" in route_status:
+                if route_status in ("Failed - Agent crashed", "Failed - Agent couldn't be set up",
+                                    "Failed - Agent's sensors were invalid"):
                     entry_status = "Finished with agent errors"
                     break
 

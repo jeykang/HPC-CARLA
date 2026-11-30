@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "scenario_runner"))
 
 from leaderboard.utils import checkpoint_tools
+from leaderboard.utils.statistics_manager import StatisticsManager
 
 
 def checkpoint(n=1):
@@ -65,3 +66,63 @@ def test_weather_resolved_when_parsing_route(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="No scenario annotations for Town07"):
         parser.scan_route_for_scenarios("Town07", [], {"Town02": []})
     assert parser.scan_route_for_scenarios("Town07", [], {}) == ({}, {})
+
+
+@pytest.mark.parametrize("agent_error", [True, False])
+def test_evaluator_checkpoints_tick_errors_and_uses_night_lights(tmp_path, monkeypatch, agent_error):
+    import importlib.util
+    from unittest.mock import MagicMock
+    import carla
+
+    # Keep the real evaluator and statistics manager. Substitute its CARLA,
+    # scenario-runner and package-version interfaces to exercise the route lifecycle.
+    class AgentError(Exception):
+        pass
+
+    vehicle = Mock()
+    scenario = Mock(ego_vehicles=[vehicle])
+    scenario.scenario.timeout_node.timeout = False
+    scenario.scenario.get_criteria.return_value = []
+    dependencies = {
+        "srunner.scenariomanager.carla_data_provider": {},
+        "srunner.scenariomanager.timer": {"GameTime": Mock()},
+        "srunner.scenariomanager.watchdog": {"Watchdog": Mock()},
+        "leaderboard.scenarios.scenario_manager": {"ScenarioManager": Mock()},
+        "leaderboard.scenarios.route_scenario": {"RouteScenario": Mock(return_value=scenario)},
+        "leaderboard.envs.sensor_interface": {"SensorInterface": Mock(), "SensorConfigurationInvalid": ValueError},
+        "leaderboard.autoagents.agent_wrapper": {"AgentWrapper": Mock(), "AgentError": AgentError},
+        "leaderboard.utils.route_indexer": {"RouteIndexer": Mock()},
+        "pkg_resources": {}, "distutils.version": {"LooseVersion": str},
+    }
+    for name, symbols in dependencies.items():
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**symbols))
+    monkeypatch.setattr(carla, "VehicleLightState", int)
+    spec = importlib.util.spec_from_file_location("test_evaluator", ROOT / "leaderboard/leaderboard/leaderboard_evaluator.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    ev = object.__new__(module.LeaderboardEvaluator)
+    ev.statistics_manager = StatisticsManager()
+    ev._agent_watchdog = Mock()
+    ev.module_agent = SimpleNamespace(get_entry_point=lambda: "Agent", Agent=Mock())
+    ev.sensors = ["already validated"]
+    ev._load_and_wait_for_world = Mock()
+    ev._prepare_ego_vehicles = Mock()
+    ev._vehicle_lights = 3
+    ev.world = Mock()
+    ev._cleanup = Mock()
+    ev.manager = MagicMock(scenario_duration_system=1, scenario_duration_game=1)
+    ev.manager.run_scenario.side_effect = AgentError() if agent_error else RuntimeError()
+    args = SimpleNamespace(checkpoint=str(tmp_path / "results.json"), agent_config="", debug=0, record="")
+    config = SimpleNamespace(index=0, name="RouteScenario_0", repetition_index=0, town="Town07",
+                             weather=SimpleNamespace(sun_altitude_angle=-90), ego_vehicles=[], trajectory=[])
+    if agent_error:
+        ev._load_and_run_scenario(args, config)
+    else:
+        with pytest.raises(SystemExit):
+            ev._load_and_run_scenario(args, config)
+    data = json.loads(Path(args.checkpoint).read_text())
+    record, = data["_checkpoint"]["records"]
+    assert record["status"] == ("Failed - Agent crashed" if agent_error else "Failed - Simulation crashed")
+    assert data["entry_status"] == ("Started" if agent_error else "Crashed")
+    ev.manager.stop_scenario.assert_called_once_with()
+    vehicle.set_light_state.assert_called_once_with(3)
