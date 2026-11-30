@@ -1,6 +1,7 @@
 """Campaign regressions that exercise the real scheduler and file formats without CARLA."""
 import json
 from pathlib import Path
+import socket
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,6 +17,7 @@ from leaderboard.utils import checkpoint_tools
 from leaderboard.utils.statistics_manager import StatisticsManager
 from manage_continuous import ContinuousManager, _attempt_checkpoint
 from team_code import sensor_stager
+from tools import harvest_results
 
 
 def checkpoint(n=1):
@@ -87,6 +89,44 @@ def test_final_shard_failure_preserves_frames_through_worker_cleanup(tmp_path, m
     sensor_stager.SensorStager(final_dir, stage_root=str(stage))
     assert (Path(stager.stage) / "rgb/image").read_bytes() == b"frame"
     assert not (Path(final_dir) / "shard_manifest.json").exists()
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_worker_attempt_isolation_and_seed(tmp_path, monkeypatch, valid):
+    # Exercise the normal worker command with a stand-in evaluator.
+    dataset = tmp_path / "dataset"
+    state = tmp_path / "state"
+    monkeypatch.setenv("PROJECT_ROOT", str(ROOT))
+    monkeypatch.setenv("DATASET_DIR", str(dataset))
+    monkeypatch.setenv("RUN_SEED", "407")
+    manager = ContinuousManager(state)
+    name = "routes_town07_tiny.xml"
+    assert manager.reset_queue(["tcp"], [14], [name]) == 1
+    run = dataset / "tcp/weather_14/map_07/routes_town07_tiny"
+
+    fixture = tmp_path / "fixture.json"
+    data = checkpoint()
+    if not valid:
+        data["entry_status"] = "Finished with missing data"
+    fixture.write_text(json.dumps(data))
+    evaluator = tmp_path / "evaluate.py"
+    evaluator.write_text(
+        "import sys, shutil\nfrom manage_continuous import ContinuousManager\n"
+        "assert sys.argv[3:] == ['407', '407']\n"
+        "shutil.copyfile(sys.argv[1], sys.argv[2])\n")
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setenv("EVAL_CMD_TEMPLATE", f'"{sys.executable}" "{evaluator}" "{fixture}" "{{CHECKPOINT}}" {{TM_SEED}} {{PROVIDER_SEED}}')
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        rc = manager.run_next_job(port=listener.getsockname()[1])
+    assert (rc == 0) == valid
+    job, = json.loads(manager.queue_file.read_text())["jobs"]
+    assert job["status"] == ("completed" if valid else "failed")
+    manifest = json.loads((run / "manifest.json").read_text())
+    assert manifest["seed"] == job["effective_seed"] == 407
+    rows, _ = harvest_results.harvest([job], dataset)
+    assert rows[0]["seed"] == 407
 
 
 def test_weather_resolved_when_parsing_route(tmp_path, monkeypatch):

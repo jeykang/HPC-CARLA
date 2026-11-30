@@ -266,9 +266,8 @@ def rows_from_checkpoint(data, job):
             "route_length": _num(meta.get("route_length")),
             "job_status": job.get("status"),
             "job_id": job.get("id"),
-            # Per-job seed if present (P2 repeat-variance jobs), else the campaign
-            # RUN_SEED default (2000) — lets the paper split pre/post-P2 evals (§E).
-            "seed": job.get("seed", 2000),
+            # harvest() also checks the manifest from this attempt.
+            "seed": job.get("effective_seed", job.get("seed")),
         }
         for key, col in INFRACTION_COLUMNS:
             row[col] = _infraction_count(infr.get(key))
@@ -307,7 +306,7 @@ def harvest(jobs, dataset_dir):
     counters.jobs_finished = len(jobs)
 
     # Parse each unique path once (several jobs can map to one condition/path).
-    parse_cache = {}   # abs path -> (rows, progress_done, n_records) | None(corrupt/missing)
+    parse_cache = {}   # abs path -> (rows, progress_done, n_records, manifest) | None(corrupt/missing)
 
     by_key = {}        # dedupe key -> {"progress": int, "nrec": int, "row": row}
 
@@ -326,7 +325,8 @@ def harvest(jobs, dataset_dir):
         # Re-extract rows with THIS job's status/id (the file content is shared,
         # but job_status/job_id are per-job — matters when a path is referenced
         # by more than one finished job).
-        data_rows, progress_done, n_rec = parsed
+        data_rows, progress_done, n_rec, manifest = parsed
+        seed = manifest.get("seed", job.get("effective_seed", job.get("seed")))
         for base in data_rows:
             counters.records_seen += 1
             row = dict(base)
@@ -336,7 +336,7 @@ def harvest(jobs, dataset_dir):
             row["weather"] = job.get("weather", row["weather"])
             row["job_status"] = job.get("status")
             row["job_id"] = job.get("id")
-            row["seed"] = job.get("seed", 2000)
+            row["seed"] = seed
             row.update(_weather_cols(row["weather"]))
 
             key = (row["agent"], str(row["weather"]), str(row["town"]),
@@ -372,7 +372,7 @@ def _route_id_sort(rid):
 
 
 def _parse_file(abspath, counters):
-    """Parse one results.json. Returns (rows, progress_done, n_records) or None."""
+    """Parse one results.json. Returns (rows, progress_done, n_records, manifest) or None."""
     if not os.path.isfile(abspath):
         counters.files_missing += 1
         return None
@@ -401,7 +401,12 @@ def _parse_file(abspath, counters):
             progress_done = n_rec
     else:
         progress_done = n_rec
-    return rows, progress_done, n_rec
+    try:
+        with open(Path(abspath).with_name("manifest.json")) as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        manifest = {}
+    return rows, progress_done, n_rec, manifest if isinstance(manifest, dict) else {}
 
 
 # =============================================================================

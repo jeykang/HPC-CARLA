@@ -1044,6 +1044,8 @@ class ContinuousManager:
                 )
 
             job = min(pending, key=_sort_key)
+            seed = job.get('seed')
+            job['effective_seed'] = int(os.environ.get('RUN_SEED', '2000') if seed is None else seed)
             job['status'] = 'running'
             job['attempts'] = int(job.get('attempts', 0)) + 1
 
@@ -1162,13 +1164,7 @@ class ContinuousManager:
         # A single RUN_SEED determines both the scenario-spawn RNG
         # (CarlaDataProvider) and the traffic-manager device seed, so every agent
         # faces identical scenarios (fair comparison) and any run is reproducible.
-        seed = int(os.environ.get('RUN_SEED', '2000'))
-        # P2 repeat-variance: a per-job 'seed' overrides the run-global RUN_SEED so
-        # identical (agent,route,weather) triples can be re-evaluated under different
-        # closed-loop RNG (traffic-manager + scenario spawns). Normal jobs carry no
-        # 'seed' -> the fixed reproducible seed is used exactly as before.
-        if job.get('seed') is not None:
-            seed = int(job['seed'])
+        seed = job['effective_seed']
 
         if 'WEATHER_PRESET' in os.environ and os.environ['WEATHER_PRESET'].strip():
             env['WEATHER_PRESET'] = os.environ['WEATHER_PRESET'].strip()

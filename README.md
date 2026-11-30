@@ -96,6 +96,9 @@ The exception is a job whose `results.json` shows that its whole route file had 
 evaluated, which is recorded as completed. A requeued job starts its route file from the first
 route again and replaces its job directory.
 
+The harvester reads each attempt's seed from its manifest or queue entry. Older results without a
+recorded seed have a blank CSV field.
+
 ### Scheduling — job-first, hardest-first, coverage-aware
 `manage_continuous.py` sorts pending jobs by
 `(attempts, coverage_deficit, coverage_count, −difficulty, agent, −est)`:
