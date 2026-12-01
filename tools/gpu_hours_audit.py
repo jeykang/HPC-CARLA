@@ -14,6 +14,10 @@ Stdlib only. Run against the original-campaign backup (default) or any queue sta
 """
 import argparse, json, statistics
 from datetime import datetime
+try:
+    from .attempt_history import attempt_key
+except ImportError:
+    from attempt_history import attempt_key
 
 CAP_S = 3600  # JOB_TIMEOUT
 
@@ -34,13 +38,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--queue", default="collection_state/job_queue.prezerowsmoke_20260715.json")
     ap.add_argument("--completed", default="collection_state/completed_jobs.prezerowsmoke_20260715.json")
+    ap.add_argument("--boots", type=int, help="Observed successful boots for the supplied campaign")
     a = ap.parse_args()
+    if a.boots is not None and a.boots < 0:
+        ap.error("--boots must be nonnegative")
 
     q = _load(a.queue)
-    byid = {j["id"]: j for j in q}
+    byid = {attempt_key(j): j for j in q}
     try:
         for j in _load(a.completed):
-            byid[j["id"]] = j
+            byid[attempt_key(j)] = j
     except FileNotFoundError:
         pass
     allj = list(byid.values())
@@ -50,13 +57,13 @@ def main():
     term = [j for j in allj if j.get("status") in ("completed", "failed")]
 
     print("QUEUE: total=%d  %s" % (len(q), dict(status)))
-    print("JOBS EXECUTED (terminal) = %d ; running = %d ; pending/never-ran = %d"
+    print("ATTEMPTS EXECUTED (terminal) = %d ; running = %d ; pending = %d"
           % (len(term), status.get("running", 0), status.get("pending", 0)))
 
     # duration field (failed jobs carry it; completed are null)
     durs = [j["duration"] for j in term if isinstance(j.get("duration"), (int, float))]
     if durs:
-        print("\n'duration' field: present on %d/%d terminal jobs (the FAILED ones), "
+        print("\n'duration' field: present on %d/%d terminal attempts, "
               "mean=%.0fs median=%.0fs" % (len(durs), len(term),
                                            statistics.mean(durs), statistics.median(durs)))
 
@@ -70,9 +77,9 @@ def main():
             s, e = _parse(j.get("start_time")), _parse(j.get("end_time"))
             if s and e and e > s:
                 comp.append(min((e - s).total_seconds(), CAP_S))
-    print("\n>>> ACTIVE GPU-COMPUTE = %.1f GPU-h  (Σ per-job walltime capped at 1h; "
-          "mean %.2f h/job over %d jobs; ceiling %d h)"
-          % (sum(comp) / 3600, statistics.mean(comp) / 3600, len(comp), len(term)))
+    print("\n>>> ACTIVE GPU-COMPUTE = %.1f GPU-h  (sum of observed attempt walltimes capped at 1h; "
+          "mean %.2f h/attempt over %d timed attempts; ceiling %d h)"
+          % (sum(comp) / 3600, (statistics.mean(comp) if comp else 0) / 3600, len(comp), len(term)))
 
     # raw spans (the ~1006 occupancy proxy) + campaign wall-clock
     spans = []
@@ -91,10 +98,12 @@ def main():
         print("Campaign wall-clock span = %.1f h (%s -> %s)" % (span_h, min(st).date(), max(en).date()))
 
     # persistence savings (needs a measured boot count M; pass via --boots if known)
-    M = 24
+    if a.boots is None or not term or not q:
+        return
+    M = a.boots
     N = len(term) + status.get("running", 0)
     print("\nPersistence (measured, M=%d boots, N=%d executed): eliminated %.1f%% of per-job boots, "
-          "saved %.1f GPU-h" % (M, N, 100 * (N - M) / N, (N - M) * 120 / 3600))
+          "estimated savings %.1f GPU-h at 120s/boot" % (M, N, 100 * (N - M) / N, (N - M) * 120 / 3600))
     print("  full-sweep PROJECTION (N=queue %d): %.1f%% / %.1f GPU-h  <- label as projected"
           % (len(q), 100 * (len(q) - M) / len(q), (len(q) - M) * 120 / 3600))
 

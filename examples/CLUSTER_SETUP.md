@@ -19,8 +19,12 @@ Everything below is driven by one script: [`run_cluster.sh`](run_cluster.sh).
   ```bash
   singularity build carla_official.sif carla_official_u2004.def
   ```
-- **Agent weights** — fetched automatically from public sources (S3 / W&B) by each
-  agent's `fetch_weights.sh`; `setup` (below) does this for you.
+- **Agent weights** — fetched automatically from the published model sources by each
+  agent's fetch script during setup. For an offline installation or an expired
+  public link, set `TCP_WEIGHTS_SOURCE` or `INTERFUSER_WEIGHTS_SOURCE` to a
+  local checkpoint file or a direct URL. `LAV_WEIGHTS_SOURCE` accepts a directory
+  or base URL containing the five upstream v2 state dictionaries. The TCP default
+  is the single-model checkpoint linked by the LangProp baseline authors.
 
 You do **not** need to hand-write SLURM scripts or match our node names — the CLI
 generates the job from your config block.
@@ -42,7 +46,7 @@ section for your cluster:
 | `CARLA_SIF` | path to the image if not at the repo root |
 
 **Keep `AGENTS` and `ROUTES_KIND` at their defaults** (`tcp interfuser cilrs neat
-roach`, `short_tiny`) — that's the A100 baseline, and equal inputs are what make the
+roach`, `all`) — that's the A100 baseline, and equal inputs are what make the
 comparison fair.
 
 > **GPU driver:** the CARLA *server* launch auto-detects

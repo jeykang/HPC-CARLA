@@ -51,6 +51,13 @@ def _safe_name(path):
     return path.strip("/").replace("/", "__").replace(" ", "_") or "route"
 
 
+def discard_partial_stage(path):
+    if os.path.exists(os.path.join(path, ".unpublished")):
+        os.rename(path, path + ".recovery-" + uuid.uuid4().hex)
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 class SensorStager:
     def __init__(self, final_dir, stage_root="/dev/shm/hpc_carla_stage",
                  shard_size=64, compress=False, logger=None):
@@ -66,7 +73,7 @@ class SensorStager:
         self.enabled = False
         try:
             # unique per-route stage (clear any stale leftovers from a re-run)
-            shutil.rmtree(self.stage, ignore_errors=True)
+            discard_partial_stage(self.stage)
             os.makedirs(self.stage, exist_ok=True)
             os.makedirs(self.shard_dir, exist_ok=True)
             self._shard_idx = self._next_shard_index()
@@ -109,7 +116,8 @@ class SensorStager:
         files = []
         for root, _dirs, names in os.walk(self.stage):
             for name in names:
-                files.append(os.path.join(root, name))
+                if name != ".unpublished":
+                    files.append(os.path.join(root, name))
         if not files:
             return
         suffix = ".tar.gz" if self.compress else ".tar"
@@ -117,6 +125,9 @@ class SensorStager:
         shard_path = os.path.join(self.shard_dir, shard_name)
         tmp_path = shard_path + ".tmp"
         mode = "w:gz" if self.compress else "w"
+        marker = os.path.join(self.stage, ".unpublished")
+        with open(marker, "a"):
+            pass
         try:
             with tarfile.open(tmp_path, mode) as tar:
                 for f in sorted(files):
@@ -136,6 +147,7 @@ class SensorStager:
                 os.unlink(f)
             except OSError:
                 pass
+        os.unlink(marker)
         self._manifest.append({"shard": shard_name, "n_files": len(files),
                                "tick_end": self._tick})
         self._log("[stager] wrote %s (%d files)" % (shard_name, len(files)))

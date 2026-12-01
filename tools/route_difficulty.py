@@ -19,6 +19,7 @@ class DifficultyModel:
         self.scenarios_dir = Path(scenarios_dir)
         self.strict = strict
         self._routes = {}
+        self._episode_sites = {}
         self._towns = {}
 
     def _triggers(self, town, annotation_file):
@@ -62,6 +63,7 @@ class DifficultyModel:
                 continue
             cells = {(int(x // 20), int(y // 20)) for x, y in positions
                      if any(math.hypot(x - wx, y - wy) <= 25.0 for wx, wy in xy)}
+            self._episode_sites[(route_name, route.get("id"))] = len(cells)
             scen += len(cells) * weight * 0.25
         return geom / len(routes), scen / len(routes)
 
@@ -74,6 +76,12 @@ class DifficultyModel:
                     raise
                 self._routes[route_name] = 0.0, 0.0
         return self._routes[route_name]
+
+    def waypoint_trigger_sites(self, route_name, route_id):
+        """Approximate exposure from annotated sites near this episode's XML waypoints."""
+        self.route_terms(route_name)
+        return self._episode_sites.get((route_name, route_id))
+
 
     def route_difficulty(self, route_name):
         return self.route_terms(route_name)[0]

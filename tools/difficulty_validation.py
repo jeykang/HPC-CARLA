@@ -651,6 +651,9 @@ def main(argv):
         jobs = load_completed(state_root)
         granularity = "completed file-level job"
     recs = build_records(jobs, model)
+    if args.per_route and not recs:
+        print("No eligible scored episodes in the supplied per-route harvest.", file=sys.stderr)
+        return 1
     result = analyze(recs)
 
     backend = ("scipy" if HAVE_SCIPY else "pure-python (scipy absent)") + \

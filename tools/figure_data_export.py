@@ -45,6 +45,12 @@ def _hour_floor(dt):
     return dt.replace(minute=0, second=0, microsecond=0)
 
 
+try:
+    from .attempt_history import attempt_key
+except ImportError:  # direct script invocation
+    from attempt_history import attempt_key
+
+
 def load_terminal_jobs(state_dir):
     """Union completed_jobs + job_queue; keep terminal (completed/failed) jobs
     that have both start and end timestamps."""
@@ -63,9 +69,10 @@ def load_terminal_jobs(state_dir):
                 continue
             jid = j["id"]
             # completed_jobs wins over job_queue for the same id (has scores)
-            if jid in jobs and fn == "job_queue.json":
+            if attempt_key(j) in jobs and fn == "job_queue.json":
                 continue
-            jobs[jid] = {
+            jobs[attempt_key(j)] = {
+                "attempt_id": j.get("attempt_id"),
                 "job_id": jid, "agent": j.get("agent"), "node": j.get("node"),
                 "gpu": j.get("gpu"), "status": j.get("status"),
                 "start": st, "end": en, "duration_s": int((en - st).total_seconds()),
@@ -85,7 +92,9 @@ def load_harvest(csv_path):
         for r in csv.DictReader(f):
             rows.append(r)
             try:
-                per_job[int(r["job_id"])] += 1
+                jid = int(r["job_id"])
+                key = (jid, r["attempt_id"]) if r.get("attempt_id") else jid
+                per_job[key] += 1
             except (KeyError, ValueError):
                 pass
             outcome[r.get("status", "?")] += 1
@@ -119,9 +128,17 @@ def build_2b(jobs, evals_per_job, out_dir):
     # route-evals + jobs attributed to the hour a job ENDED
     per_hour_evals = collections.Counter()
     per_hour_jobs = collections.Counter()
+    # Older harvests have only job IDs. Assign those rows once, at the last
+    # terminal interval, rather than duplicating them across every retry.
+    last = {j["job_id"]: j for j in sorted(js, key=lambda j: j["end"])}
+    def episode_count(j):
+        jid = j["job_id"]
+        return (evals_per_job.get((jid, j["attempt_id"]), 0)
+                + (evals_per_job.get(jid, 0) if last[jid] is j else 0))
+
     for j in js:
         h = _hour_floor(j["end"])
-        per_hour_evals[h] += evals_per_job.get(j["job_id"], 0)
+        per_hour_evals[h] += episode_count(j)
         per_hour_jobs[h] += 1
 
     hours = sorted(set(per_hour_conc) | set(per_hour_evals))
@@ -146,12 +163,12 @@ def build_2b(jobs, evals_per_job, out_dir):
     with open(ip, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["job_id", "agent", "node", "gpu", "status",
-                    "start_utc", "end_utc", "duration_s", "route_evals"])
+                    "start_utc", "end_utc", "duration_s", "route_evals", "attempt_id"])
         for j in sorted(js, key=lambda x: x["start"]):
             w.writerow([j["job_id"], j["agent"], j["node"], j["gpu"], j["status"],
                         j["start"].strftime("%Y-%m-%dT%H:%M:%SZ"),
                         j["end"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        j["duration_s"], evals_per_job.get(j["job_id"], 0)])
+                        j["duration_s"], episode_count(j), j["attempt_id"]])
     return len(hours), len(js)
 
 
@@ -213,41 +230,9 @@ def build_L5(outcome, by_agent, log_glob, out_dir):
 # ----------------------------------------------------------------------------
 # Fig L4 — server stability
 # ----------------------------------------------------------------------------
-def build_L4(log_glob, state_dir, out_dir):
-    # (a) current run: boot attempts / healthy events per (node,gpu) from worker logs
+def build_L4(log_glob, state_dir, out_dir, allocation=None):
+    # The worker logs span allocations and omit some initial starts.
     boots = collections.defaultdict(lambda: collections.Counter())
-    node_re = re.compile(r"worker_(?P<node>[^_]+(?:-[^_]+)*)_gpu(?P<gpu>\d+)\.log$")
-    launch_re = re.compile(r"\[server_manager\]\s*gpu(\d+):\s*launch attempt")
-    healthy_re = re.compile(r"\[server_manager\]\s*gpu(\d+):\s*healthy")
-    nolisten_re = re.compile(r"\[server_manager\]\s*gpu(\d+):\s*no listener")
-    for lg in glob.glob(log_glob):
-        m = node_re.search(os.path.basename(lg))
-        node = m.group("node") if m else os.path.basename(lg)
-        gpu = m.group("gpu") if m else "?"
-        key = (node, gpu)
-        try:
-            with open(lg, errors="ignore") as f:
-                for line in f:
-                    if launch_re.search(line):
-                        boots[key]["launch_attempts"] += 1
-                    if healthy_re.search(line):
-                        boots[key]["healthy"] += 1
-                    if nolisten_re.search(line):
-                        boots[key]["relaunch_triggers"] += 1
-        except OSError:
-            pass
-    cp = os.path.join(out_dir, "figL4_server_boots_current.csv")
-    with open(cp, "w", newline="") as f:
-        w = csv.writer(f)
-        # server_boots (= 'healthy' events) is THE boot count and the primary column;
-        # relaunch_triggers_nolistener is only the no-listener sub-path (most boots
-        # follow a segfault, not a no-listener) — kept secondary so it can't be
-        # misread as the boot total (it undercounts ~45x).
-        w.writerow(["node", "gpu", "server_boots", "relaunch_triggers_nolistener"])
-        for (node, gpu), c in sorted(boots.items()):
-            w.writerow([node, gpu, c["healthy"], c["relaunch_triggers"]])
-
-    # (b) historical run: rich carla_pool.jsonl (ready_seconds + events over time)
     hist_rows = []
     for pool in glob.glob(os.path.join(state_dir, "metrics/servers/*/carla_pool.jsonl")):
         try:
@@ -256,10 +241,38 @@ def build_L4(log_glob, state_dir, out_dir):
                     line = line.strip()
                     if not line:
                         continue
-                    d = json.loads(line)
-                    hist_rows.append(d)
-        except (OSError, json.JSONDecodeError):
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(d, dict):
+                        hist_rows.append(d)
+        except OSError:
             pass
+    allocation = allocation or os.environ.get("SLURM_JOB_ID")
+    if allocation is None:
+        try:
+            with open(os.path.join(state_dir, "current_slurm_job.txt")) as src:
+                allocation = src.read().strip()
+        except FileNotFoundError:
+            pass
+    events = [r for r in hist_rows if r.get("event") == "boot"]
+    allocations = {r.get("slurm_job_id") for r in events}
+    if allocation is None and len(allocations) > 1:
+        raise ValueError("Multiple allocations in boot telemetry. Select --allocation.")
+    for r in events:
+        if allocation is None or str(r.get("slurm_job_id")) == str(allocation):
+            count = boots[(r["node"], str(r["gpu_id"]))]
+            count["launch_attempts"] += 1
+            count["healthy"] += int(r.get("listening") is True)
+    cp = os.path.join(out_dir, "figL4_server_boots_current.csv")
+    with open(cp, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["node", "gpu", "server_boots", "launch_attempts"])
+        for (node, gpu), c in sorted(boots.items()):
+            w.writerow([node, gpu, c["healthy"], c["launch_attempts"]])
+
+    # (b) historical run: rich carla_pool.jsonl (ready_seconds + events over time)
     hp = os.path.join(out_dir, "figL4_server_pool_historical.csv")
     with open(hp, "w", newline="") as f:
         w = csv.writer(f)
@@ -277,17 +290,13 @@ Pre-aggregated, portable telemetry for building two figures OFF the cluster
 `tools/figure_data_export.py` on the login node.
 
 Provenance summary (read before plotting):
-- **fig2b_*** and **figL5_outcome_*** describe the **CURRENT** run (2026-07, n=1648
-  route-evals). Authoritative.
+- **fig2b_*** and **figL5_outcome_*** describe the supplied attempt history and harvest.
 - **figL5_exceptions_from_logs.csv** is a supplementary Python-exception tally from
   the current worker logs.
-- **figL4_server_boots_current.csv** is the current run, but the worker logs carry
-  no per-boot timestamps or `ready_seconds`, so it is boot/health COUNTS only.
-- **figL4_server_pool_historical.csv** is the RICH timestamped boot/ready/crash
-  series, but from the **earlier Dec-2025 run** (the only run with `carla_pool.jsonl`
-  telemetry). Use it for the ready-time distribution / stability-over-time shape, and
-  LABEL it as the earlier run — or cut Fig. 7 and let §7.3 prose carry it (tracker
-  item 14 explicitly offers this).
+- **figL4_server_boots_current.csv** counts successful launches in the selected allocation.
+  A header-only table means there were no scoped boot records in the supplied telemetry.
+- **figL4_server_pool_historical.csv** contains all available timestamped events, including
+  other allocations. Use its allocation column when interpreting ready times.
 
 ## Files
 
@@ -313,10 +322,8 @@ Provenance summary (read before plotting):
   stacked bar from the matrix (shows CILRS's timeout-heavy profile vs the rest).
 
 ### Fig L4 — server stability (tracker item 14)
-- `figL4_server_boots_current.csv` — current run: per (node,gpu) relaunch triggers /
-  launch attempts / healthy count.
-- `figL4_server_pool_historical.csv` — Dec-2025 run: timestamped boot/ready events
-  with `ready_seconds` (~120 s boot).
+- `figL4_server_boots_current.csv` counts successful boots and launch attempts per node/GPU.
+- `figL4_server_pool_historical.csv` contains the supplied timestamped boot records.
 - **Suggested plot:** ready_seconds histogram (historical), or boots-per-GPU bar
   (current). See provenance caveat above re: which run.
 
@@ -385,12 +392,13 @@ plt.close()
 # --- Fig L4: historical ready_seconds histogram (if present) ---
 try:
     p = rd("figL4_server_pool_historical.csv")
-    rs = [float(r["ready_seconds"]) for r in p if r.get("ready_seconds") not in (None, "", "None")]
+    rs = [float(r["ready_seconds"]) for r in p if r.get("ready_seconds") not in (None, "", "None")
+          and r.get("listening", "").lower() not in ("false", "0")]
     if rs:
         plt.figure(figsize=(5, 3.4))
         plt.hist(rs, bins=20, color="#48a")
         plt.xlabel("CARLA boot ready_seconds"); plt.ylabel("boots")
-        plt.title("Server boot time (Dec-2025 run)"); plt.tight_layout()
+        plt.title("Server boot time (supplied telemetry)"); plt.tight_layout()
         plt.savefig(os.path.join(HERE, "figL4_server_ready_seconds.png"), dpi=160)
         plt.close()
 except FileNotFoundError:
@@ -401,6 +409,7 @@ print("wrote draft PNGs to", HERE)
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--allocation", help="SLURM allocation for the current boot table")
     ap.add_argument("--out", default="paper_figures_data")
     ap.add_argument("--state", default="collection_state")
     ap.add_argument("--logs", default="logs")
@@ -415,7 +424,7 @@ def main():
 
     n_hours, n_jobs = build_2b(jobs, evals_per_job, a.out)
     total_evals, exc = build_L5(outcome, by_agent, log_glob, a.out)
-    boots, n_hist = build_L4(log_glob, a.state, a.out)
+    boots, n_hist = build_L4(log_glob, a.state, a.out, a.allocation)
 
     # copy the harvest for reference
     if os.path.exists(a.harvest):

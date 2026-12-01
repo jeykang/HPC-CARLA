@@ -35,6 +35,8 @@ needs illumination-stratified coverage (see manage_continuous.py).
 Pure stdlib (no numpy/scipy). Reuses DifficultyModel (geometry/scenario) from
 tools/difficulty_validation.py and the axis table from tools/weather_axes.py.
 """
+from collections import Counter
+from pathlib import Path
 import argparse
 import csv
 import math
@@ -64,10 +66,42 @@ def _num(x):
         return None
 
 
-def load_rows(csv_path, model, count_crashes=False, stats=None):
+def route_number(route_id):
+    prefix = "RouteScenario_"
+    return route_id[len(prefix):] if route_id.startswith(prefix) else route_id
+
+
+def reconstruction_table(csv_path, features_path):
+    path = Path(features_path) if features_path else Path(csv_path).with_name("route_map_density.csv")
+    if not path.exists() and features_path is None:
+        return {}
+    with path.open(newline="") as f:
+        return {(row["route_file"], route_number(row["route_id"])): row
+                for row in csv.DictReader(f)}
+
+
+def episode_axes(row, table, model):
+    key = row.get("route_file"), route_number(row.get("route_id") or "")
+    data = {**row, **table.get(key, {})}
+    geom = _num(data.get("n_distinct_junctions"))
+    if geom is None:
+        return None, None
+    scen = _num(data.get("scenario_exposure"))
+    source = "interpolated"
+    if scen is None:
+        # Legacy map tables contain junctions but no trigger-site counts.
+        # Recover the episode-specific XML estimate and identify it in reports.
+        scen = model.waypoint_trigger_sites(*key)
+        source = "waypoint_proxy"
+    if scen is None or not all(math.isfinite(x) and x >= 0 for x in (geom, scen)):
+        return None, None
+    return (geom, scen), source
+
+
+def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=None):
     """Read the harvested per-route CSV -> list of {agent, feat{axis:val}, fail}.
 
-    geom/scen come from the route XML via DifficultyModel; the weather axes are
+    Geometry and scenario exposure are joined by episode. The weather axes are
     read from the harvester's columns, falling back to recomputing from the
     weather index if an older CSV lacks them.
 
@@ -78,16 +112,14 @@ def load_rows(csv_path, model, count_crashes=False, stats=None):
     """
     rows = []
     excluded = 0
+    table = reconstruction_table(csv_path, features_path)
     with open(csv_path, newline="") as f:
         for r in csv.DictReader(f):
             if not count_crashes and not is_driving_outcome(r.get("status")):
                 excluded += 1
                 continue
-            route = r.get("route_file", "")
-            feat = {
-                "geom": model.route_difficulty(route),
-                "scen": model.scenario_difficulty(route),
-            }
+            measured, source = episode_axes(r, table, model)
+            feat = dict(zip(GEOM_AXES, measured or (0.0, 0.0)))
             have_wx = all(r.get(k) not in (None, "") for k in WX_AXES)
             if have_wx:
                 for k in WX_AXES:
@@ -104,10 +136,29 @@ def load_rows(csv_path, model, count_crashes=False, stats=None):
                 continue
             status = (r.get("status") or "").strip().lower()
             fail = 0.0 if status.startswith("completed") else 1.0
-            rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail})
+            rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail, "reconstruction": source})
+    rows = reconstruction_sample(rows, stats, features_path is not None or bool(table))
     if stats is not None:
         stats["excluded_non_driving"] = excluded
     return rows
+
+
+def reconstruction_sample(rows, stats, require_features):
+    source = next((mode for mode in ("interpolated", "waypoint_proxy")
+                   if any(row["reconstruction"] == mode for row in rows)), None)
+    selected = [r for r in rows if r["reconstruction"] == source] if source or not require_features else []
+    if stats is not None:
+        stats["reconstruction"] = source or "weather_only"
+        stats["excluded_reconstruction"] = len(rows) - len(selected)
+    return selected
+
+
+def describe_reconstruction(stats):
+    labels = {"interpolated": "interpolated junctions and matched scenario trigger sites",
+              "waypoint_proxy": "interpolated junctions and legacy XML waypoint trigger-site estimates",
+              "weather_only": "weather only (episode reconstruction unavailable)"}
+    return (f"Vector model inputs: {labels[stats['reconstruction']]}. "
+            f"Rows excluded for missing or incompatible reconstruction: {stats['excluded_reconstruction']}.")
 
 
 def normalize_geom(rows):
@@ -140,47 +191,74 @@ def _solve_inv(H, g):
 
 
 # --------------------------------------------------------- noisy-OR Newton MLE
-def _nll(lam, X, y):
-    tot = 0.0
-    for xi, yi in zip(X, y):
-        eta = min(max(sum(lam[j] * xi[j] for j in range(len(lam))), 1e-9), 50.0)
-        pf = min(max(1.0 - math.exp(-eta), 1e-12), 1 - 1e-12)
-        tot -= yi * math.log(pf) + (1 - yi) * math.log(1 - pf)
-    return tot
+def fit_noisy_or(X, y, iters=100, ridge=1e-8):
+    """Bound-constrained Newton fit. A zero coefficient can re-enter the fit."""
+    size = len(X[0])
+    grouped = Counter((tuple(x), outcome) for x, outcome in zip(X, y))
+    lam = [0.3] * size
 
+    def objective(weights):
+        loss = 0.0
+        for (x, failed), n in grouped.items():
+            hazard = sum(a * b for a, b in zip(x, weights))
+            if failed and any(x):
+                if hazard <= 0:
+                    return math.inf
+                loss -= n * math.log(-math.expm1(-hazard))
+            elif not failed:
+                loss += n * hazard
+            # A failure with all-zero predictors has the same likelihood under
+            # every candidate. It contributes no derivative.
+        return loss
 
-def fit_noisy_or(X, y, iters=60, ridge=1e-4):
-    """Newton MLE of lambda>=0 for P(fail)=1-exp(-X.lambda). Returns (lam, se)."""
-    k = len(X[0])
-    lam = [0.3] * k
-    inv = [[0.0] * k for _ in range(k)]
+    def derivatives(weights):
+        gradient = [0.0] * size
+        hessian = [[0.0] * size for _ in weights]
+        for (x, failed), n in grouped.items():
+            if not any(x):
+                continue
+            hazard = sum(a * b for a, b in zip(x, weights))
+            survival = math.exp(-hazard)
+            prob = -math.expm1(-hazard)
+            slope = -n * survival / prob if failed else n
+            curvature = n * survival / prob**2 if failed else 0.0
+            for i, xi in enumerate(x):
+                gradient[i] += slope * xi
+                if curvature and xi:
+                    for j, xj in enumerate(x):
+                        hessian[i][j] += curvature * xi * xj
+        for i in range(size):
+            hessian[i][i] += ridge
+        return gradient, hessian
+
     for _ in range(iters):
-        G = [0.0] * k
-        H = [[0.0] * k for _ in range(k)]
-        for xi, yi in zip(X, y):
-            eta = min(max(sum(lam[j] * xi[j] for j in range(k)), 1e-9), 50.0)
-            s = math.exp(-eta); pf = min(max(1.0 - s, 1e-9), 1 - 1e-9)
-            gi = (1.0 - yi) - yi * s / pf
-            hi = yi * s / (pf * pf)
-            for j in range(k):
-                G[j] += gi * xi[j]
-                if hi:
-                    row = H[j]; xij = xi[j]
-                    for kk in range(k):
-                        row[kk] += hi * xij * xi[kk]
-        for j in range(k):
-            H[j][j] += ridge
-        step, inv = _solve_inv(H, G)
-        base = _nll(lam, X, y); alpha = 1.0
-        for _bt in range(24):
-            cand = [max(0.0, lam[j] - alpha * step[j]) for j in range(k)]
-            if _nll(cand, X, y) <= base + 1e-9:
-                lam = cand; break
-            alpha *= 0.5
-        else:
-            lam = [max(0.0, lam[j] - alpha * step[j]) for j in range(k)]
-    se = [math.sqrt(inv[j][j]) if inv[j][j] > 0 else float("nan") for j in range(k)]
-    return lam, se
+        g, h = derivatives(lam)
+        free = [i for i in range(size) if lam[i] > 0 or g[i] < 0]
+        if max((abs(g[i]) for i in free), default=0) < 1e-7:
+            break
+        step, _ = _solve_inv([[h[i][j] for j in free] for i in free], [g[i] for i in free])
+        old_loss = objective(lam)
+        accepted = False
+        # If a Newton direction hits a bound, projected gradient still gives
+        # descent on the feasible face. Accept only an actual improvement.
+        for direction in (step, [g[i] / max(h[i][i], 1.0) for i in free]):
+            scale = 1.0
+            for _ in range(45):
+                candidate = lam[:]
+                for i, delta in zip(free, direction):
+                    candidate[i] = max(0.0, lam[i] - scale * delta)
+                if objective(candidate) < old_loss:
+                    lam = candidate
+                    accepted = True
+                    break
+                scale *= 0.5
+            if accepted:
+                break
+        if not accepted:
+            break
+    _, h = derivatives(lam)
+    _, inv = _solve_inv(h, [0.0] * size)
+    return lam, [math.sqrt(max(inv[i][i], 0)) for i in range(size)]
 
 
 # ------------------------------------------------------------- diagnostics
@@ -236,9 +314,10 @@ def analyze_agent(rows, min_n):
     lam, se = fit_noisy_or(X, y)
     for idx, a in enumerate(active):
         mxr, partner = confound[a]
-        entry = {"lambda": lam[idx], "se": se[idx],
-                 "ci": (lam[idx] - 1.96 * se[idx], lam[idx] + 1.96 * se[idx]),
-                 "max_r": mxr, "partner": partner}
+        entry = {"lambda": lam[idx], "max_r": mxr, "partner": partner}
+        if mxr <= CONFOUND_R:
+            entry["se"] = se[idx]
+            entry["ci"] = (lam[idx] - 1.96 * se[idx], lam[idx] + 1.96 * se[idx])
         entry["status"] = "confounded" if mxr > CONFOUND_R else "ok"
         # Significant only if the whole 95% CI is positive (λ>=0, so ci_lo>0 means
         # the axis provably raises this agent's failure hazard). Confounded weights
@@ -259,7 +338,7 @@ def _cell(entry):
     return "  ?  "
 
 
-def render(results, out_path=None):
+def render(results, out_path=None, sample_note=None):
     lines = []
     P = lines.append
     P("# Per-axis × per-agent difficulty-sensitivity matrix\n")
@@ -306,7 +385,7 @@ def render(results, out_path=None):
           "for the thinly-sampled LiDAR agent(s), is needed before any per-model claim.")
 
     # per-agent CIs (detail)
-    P("\n## λ with 95% CIs (identified/confounded axes)\n")
+    P("\n## λ with 95% CIs on identifiable axes\n")
     for ag in agents:
         r = results[ag]
         if r.get("skip"):
@@ -315,14 +394,16 @@ def render(results, out_path=None):
         parts = []
         for a in FIT_AXES:
             e = r["axes"][a]
-            if e.get("status") in ("ok", "confounded"):
+            if e.get("status") == "ok":
                 lo, hi = e["ci"]
-                mark = f" (confounded w/ {e['partner']}, r={e['max_r']:.2f})" \
-                    if e["status"] == "confounded" else ""
-                parts.append(f"{a}={e['lambda']:.2f} [{lo:.2f},{hi:.2f}]{mark}")
+                parts.append(f"{a}={e['lambda']:.2f} [{lo:.2f},{hi:.2f}]")
+            elif e.get("status") == "confounded":
+                parts.append(f"{a} confounded with {e['partner']} (r={e['max_r']:.2f})")
         P(f"- **{ag}** (n={r['n']}, fail={r['fail_rate']*100:.0f}%): "
           + ("; ".join(parts) if parts else "_no identifiable axis_"))
 
+    if sample_note:
+        P("\n" + sample_note)
     text = "\n".join(lines) + "\n"
     if out_path:
         with open(out_path, "w") as f:
@@ -335,6 +416,7 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     proj = os.environ.get("PROJECT_ROOT", os.getcwd())
+    ap.add_argument("--route-features", help="Per-episode route_map_density.csv (default: sibling of harvest)")
     ap.add_argument("--csv", default="paper_artifacts/per_route_results.csv",
                     help="harvested per-route CSV (tools/harvest_results.py output)")
     ap.add_argument("--routes-dir", default=os.path.join(proj, "leaderboard/data/training_routes"))
@@ -356,7 +438,7 @@ def main(argv):
 
     model = DifficultyModel(args.routes_dir, args.scenarios_dir)
     stats = {}
-    rows = load_rows(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats)
+    rows = load_rows(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats, features_path=args.route_features)
     if stats.get("excluded_non_driving"):
         print(f"Excluded {stats['excluded_non_driving']} route-evals that are not driving outcomes "
               f"(simulator crash / agent error); --count-crashes-as-failures counts them as failures.",
@@ -371,7 +453,7 @@ def main(argv):
         by_agent.setdefault(r["agent"], []).append(r)
     results = {ag: analyze_agent(rs, args.min_n) for ag, rs in by_agent.items()}
 
-    text = render(results, None if args.no_write else args.out)
+    text = render(results, None if args.no_write else args.out, describe_reconstruction(stats))
     print(text)
     if not args.no_write:
         print(f"Wrote {args.out}")

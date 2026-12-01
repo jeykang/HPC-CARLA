@@ -43,7 +43,7 @@ python3 tools/verification_report.py    # per-agent comparison (pass-rate, score
 ## Useful knobs (env vars or CLI flags on `start`)
 | knob | flag | meaning |
 |---|---|---|
-| `JOB_TIMEOUT_SEC` | `--job-timeout` | hard per-job wall-clock cap (default 4h) |
+| `JOB_TIMEOUT_SEC` | `--job-timeout` | hard per-job wall-clock cap (default 1h) |
 | `RUN_SEED` | `--seed` | fixed seed → identical scenarios across agents (reproducible) |
 | `AGENT_GPU_OFFSET` | `--agent-gpu-offset` | 0 = co-locate agent with its CARLA GPU |
 | `CARLA_SIF` | `--sif` | path to the CARLA Singularity image |

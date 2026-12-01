@@ -313,6 +313,7 @@ class LeaderboardEvaluator(object):
             self._load_and_wait_for_world(args, config.town, config.ego_vehicles)
             self._prepare_ego_vehicles(config.ego_vehicles, False)
             scenario = RouteScenario(world=self.world, config=config, debug_mode=args.debug)
+            scenario.scenario.route = getattr(scenario, "route", None)
             self.statistics_manager.set_scenario(scenario.scenario)
 
             # self.agent_instance._init()
@@ -349,6 +350,9 @@ class LeaderboardEvaluator(object):
 
         try:
             self.manager.run_scenario()
+            if not self.manager.get_running_status():
+                crash_message = "Simulation crashed"
+                entry_status = "Crashed"
         except AgentError:
             traceback.print_exc()
             crash_message = "Agent crashed"
@@ -414,7 +418,10 @@ class LeaderboardEvaluator(object):
         # save global statistics
         print("\033[1m> Registering the global statistics\033[0m")
         global_stats_record = self.statistics_manager.compute_global_statistics(route_indexer.total)
-        StatisticsManager.save_global_record(global_stats_record, self.sensor_icons, route_indexer.total, args.checkpoint)
+        status = StatisticsManager.save_global_record(
+            global_stats_record, self.sensor_icons, route_indexer.total, args.checkpoint)
+        if status == "Finished with agent errors":
+            sys.exit(1)
 
 
 def main():

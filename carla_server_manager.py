@@ -10,6 +10,8 @@ Commands:
   ensure  -- idempotently ensure a server exists for ONE gpu (used by workers)
 """
 
+import fcntl
+from hpc_metrics import append_event, iso_now
 import os, sys, json, time, socket, signal, subprocess, argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -116,13 +118,13 @@ def _wedged_pid_on_port(rpc: int) -> Optional[int]:
             return None
     return suspects[0]
 
-def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0) -> None:
+def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0) -> bool:
     """Kill any server bound to this GPU's RPC port and wait for the port to
     free. A segfaulted CARLA can leave a child holding GPU memory or the socket;
     relaunching over it makes the new server's GL init crash (the unrecoverable
     crash-loop). Matches only this port, so sibling GPUs are untouched."""
     if not _pids_on_port(rpc) and not is_port_open("127.0.0.1", rpc):
-        return
+        return True
     for sig in (signal.SIGTERM, signal.SIGKILL):
         pids = _pids_on_port(rpc)
         if not pids:
@@ -148,6 +150,8 @@ def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0) -> None:
         _park_gpu(gpu_id, f"unkillable CARLA on rpc {rpc}: pids {survivors} survived SIGKILL")
         print(f"[server_manager] gpu{gpu_id}: PARKED — pids {survivors} on rpc {rpc} survived "
               f"SIGKILL (wedged GPU driver); not assigning further jobs", file=sys.stderr, flush=True)
+
+    return not survivors and not is_port_open("127.0.0.1", rpc)
 
 def _wait_healthy(rpc: int, pid: Optional[int], timeout: int) -> bool:
     """Healthy = the RPC port opens AND the process is still alive a few seconds
@@ -201,7 +205,7 @@ def _gpu_home(gpu_id: int) -> Path:
     all per-GPU servers would otherwise share ~/.config/Epic, ~/.cache (the GL
     shader cache) and lock files -- concurrent writes there cause correlated
     boot lockups on a multi-GPU node. Give each GPU its own directory instead."""
-    return STATE_DIR / "ue4_home" / f"gpu{gpu_id}"
+    return STATE_DIR / "ue4_home" / NODE_NAME / f"gpu{gpu_id}"
 
 def _container_env_for_gpu(gpu_id: int) -> Dict[str, str]:
     """
@@ -336,7 +340,9 @@ def start_one(gpu_id: int, rpc: int, tm: int) -> Optional[int]:
     # Clean slate: kill any lingering/segfaulted server still bound to this RPC
     # port before relaunching, so the new process doesn't inherit a fouled GPU
     # context or a held socket (the unrecoverable crash-loop we diagnosed).
-    _kill_gpu_server(gpu_id, rpc)
+    if _kill_gpu_server(gpu_id, rpc) is False or is_port_open("127.0.0.1", tm):
+        _park_gpu(gpu_id, f"previous server still owns rpc {rpc} or tm {tm}")
+        return None
     # Isolated, writable per-GPU HOME (shader cache / config / tmp) must exist.
     home = _gpu_home(gpu_id)
     for sub in ("tmp", ".cache", ".config"):
@@ -350,13 +356,15 @@ def start_one(gpu_id: int, rpc: int, tm: int) -> Optional[int]:
                 start_new_session=True,   # own process group -> clean, isolated kills
             )
         # Persist state
-        state = _read_state()
-        servers = state.setdefault("servers", {})
-        servers[str(gpu_id)] = {
-            "gpu": gpu_id, "rpc_port": rpc, "tm_port": tm,
-            "pid": proc.pid, "node": NODE_NAME, "log": str(log_path),
-        }
-        _write_state(state)
+        with STATE_FILE.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = _read_state()
+            servers = state.setdefault("servers", {})
+            servers[str(gpu_id)] = {
+                "gpu": gpu_id, "rpc_port": rpc, "tm_port": tm,
+                "pid": proc.pid, "node": NODE_NAME, "log": str(log_path),
+            }
+            _write_state(state)
         return proc.pid
     except Exception as e:
         print(f"[server_manager] failed to start gpu{gpu_id}: {e}", file=sys.stderr)
@@ -366,12 +374,13 @@ def start_pool(gpus: List[int], base: int, spacing: int, tm_off: int) -> Dict[st
     started = {}
     for gid in gpus:
         rpc, tm = _derive_ports(gid, base, spacing, tm_off)
-        if is_port_open("127.0.0.1", rpc):
+        if is_port_open("127.0.0.1", rpc) and _wedged_pid_on_port(rpc) is None:
+            _clear_park(gid)
             started[str(gid)] = {"rpc_port": rpc, "tm_port": tm, "pid": None, "already_running": True}
-            continue
-        pid = start_one(gid, rpc, tm)
-        ok = _wait_healthy(rpc, pid, 120)
-        started[str(gid)] = {"rpc_port": rpc, "tm_port": tm, "pid": pid, "listening": ok}
+        else:
+            rc = ensure(gid, base, spacing, tm_off)
+            rec = _read_state().get("servers", {}).get(str(gid), {})
+            started[str(gid)] = {"rpc_port": rpc, "tm_port": tm, "pid": rec.get("pid"), "listening": rc == 0}
     return started
 
 def stop_pool() -> None:
@@ -414,10 +423,21 @@ def ensure(gpu_id: int, base: int, spacing: int, tm_off: int) -> int:
     attempts = int(os.environ.get("CARLA_BOOT_ATTEMPTS", "3"))
     timeout  = int(os.environ.get("CARLA_BOOT_TIMEOUT_SEC", "120"))
     for attempt in range(1, attempts + 1):
-        _kill_gpu_server(gpu_id, rpc)   # also done inside start_one; cheap + explicit
+        if _kill_gpu_server(gpu_id, rpc) is False or is_port_open("127.0.0.1", tm):
+            _park_gpu(gpu_id, f"port pair {rpc}/{tm} unavailable")
+            return 3
+        begin = time.monotonic()
         print(f"[server_manager] gpu{gpu_id}: launch attempt {attempt}/{attempts} on rpc {rpc}")
         pid = start_one(gpu_id, rpc, tm)
-        if pid and _wait_healthy(rpc, pid, timeout):
+        healthy = bool(pid and _wait_healthy(rpc, pid, timeout))
+        try:
+            append_event(STATE_DIR / "metrics" / "servers" / NODE_NAME / "carla_pool.jsonl", {
+                "event": "boot", "ts": iso_now(), "node": NODE_NAME, "gpu_id": gpu_id,
+                "rpc_port": rpc, "listening": healthy, "ready_seconds": time.monotonic() - begin,
+                "slurm_job_id": os.environ.get("SLURM_JOB_ID")})
+        except OSError as exc:
+            print(f"[server_manager] could not record boot telemetry: {exc}", file=sys.stderr)
+        if healthy:
             print(f"[server_manager] gpu{gpu_id}: healthy on rpc {rpc}")
             _clear_park(gpu_id)
             return 0

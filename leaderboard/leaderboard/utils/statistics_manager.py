@@ -59,8 +59,8 @@ def to_route_record(record_dict):
     return record
 
 
-def compute_route_length(config):
-    trajectory = config.trajectory
+def compute_route_length(config, route=None):
+    trajectory = (transform.location for transform, _ in route) if isinstance(route, (list, tuple)) and route else config.trajectory
 
     route_length = 0.0
     previous_location = None
@@ -133,7 +133,7 @@ class StatisticsManager(object):
 
         route_record.meta['duration_system'] = duration_time_system
         route_record.meta['duration_game'] = duration_time_game
-        route_record.meta['route_length'] = compute_route_length(config)
+        route_record.meta['route_length'] = compute_route_length(config, getattr(self._master_scenario, 'route', None))
 
         if self._master_scenario:
             if self._master_scenario.timeout_node.timeout:
@@ -318,6 +318,7 @@ class StatisticsManager(object):
         save_dict(endpoint, data)
         if not eligible:
             raise ValueError('Incomplete route records in {}'.format(endpoint))
+        return entry_status
 
     @staticmethod
     def save_sensors(sensors, endpoint):

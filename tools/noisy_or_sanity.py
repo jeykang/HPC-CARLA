@@ -17,6 +17,11 @@ Pure stdlib (no numpy/scipy), matching the repo's tools/ convention.
 """
 import math, random
 
+try:
+    from .sensitivity_matrix import fit_noisy_or as fit
+except ImportError:
+    from sensitivity_matrix import fit_noisy_or as fit
+
 AXES  = ['geom', 'scen', 'illum', 'precip', 'traffic']
 K     = len(AXES)
 ILLUM = AXES.index('illum')
@@ -51,69 +56,6 @@ def simulate(lam, n, rng, illum_var=True):
         X.append(xi)
         score.append(max(0.0, min(100.0, 100.0 * (1.0 - pf) + rng.gauss(0, 6))))
     return X, y, score
-
-
-# ------------------------------------------------------------------- solver
-def _solve_inv(H, g):
-    """Solve H x = g and return (x, H^{-1}) for K x K via Gauss-Jordan."""
-    n = len(H)
-    A = [H[i][:] + [1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
-    for col in range(n):
-        piv = max(range(col, n), key=lambda r: abs(A[r][col]))
-        A[col], A[piv] = A[piv], A[col]
-        d = A[col][col] or 1e-12
-        A[col] = [v / d for v in A[col]]
-        for r in range(n):
-            if r != col and A[r][col]:
-                f = A[r][col]
-                A[r] = [A[r][k] - f * A[col][k] for k in range(2 * n)]
-    inv = [[A[i][n + j] for j in range(n)] for i in range(n)]
-    x   = [sum(inv[i][j] * g[j] for j in range(n)) for i in range(n)]
-    return x, inv
-
-
-def _nll(lam, X, y):
-    tot = 0.0
-    for xi, yi in zip(X, y):
-        eta = min(max(sum(lam[j] * xi[j] for j in range(K)), 1e-9), 50.0)
-        pf  = min(max(1.0 - math.exp(-eta), 1e-12), 1 - 1e-12)
-        tot -= yi * math.log(pf) + (1 - yi) * math.log(1 - pf)
-    return tot
-
-
-def fit(X, y, iters=40, ridge=1e-6):
-    """Newton MLE of the noisy-OR hazard weights (lambda >= 0). Returns
-    (lambda_hat, standard_errors) with SEs from the inverse Hessian at the MLE."""
-    lam = [0.3] * K
-    inv = [[0.0] * K for _ in range(K)]
-    for _ in range(iters):
-        G = [0.0] * K
-        H = [[0.0] * K for _ in range(K)]
-        for xi, yi in zip(X, y):
-            eta = min(max(sum(lam[j] * xi[j] for j in range(K)), 1e-9), 50.0)
-            s   = math.exp(-eta); pf = min(max(1.0 - s, 1e-9), 1 - 1e-9)
-            gi  = (1.0 - yi) - yi * s / pf
-            hi  = yi * s / (pf * pf)
-            for j in range(K):
-                G[j] += gi * xi[j]
-                if hi:
-                    row = H[j]; xij = xi[j]
-                    for k in range(K):
-                        row[k] += hi * xij * xi[k]
-        for j in range(K):
-            H[j][j] += ridge
-        step, inv = _solve_inv(H, G)
-        # damped Newton with backtracking to stay in the descent regime
-        base = _nll(lam, X, y); alpha = 1.0
-        for _bt in range(20):
-            cand = [max(0.0, lam[j] - alpha * step[j]) for j in range(K)]
-            if _nll(cand, X, y) <= base + 1e-9:
-                lam = cand; break
-            alpha *= 0.5
-        else:
-            lam = [max(0.0, lam[j] - alpha * step[j]) for j in range(K)]
-    se = [math.sqrt(inv[j][j]) if inv[j][j] > 0 else float('nan') for j in range(K)]
-    return lam, se
 
 
 # ------------------------------------------------------------- rank stats

@@ -176,7 +176,7 @@ pipeline:
       gps_key: gps_raw
       compass_key: compass
       speed_key: speed
-      last_control_key: control
+      last_control_key: last_control
       out_pos_key: ekf_pos
       out_compass_key: ekf_compass
       cos0: 1.0
@@ -196,6 +196,7 @@ pipeline:
       out_pos_key: pos
       out_wp_key: next_waypoint
       out_cmd_key: next_command
+      zero_based: true
       min_distance: 4.0
       max_distance: 50.0
       gps_in_degrees: true

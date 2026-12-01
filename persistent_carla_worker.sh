@@ -22,16 +22,24 @@ log="$LOG_DIR/worker_${NODE_NAME}_gpu${GPU_ID}.log"
 RPC_PORT=$(( BASE_RPC_PORT + PORT_SPACING * GPU_ID ))
 TM_PORT=$(( RPC_PORT + TM_OFFSET ))
 
-# Emit initial heartbeat
-python3 - <<'PY' "$STATE_DIR/health" "$NODE_NAME" "$GPU_ID" "$RPC_PORT" "$TM_PORT"
-import os, sys, json, datetime, pathlib
-health_dir, node, gpu, rpc, tm = sys.argv[1:]
-p=pathlib.Path(health_dir)/f"{node}_gpu{gpu}.json"
-p.parent.mkdir(parents=True, exist_ok=True)
-d={"node":node,"gpu_id":int(gpu),"status":"idle","rpc_port":int(rpc),"tm_port":int(tm),
-   "message":"worker started","last_heartbeat":datetime.datetime.utcnow().isoformat()+"Z"}
-p.write_text(json.dumps(d, indent=2))
-PY
+heartbeat() {
+  python3 - "$STATE_DIR/health" "$NODE_NAME" "$GPU_ID" "$RPC_PORT" "$TM_PORT" "$1" "$2" <<'PYBEAT'
+import datetime, json, os, pathlib, sys
+directory, node, gpu, rpc, tm, status, message = sys.argv[1:]
+path = pathlib.Path(directory) / f"{node}_gpu{gpu}.json"
+try:
+    data = json.loads(path.read_text())
+except (OSError, ValueError):
+    data = {}
+data.update(node=node, gpu_id=int(gpu), rpc_port=int(rpc), tm_port=int(tm),
+            status=status, message=message, current_job=None,
+            last_heartbeat=datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"))
+tmp = path.with_suffix(f".{os.getpid()}.tmp")
+tmp.write_text(json.dumps(data))
+os.replace(tmp, path)
+PYBEAT
+}
+heartbeat idle "worker started"
 
 echo "[worker] node=$NODE_NAME gpu=$GPU_ID rpc=$RPC_PORT tm=$TM_PORT" | tee -a "$log"
 
@@ -83,16 +91,7 @@ while true; do
     # 'parked' and back off before retrying.
     if [[ -f "$PARK_FLAG" ]]; then
       echo "[worker] gpu still parked; backing off ${PARK_RETRY_SEC:-300}s" | tee -a "$log"
-      python3 - <<'PY' "$STATE_DIR/health" "$NODE_NAME" "$GPU_ID"
-import json, sys, datetime, pathlib
-health_dir, node, gpu = sys.argv[1:]
-p=pathlib.Path(health_dir)/f"{node}_gpu{gpu}.json"
-try: d=json.loads(p.read_text())
-except Exception: d={}
-d['status']='parked'; d['message']='CARLA failed to boot; GPU parked (auto-retrying)'
-d['last_heartbeat']=datetime.datetime.utcnow().isoformat()+'Z'
-p.write_text(json.dumps(d, indent=2))
-PY
+      heartbeat parked "CARLA failed to boot; GPU parked (auto-retrying)"
       sleep "${PARK_RETRY_SEC:-300}"
       continue
     fi
@@ -109,16 +108,7 @@ PY
   case "$rc" in
     0)  echo "[worker] job completed ok" | tee -a "$log" ;;
     2)  echo "[worker] no pending jobs; sleeping and updating heartbeat" | tee -a "$log"
-        python3 - <<'PY' "$STATE_DIR/health" "$NODE_NAME" "$GPU_ID"
-import json, sys, datetime, pathlib
-health_dir, node, gpu = sys.argv[1:]
-p=pathlib.Path(health_dir)/f"{node}_gpu{gpu}.json"
-try: d=json.loads(p.read_text())
-except Exception: d={}
-d['status']='idle'; d['message']='no jobs pending'
-d['last_heartbeat']=datetime.datetime.utcnow().isoformat()+'Z'
-p.write_text(json.dumps(d, indent=2))
-PY
+        heartbeat idle "no jobs pending"
         sleep 15
         ;;
     130) echo "[worker] interrupted"; exit 130 ;;

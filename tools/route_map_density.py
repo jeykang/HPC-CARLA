@@ -16,10 +16,11 @@ For every <route> in the training route files it counts, along the interpolated 
   - n_junction_wps, n_distinct_junctions   (intersections actually driven through)
   - junctions_per_km                        (the per-route density axis)
   - heading_change_deg, heading_deg_per_km  (curvature proxy)
+  - scenario_exposure                        (distinct matched scenario trigger sites)
 
 Run INSIDE the CARLA container (needs `carla` + agents.navigation):
   singularity exec --nv -B "$PWD":/workspace carla_official.sif bash -lc \
-    'cd /workspace && PYTHONPATH=/home/carla/PythonAPI/carla:$PYTHONPATH \
+    'cd /workspace && PYTHONPATH=/workspace/leaderboard:/workspace/scenario_runner:/home/carla/PythonAPI/carla:$PYTHONPATH \
      python3 tools/route_map_density.py --out paper_artifacts/route_map_density.csv'
 """
 import argparse
@@ -69,7 +70,7 @@ def parse_routes(routes_dir):
                 yield os.path.basename(f), r.get("id"), town, locs
 
 
-def metrics_for_route(grp, locs):
+def metrics_for_route(grp, locs, town=None, annotations=None):
     """Reproduce interpolate_trajectory: chain trace_route through the waypoints."""
     trace = []
     for i in range(len(locs) - 1):
@@ -77,7 +78,9 @@ def metrics_for_route(grp, locs):
             seg = grp.trace_route(locs[i], locs[i + 1])
         except Exception as e:
             print("[warn] trace_route seg %d failed: %s" % (i, e), file=sys.stderr)
-            continue
+            return None
+        if not seg:
+            return None
         trace.extend(seg)
     if not trace:
         return None
@@ -104,9 +107,15 @@ def metrics_for_route(grp, locs):
             heading_change += d
         prev_loc, prev_yaw = loc, tf.rotation.yaw
 
+    exposure = ""
+    if annotations is not None:
+        from leaderboard.utils.route_parser import RouteParser
+        route = [(wp.transform, option) for wp, option in trace]
+        _, triggers = RouteParser.scan_route_for_scenarios(town, route, annotations)
+        exposure = len(triggers)
     km = path_len / 1000.0 if path_len > 0 else float("nan")
     return {
-        "n_interp_wps": len(trace),
+        "n_interp_wps": len(trace), "scenario_exposure": exposure,
         "path_len_m": round(path_len, 2),
         "n_junction_wps": n_junc,
         "n_distinct_junctions": len(jids),
@@ -118,6 +127,7 @@ def metrics_for_route(grp, locs):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--scenarios-dir", default="leaderboard/data/scenarios")
     ap.add_argument("--routes-dir", default="leaderboard/data/training_routes")
     ap.add_argument("--out", default="paper_artifacts/route_map_density.csv")
     ap.add_argument("--resolution", type=float, default=1.0)
@@ -131,7 +141,7 @@ def main():
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     cols = ["town", "route_file", "route_id", "n_interp_wps", "path_len_m",
             "n_junction_wps", "n_distinct_junctions", "junctions_per_km",
-            "heading_change_deg", "heading_deg_per_km"]
+            "heading_change_deg", "heading_deg_per_km", "scenario_exposure"]
     n_written = 0
     with open(a.out, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols)
@@ -144,9 +154,13 @@ def main():
             cmap = carla.Map(town, open(xp).read())  # OFFLINE — no server
             grp = GlobalRoutePlanner(GlobalRoutePlannerDAO(cmap, a.resolution))
             grp.setup()
+            from leaderboard.utils.route_parser import RouteParser
+            number = "".join(c for c in town if c.isdigit()).zfill(2)
+            annotation_file = os.path.join(a.scenarios_dir, f"town{number}_all_scenarios.json")
+            annotations = RouteParser.parse_annotations_file(annotation_file)
             n_town = 0
             for rf, rid, locs in by_town[town]:
-                m = metrics_for_route(grp, locs)
+                m = metrics_for_route(grp, locs, town, annotations)
                 if m is None:
                     continue
                 row = {"town": town, "route_file": rf, "route_id": rid}
