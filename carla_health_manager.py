@@ -210,7 +210,15 @@ def cmd_monitor(args):
 def cmd_restart(args):
     RESTART_DIR.mkdir(parents=True, exist_ok=True)
     gpu_id = int(args.gpu_id)
-    node = args.node or os.environ.get('SLURMD_NODENAME') or os.uname().nodename
+    node = args.node or os.environ.get('SLURMD_NODENAME')
+    if not node:
+        suffix = f"_gpu{gpu_id}"
+        owners = [p.stem[:-len(suffix)] for p in HEALTH_DIR.glob(f"*{suffix}.json")]
+        if len(owners) > 1:
+            raise SystemExit("GPU ordinal occurs on multiple nodes. Supply --node.")
+        if not owners and (STATE_DIR / "current_slurm_job.txt").exists():
+            raise SystemExit("No compute-node heartbeat for this GPU. Supply --node.")
+        node = owners[0] if owners else os.uname().nodename
     flag = RESTART_DIR / f"{node}_gpu{gpu_id}.restart"
     flag.write_text(_iso())
     print(f"Requested restart for {node} GPU {gpu_id}: {flag}")

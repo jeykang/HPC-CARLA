@@ -26,7 +26,7 @@ import weather_axes
 from route_geometry import geometry_ids
 from classify_outcomes import is_driving_outcome
 from difficulty_validation import DifficultyModel, _WEATHER_DIFF
-from sensitivity_matrix import fit_noisy_or, WX_AXES
+from sensitivity_matrix import fit_noisy_or, WX_AXES, reconstruction_table, reconstruction_sample, episode_axes, describe_reconstruction
 
 MULTI_AXES = ["geom", "scen"] + WX_AXES
 FOLDS = 5
@@ -37,7 +37,7 @@ def _num(x):
     except (TypeError, ValueError): return None
 
 
-def load(csv_path, model, count_crashes=False, stats=None):
+def load(csv_path, model, count_crashes=False, stats=None, features_path=None):
     rows = []
     excluded = 0
     missing_geometry = 0
@@ -45,6 +45,7 @@ def load(csv_path, model, count_crashes=False, stats=None):
     # weather axes by index — both are O(distinct) not O(rows). Without this the parse
     # ran once per route-eval (13k×) and the tool timed out at full n; with ~27 route
     # files and 21 weathers it now runs in seconds. (verify #27: vectorize to full 13k)
+    table = reconstruction_table(csv_path, features_path)
     _rd_cache = {}
     _ax_cache = {}
     with open(csv_path, newline="") as f:
@@ -62,7 +63,9 @@ def load(csv_path, model, count_crashes=False, stats=None):
             if w not in _ax_cache:
                 _ax_cache[w] = weather_axes.axes(w)
             ax = _ax_cache[w]
-            feat = {"geom": geom, "scen": scen,
+            measured, source = episode_axes(r, table, model)
+            junctions, exposure = measured or (0.0, 0.0)
+            feat = {"geom": junctions, "scen": exposure,
                     "scalar": geom + scen + wd,               # the OLD difficulty
                     "illum_dark": ax["illum_dark"], "precip": ax["precip"],
                     "road_water": ax["road_water"], "cloud": ax["cloud"], "fog": ax["fog"]}
@@ -75,7 +78,8 @@ def load(csv_path, model, count_crashes=False, stats=None):
                 continue
             fold = int(geometry, 16) % FOLDS
             rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail,
-                         "fold": fold, "geometry": geometry})
+                         "fold": fold, "geometry": geometry, "reconstruction": source})
+    rows = reconstruction_sample(rows, stats, features_path is not None or bool(table))
     if stats is not None:
         stats["excluded_non_driving"] = excluded
         stats["missing_geometry"] = missing_geometry
@@ -161,6 +165,7 @@ def evaluate(rows, label):
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     proj = os.environ.get("PROJECT_ROOT", os.getcwd())
+    ap.add_argument("--route-features", help="Per-episode route_map_density.csv (default: sibling of harvest)")
     ap.add_argument("--csv", default="paper_artifacts/per_route_results.csv")
     ap.add_argument("--routes-dir", default=os.path.join(proj, "leaderboard/data/training_routes"))
     ap.add_argument("--scenarios-dir", default=os.path.join(proj, "leaderboard/data/scenarios"))
@@ -172,7 +177,8 @@ def main(argv):
 
     model = DifficultyModel(args.routes_dir, args.scenarios_dir)
     stats = {}
-    rows = load(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats)
+    rows = load(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats, features_path=args.route_features)
+    print(describe_reconstruction(stats))
     if stats["missing_geometry"]:
         print(f"Excluded {stats['missing_geometry']} rows without matching route geometry.", file=sys.stderr)
     if not rows:

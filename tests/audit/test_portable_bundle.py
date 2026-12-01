@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from audit_support import ROOT, expect, finding
+from audit_support import ROOT, expect
 
 
 def launcher(root):
@@ -24,7 +24,7 @@ def executable(path, text):
     path.chmod(0o755)
 
 
-@finding(15, "setup provides a way to provision configured policy weights")
+# Audit #15: setup provides a way to provision configured policy weights.
 @pytest.mark.parametrize("agent", ["tcp", "interfuser", "lav"])
 def test_setup_can_provision_missing_policy_weights(tmp_path, agent):
     script = launcher(tmp_path)
@@ -150,7 +150,7 @@ def bundle(tmp_path):
     return run
 
 
-@finding(16, "the comparison bundle must contain the promised report at the promised granularity")
+# Audit #16: the comparison bundle must contain the promised report at the promised granularity.
 @pytest.mark.parametrize(
     "child",
     [
@@ -173,7 +173,7 @@ def test_ready_bundle_requires_successful_exports(bundle, child):
     expect(ready, False, detail)
 
 
-@finding(16, "supply worker logs to the bundle's simulation-ratio report")
+# Audit #16: supply worker logs to the bundle's simulation-ratio report.
 def test_ready_bundle_reports_measured_ratio(bundle):
     result, dest = bundle(real_child="tools/parse_sim_ratio.py")
     assert result.returncode == 0

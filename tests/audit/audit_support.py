@@ -5,23 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[2]
 ROUTE = "routes_town07_tiny.xml"
 
 
-class ContractMismatch(AssertionError):
-    """Only a completed observation that disagrees with its oracle may xfail."""
-
-
-def finding(number, reason):
-    return pytest.mark.xfail(strict=True, raises=ContractMismatch, reason=f"Audit #{number}: {reason}")
-
-
 def expect(actual, expected, description):
     if actual != expected:
-        raise ContractMismatch(f"{description}: expected {expected!r}, observed {actual!r}")
+        raise AssertionError(f"{description}: expected {expected!r}, observed {actual!r}")
 
 
 def read_jobs(path):

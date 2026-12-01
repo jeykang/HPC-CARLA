@@ -9,10 +9,10 @@ from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-from audit_support import ROOT, ROUTE, evaluate, expect, finding
+from audit_support import ROOT, ROUTE, evaluate, expect
 
 
-@finding(2, "simulator watchdog stalls are infrastructure failures")
+# Audit #2: simulator watchdog stalls are infrastructure failures.
 def test_expiry_during_stalled_world_is_infrastructure(tmp_path):
     from leaderboard.utils.statistics_manager import StatisticsManager
     from srunner.scenariomanager.watchdog import Watchdog
@@ -96,7 +96,7 @@ def test_expiry_during_stalled_world_is_infrastructure(tmp_path):
             signal.signal(signal.SIGINT, saved_handler)
 
 
-@finding(2, "policy exceptions fail the enclosing job")
+# Audit #2: policy exceptions fail the enclosing job.
 def test_policy_exception_fails_job(tmp_path, manager):
     from leaderboard.utils.statistics_manager import StatisticsManager
 

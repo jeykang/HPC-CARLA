@@ -127,7 +127,7 @@ cannot yet contrast camera-only vs LiDAR illumination sensitivity from the LAV s
 | GPUs per node | 8 × NVIDIA A100 (driver 575.57.08) |
 | Max parallelism | 16 concurrent CARLA evaluations (1 per GPU) when both nodes are up |
 | Job time limit | 336 h (14 days) |
-| Per-route wall-clock (`JOB_TIMEOUT`) | 3600 s — a route exceeding it is killed and re-queued |
+| Evaluator wall-clock (`JOB_TIMEOUT_SEC`) | 3600 s per route-file attempt. Expiry kills the evaluator and requeues its job up to `JOB_MAX_ATTEMPTS` (default 3). |
 | Node allocation | Exclusive |
 
 **Effective capacity is well below 16 GPUs.** Under sustained multi-day load these A100 nodes crashed
@@ -874,16 +874,15 @@ directory. `tools/harvest_results.py` labels each job with the status of its lat
 `_reserve_next` sorts pending jobs by this key (ascending) and the worker takes the first:
 
 ```
-(attempts, coverage_deficit, coverage_count, −difficulty_score, agent, −estimated_runtime_s)
+(attempts, coverage_deficit, coverage_count, −difficulty_score, route, weather, agent, −estimated_runtime_s)
 ```
 
 1. **Fewest attempts first** — retries deprioritised relative to fresh jobs.
 2. **Illumination coverage first** — `0` while the job's `(agent, illumination-bin)` is below
-   `COVERAGE_QUOTA` finished jobs, else `1` (see *Illumination-stratified coverage* below).
+   `COVERAGE_QUOTA` running or completed jobs, else `1` (see *Illumination-stratified coverage* below).
 3. **Least-covered bin first** (coverage phase only) — interleaves noon/sunset/night.
-4. **Highest difficulty first** — hardest `(route+scenario+weather)` early, so `prune` can drop
-   the easier same-route variants as redundant.
-5. **Agent** (tiebreak) — interleaves agents within a difficulty tier so none monopolises the
+4. **Highest difficulty first** — hardest `(route+scenario+weather)` early.
+5. **Condition, then agent** (tiebreak) — interleaves agents on each tied condition so none monopolises the
    fleet (replaced the old hard-coded `{interfuser:0,…}` priority that starved the newer agents).
 6. **Longest estimated runtime** (tiebreak) — fills GPU time efficiently.
 
@@ -892,7 +891,7 @@ ranking; on the tiny/short suites (small route+scenario difficulty) it effective
 weather alone, so the completed sample collapses onto the darkest+rainiest presets. On the A100
 run **100% of the first completions were night** (weathers 17–20), leaving illumination
 unsampled and its per-model sensitivity unidentifiable (see *Multi-axis difficulty*).
-`COVERAGE_QUOTA` (env, default 3) guarantees that many finished jobs per `(agent,
+`COVERAGE_QUOTA` (env, default 3) prioritizes bins with fewer than that many running or completed jobs per `(agent,
 illumination-bin ∈ {noon, sunset, night})` before reverting to pure hardest-first;
 `COVERAGE_QUOTA=0` restores the original sort exactly. Bright bins are front-loaded and are the
 faster / less-crash-prone jobs, so they yield data sooner.
@@ -940,9 +939,8 @@ difficulty = geo_score + scen_score + weather_diff
 
 ### Redundant pruning
 
-`ContinuousManager.prune_redundant()` marks pending jobs as `skipped` if a harder variant
-for the same `(agent, route)` pair has already completed. "Harder" is defined by the same
-difficulty scoring formula. Invocable via `python3 manage_continuous.py prune [--dry-run]`.
+The dispatcher retains every pending condition. The compatibility command
+`python3 manage_continuous.py prune` reports this policy and returns zero.
 
 ### Difficulty validation — and why the scalar score does not survive
 
@@ -1429,12 +1427,12 @@ The CARLA Leaderboard 1.0 evaluates each route independently and computes:
 | Driving Score | Route Completion × Infraction Penalty |
 | Infraction Penalty | Product of per-category multipliers (0–1 each) |
 | Collisions w/ vehicle | Per-km count, multiplier: 0.6 per event |
-| Collisions w/ layout | Per-km count, multiplier: 0.6 per event |
+| Collisions w/ layout | Per-km count, multiplier: 0.65 per event |
 | Red light violations | Per-km count, multiplier: 0.7 per event |
-| Stop sign violations | Per-km count, multiplier: 0.7 per event |
-| Off-road driving | % of off-road frames, multiplier: 0.7 |
+| Stop sign violations | Per-km count, multiplier: 0.80 per event |
+| Off-road driving | Multiplier: one minus the fraction of distance driven outside route lanes |
 
-These are parsed from `results.json._checkpoint.records[].scores` and averaged into
+These scoring factors follow the [CARLA Leaderboard 1.0 evaluation criteria](https://leaderboard.carla.org/evaluation_v1_0/). Scores are parsed from `results.json._checkpoint.records[].scores` and averaged into
 `score_composed` and `score_route` in `completed_jobs.json`.
 
 ### Collection-level metrics

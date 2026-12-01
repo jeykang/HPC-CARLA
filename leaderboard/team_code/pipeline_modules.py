@@ -20,6 +20,8 @@ Convention:
 """
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from team_code.pipeline_engine import PIPELINE_STOP_KEY
+
 import numpy as np
 
 
@@ -172,7 +174,9 @@ class RoutePlannerNextCommand:
         min_distance: float = 4.0,
         max_distance: float = 50.0,
         gps_in_degrees: bool = True,
+        zero_based: bool = False,
     ):
+        self.zero_based = zero_based
         self.gps_key = gps_key
         self.out_pos_key = out_pos_key
         self.out_wp_key = out_wp_key
@@ -214,10 +218,10 @@ class RoutePlannerNextCommand:
 
         context[self.out_pos_key] = pos
         context[self.out_wp_key] = np.array(wp)
-        try:
-            context[self.out_cmd_key] = int(cmd.value)
-        except Exception:
-            context[self.out_cmd_key] = int(cmd)
+        command = int(getattr(cmd, "value", cmd))
+        if self.zero_based:
+            command = command - 1 if command > 0 else 3  # LAV uses lane-follow for VOID
+        context[self.out_cmd_key] = command
         return context
 
 
@@ -819,11 +823,13 @@ class WarmupAndFrameSkip:
         if self.warmup_steps > 0 and step < self.warmup_steps:
             context["control"] = context.get("last_control") or dict(self.warmup_control)
             context[self.stop_key] = True
+            context[PIPELINE_STOP_KEY] = True
             return context
 
         if self.every_n > 1 and (step % self.every_n) != 0:
             context["control"] = context.get("last_control") or dict(self.warmup_control)
             context[self.stop_key] = True
+            context[PIPELINE_STOP_KEY] = True
             return context
 
         return context

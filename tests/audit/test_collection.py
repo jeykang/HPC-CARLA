@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import yaml
-from audit_support import ROOT, expect, finding
+from audit_support import ROOT, expect
 
 
 def archived_payloads(destination):
@@ -49,7 +49,7 @@ def fail_shard_publish(monkeypatch, count):
     return failed
 
 
-@finding(19, "interrupted flushes keep loss below one shard")
+# Audit #19: interrupted flushes keep loss below one shard.
 def test_interrupted_rolls_bound_loss(tmp_path, manager, monkeypatch):
     from team_code.sensor_stager import SensorStager
 
@@ -103,7 +103,7 @@ def sensor_types():
         yield ConsolidatedAgent, AgentWrapper, CarlaDataProvider
 
 
-@finding(18, "spawn sensors with their configured physical parameters")
+# Audit #18: spawn sensors with their configured physical parameters.
 @pytest.mark.parametrize("sensor_type", ["sensor.lidar.ray_cast", "sensor.lidar.ray_cast_semantic"])
 def test_lidar_blueprint_uses_requested_parameters(sensor_types, sensor_type):
     agent, wrapper, provider = sensor_types
@@ -123,7 +123,7 @@ def test_lidar_blueprint_uses_requested_parameters(sensor_types, sensor_type):
     )
 
 
-@finding(19, "the summary counts only persisted camera frames")
+# Audit #19: the summary counts only persisted camera frames.
 def test_camera_write_failure_is_excluded_from_count(sensor_types, tmp_path):
     import json
 

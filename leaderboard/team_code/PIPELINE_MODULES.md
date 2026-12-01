@@ -322,7 +322,7 @@ painted(4) + time_one_hot(3) = 11, so `num_input = 16`.
 ### `LAVUniPlannerRunner`
 Run LAV's GRU-based multi-command UniPlanner. Produces an ego trajectory, cast (predicted future)
 locations for other agents, and their predicted commands. Handles the lane-change state machine:
-a lane-change command (4 or 5) is only acted on after 300 consecutive frames, matching the
+a lane-change command (4 or 5) takes effect immediately and reverts to lane-follow after 300 consecutive frames, matching the
 reference agent.
 
 - **Args**: `checkpoint_path`, `bev_checkpoint_path`, `features_key='lav_features'`,

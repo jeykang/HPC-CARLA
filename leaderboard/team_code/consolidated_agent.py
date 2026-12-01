@@ -779,13 +779,8 @@ class ConsolidatedAgent(AutonomousAgent):
                 self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
 
             sensor_dir = self.sensor_data_paths[sensor_id]
-            self._save_single_sensor(sensor_id, sensor_dir, frame, raw, timestamp)
-
-            # Track per-sensor frame counts for lightweight summaries.
-            try:
-                self._frames_saved_by_sensor[sensor_id] = int(self._frames_saved_by_sensor.get(sensor_id, 0)) + 1
-            except Exception:
-                pass
+            if self._save_single_sensor(sensor_id, sensor_dir, frame, raw, timestamp):
+                self._frames_saved_by_sensor[sensor_id] = self._frames_saved_by_sensor.get(sensor_id, 0) + 1
 
             # Optional: extensions can save additional representations.
             self._call_extension_hook("on_save_sensor", sensor_id, sensor_dir, frame, raw, timestamp)
@@ -803,7 +798,7 @@ class ConsolidatedAgent(AutonomousAgent):
         frame: int,
         raw: Any,
         timestamp: float,
-    ) -> None:
+    ) -> bool:
         """
         Save a single sensor observation.
 
@@ -822,7 +817,7 @@ class ConsolidatedAgent(AutonomousAgent):
             # CARLA gives BGRA; drop alpha. cv2.imwrite expects BGR — no conversion needed.
             img_bgr = raw[:, :, :3]
             out_path = os.path.join(sensor_dir, base_name + ".png")
-            cv2.imwrite(out_path, img_bgr)
+            return bool(cv2.imwrite(out_path, img_bgr))
 
         # LIDAR: we assume an (N, 3 or 4) numpy array
         elif isinstance(raw, np.ndarray) and raw.ndim == 2:
@@ -871,6 +866,7 @@ class ConsolidatedAgent(AutonomousAgent):
                 out_path = os.path.join(sensor_dir, base_name + ".txt")
                 with open(out_path, "w") as f:
                     f.write(repr(raw))
+        return True
 
     # ------------------------------------------------------------------
     # Stage 3 – Inner agent loading and inference

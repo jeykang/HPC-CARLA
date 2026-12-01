@@ -28,7 +28,7 @@ Each job writes ``save_path/results.json`` where (mirrored verbatim from
 ``_rep<NN>`` appended to ``save_path``, one directory per repeat).
 
 We enumerate the expected paths from the job records (NOT by walking the huge
-``dataset/`` tree). Finished jobs are read from two state files:
+``dataset/`` tree). Attempted jobs are read from two state files:
 
   * ``job_queue.json``       — the live queue: each job's current status.
   * ``completed_jobs.json``  — the archive (sibling of the queue file): one entry
@@ -39,7 +39,7 @@ We enumerate the expected paths from the job records (NOT by walking the huge
 
 Rows carry the status of the latest finished attempt. A retry archives the previous
 directory and starts a fresh one. For jobs with attempt IDs the harvester also
-checks that the active directory's manifest matches the selected job.
+follows the retry archive chain and checks each manifest. Checkpoints from\nrunning or reclaimed jobs are included as soon as the evaluator saves them.
 
 RESULTS.JSON FORMAT (confirmed against real files on 2026-07-07)
 ---------------------------------------------------------------
@@ -130,9 +130,7 @@ def results_path_for(dataset_dir, job):
 
 
 # =============================================================================
-# Job loading — union job_queue.json + sibling completed_jobs.json, keep only
-# FINISHED jobs (status in {completed, failed}), one record per job id carrying
-# the status of that job's latest finished attempt.
+# One reference per attempted job, with its known execution identities.
 # =============================================================================
 FINISHED = ("completed", "failed")
 
@@ -149,9 +147,8 @@ def _load_jobs(path):
 
 
 def load_finished_jobs(queue_path):
-    """Finished (completed|failed) jobs from the queue and its sibling
-    completed_jobs.json: one record per job id, with the status of the job's
-    latest finished attempt.
+    """Return attempted jobs and label retries by their latest terminal state.
+    First attempts can have saved episodes while still running or reclaimed.
 
     * The archive is append-only, one entry per finished attempt in time order,
       so for a job that was retried the LAST entry is the current one.
@@ -165,16 +162,24 @@ def load_finished_jobs(queue_path):
     completed_path = queue_path.parent / "completed_jobs.json"
 
     by_id = {}
+    attempts_by_job = {}
     without_id = []
     for src in (completed_path, queue_path):      # archive first, queue overrides
         for job in _load_jobs(src):
             if job.get("status") not in FINISHED:
-                continue
+                if src != queue_path or not job.get("attempt_id"):
+                    continue
+                if job.get("id") in by_id:
+                    job = dict(job, status=by_id[job["id"]]["status"])
             jid = job.get("id")
             if jid is None:
                 without_id.append(job)
             else:
-                by_id[jid] = job                  # later attempt / live state wins
+                known = attempts_by_job.setdefault(jid, [])
+                for value in (job.get("previous_attempt_id"), job.get("attempt_id")):
+                    if value and value not in known:
+                        known.append(value)
+                by_id[jid] = dict(job, known_attempts=known)
     return list(by_id.values()) + without_id
 
 
@@ -200,7 +205,7 @@ WEATHER_AXIS_COLUMNS = ["weather_name", "time_of_day", "sun_altitude",
 FIELDS = [
     "agent", "route_file", "town", "weather",
 ] + WEATHER_AXIS_COLUMNS + [
-    "route_id", "route_geometry_id",
+    "route_id", "route_index", "route_geometry_id", "attempt_id",
     "score_composed", "score_route", "score_penalty", "status",
 ] + [col for _, col in INFRACTION_COLUMNS] + [
     "route_length", "job_status", "job_id", "seed",
@@ -260,6 +265,7 @@ def rows_from_checkpoint(data, job):
             "town": job.get("town", ""),
             "weather": job.get("weather", ""),
             "route_id": rec.get("route_id"),
+            "route_index": rec.get("index"),
             "score_composed": _num(scores.get("score_composed")),
             "score_route": _num(scores.get("score_route")),
             "score_penalty": _num(scores.get("score_penalty")),
@@ -293,9 +299,9 @@ class Counters:
 
 
 def harvest(jobs, dataset_dir, routes_dir=None):
-    """Harvest per-route rows from every finished job's results.json.
+    """Harvest saved route records from active and archived checkpoints.
 
-    Dedupe key: (agent, weather, town, route_file, route_id, repeat). When the
+    Dedupe key: (agent, weather, town, route_file, route_id, route_index, repeat). When the
     same route-eval recurs across resumes/retries (same condition -> same file,
     or a retry that overwrote the file), keep the record from the
     FURTHEST-PROGRESSED file (largest ``_checkpoint.progress[0]``), tie-broken by
@@ -313,10 +319,34 @@ def harvest(jobs, dataset_dir, routes_dir=None):
 
     by_key = {}        # dedupe key -> {"progress": int, "nrec": int, "row": row}
 
-    for job in jobs:
-        path = results_path_for(dataset_dir, job)
-        abspath = os.path.abspath(path)
+    def checkpoints(job):
+        active = Path(results_path_for(dataset_dir, job))
+        issued = list(job.get("known_attempts", ())) + [job.get("attempt_id")]
+        yield active, set(issued)
+        relative = active.relative_to(dataset_dir)
+        seen = set()
+        # A retry moves its predecessor beneath the new attempt's UUID. A
+        # reservation can also die before it gets as far as moving the output.
+        successors = list(issued)
+        while successors:
+            successor = successors.pop()
+            if not successor or successor in seen or Path(successor).name != successor:
+                continue
+            seen.add(successor)
+            prior = Path(dataset_dir) / ".previous_attempts" / successor / relative
+            try:
+                manifest = json.loads(prior.with_name("manifest.json").read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(manifest, dict) or manifest.get("job_id") != job.get("id"):
+                continue
+            predecessor = manifest.get("attempt_id")
+            successors.append(predecessor)
+            yield prior, {predecessor}
 
+    sources = ((job, path, attempt) for job in jobs for path, attempt in checkpoints(job))
+    for job, path, allowed_attempts in sources:
+        abspath = os.path.abspath(path)
         if abspath not in parse_cache:
             counters.paths_expected += 1
             parsed = _parse_file(abspath, counters)
@@ -329,7 +359,8 @@ def harvest(jobs, dataset_dir, routes_dir=None):
         # but job_status/job_id are per-job — matters when a path is referenced
         # by more than one finished job).
         data_rows, progress_done, n_rec, manifest = parsed
-        if manifest.get("attempt_id") != job.get("attempt_id"):
+        attempt = manifest.get("attempt_id")
+        if attempt not in allowed_attempts:
             counters.attempt_mismatches += 1
             continue
         seed = manifest.get("seed", job.get("effective_seed", job.get("seed")))
@@ -343,12 +374,13 @@ def harvest(jobs, dataset_dir, routes_dir=None):
             row["weather"] = job.get("weather", row["weather"])
             row["job_status"] = job.get("status")
             row["job_id"] = job.get("id")
+            row["attempt_id"] = attempt
             row["seed"] = seed
             row["route_geometry_id"] = geometries.get(row["route_id"])
             row.update(_weather_cols(row["weather"]))
 
             key = (row["agent"], str(row["weather"]), str(row["town"]),
-                   row["route_file"], row["route_id"], job.get("repeat"))
+                   row["route_file"], row["route_id"], row["route_index"], job.get("repeat"))
             prev = by_key.get(key)
             if prev is None:
                 by_key[key] = {"progress": progress_done, "nrec": n_rec, "row": row}
@@ -454,7 +486,7 @@ def print_summary(rows, counters, out_paths):
     print("=" * 74)
     print("PER-ROUTE RESULTS HARVEST")
     print("=" * 74)
-    print(f"Finished jobs enumerated (completed+failed) : {counters.jobs_finished}")
+    print(f"Attempted jobs enumerated                   : {counters.jobs_finished}")
     print(f"Unique results.json paths expected          : {counters.paths_expected}")
     print(f"  found                                     : {counters.files_found}")
     print(f"  missing (never ran / no checkpoint)       : {counters.files_missing}")
@@ -492,6 +524,9 @@ def print_summary(rows, counters, out_paths):
     print(f"  from queue-'completed' jobs : {from_completed}")
     print(f"  from queue-'failed'    jobs : {from_failed}   <-- extra data the "
           f"harvester recovers")
+    other = total - from_completed - from_failed
+    if other:
+        print(f"  from running or pending jobs: {other}")
     if total:
         pct = 100.0 * from_failed / total
         print(f"  failed-job share of all harvested route-evals : {pct:.1f}%")
@@ -524,13 +559,13 @@ def main(argv):
         description="Harvest per-route leaderboard scores from every finished "
                     "job's results.json checkpoint (completed AND failed jobs).",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--queue", default="collection_state/job_queue.json",
+    ap.add_argument("--queue", default=os.path.join(os.environ.get("STATE_DIR", "collection_state"), "job_queue.json"),
                     help="job queue JSON (default: collection_state/job_queue.json). "
                          "Its sibling completed_jobs.json is read automatically "
                          "for 'failed' jobs.")
     ap.add_argument("--out-dir", default="paper_artifacts",
                     help="output dir for per_route_results.csv/.json (default: paper_artifacts)")
-    ap.add_argument("--dataset-dir", default="dataset",
+    ap.add_argument("--dataset-dir", default=os.environ.get("DATASET_DIR", "dataset"),
                     help="dataset root where results.json live (default: dataset)")
     ap.add_argument("--routes-dir", help="route XML directory for this campaign")
     args = ap.parse_args(argv)

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import yaml
-from audit_support import ROOT, expect, finding
+from audit_support import ROOT, expect
 
 
 def config(agent):
@@ -18,7 +18,7 @@ def config(agent):
     }
 
 
-@finding(17, "previous steering must reach configured consumers on each tick")
+# Audit #17: previous steering must reach configured consumers on each tick.
 @pytest.mark.parametrize("policy", ["tcp", "lav"])
 def test_previous_steering_reaches_policy(policy):
     np = pytest.importorskip("numpy")
@@ -89,7 +89,7 @@ class ModelOutput:
         return self.value
 
 
-@finding(17, "lane-follow must select the reference LAV command and trajectory")
+# Audit #17: lane-follow must select the reference LAV command and trajectory.
 @pytest.mark.parametrize("consumer", ["model", "pid"])
 def test_lav_lane_follow_selects_the_ordinary_plan(consumer):
     np = pytest.importorskip("numpy")

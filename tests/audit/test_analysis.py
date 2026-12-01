@@ -11,10 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from audit_support import ROOT, expect, finding
+from audit_support import ROOT, expect
 
 
-@finding(7, "fit and comparison must use measured episode geometry")
+# Audit #7: fit and comparison must use measured episode geometry.
 @pytest.mark.parametrize("axis", ["geom", "scen"])
 def test_reconstructed_geometry(tmp_path, axis):
     from tools import difficulty_model_comparison as comparison
@@ -66,7 +66,7 @@ def test_reconstructed_geometry(tmp_path, axis):
     expect([a != b for a, b in pairs], [True, True], f"distinct episode {axis} in each loader")
 
 
-@finding(20, "the scalar alone does not authorize pruning")
+# Audit #20: the scalar alone does not authorize pruning.
 def test_prune(tmp_path):
     from manage_continuous import ContinuousManager
 
@@ -94,7 +94,7 @@ def test_prune(tmp_path):
     expect(state, "pending", "independent lower-weather job remains eligible")
 
 
-@finding(8, "maximum likelihood dominates any feasible comparator")
+# Audit #8: maximum likelihood dominates any feasible comparator.
 def test_likelihood_no_worse_than_feasible_point(tmp_path):
     from tools import sensitivity_matrix as sensitivity
     from tools.route_difficulty import DifficultyModel
@@ -136,7 +136,7 @@ def test_likelihood_no_worse_than_feasible_point(tmp_path):
     )
 
 
-@finding(5, "successful first launches belong to the boot count")
+# Audit #5: successful first launches belong to the boot count.
 def test_boot_count_includes_initial_and_recovery(tmp_path, server):
     from tools.figure_data_export import build_L4
 
@@ -160,7 +160,7 @@ def test_boot_count_includes_initial_and_recovery(tmp_path, server):
     expect(int(row["server_boots"]), 2, "one successful initial launch plus one recovery")
 
 
-@finding(6, "infraction denominator is the driven road distance")
+# Audit #6: infraction denominator is the driven road distance.
 def test_infraction_rate_uses_driven_kilometres():
     from leaderboard.utils.statistics_manager import StatisticsManager
     from srunner.scenariomanager.traffic_events import TrafficEventType as T
@@ -207,7 +207,7 @@ def test_infraction_rate_uses_driven_kilometres():
     expect(rate, pytest.approx(1 / 0.7), "one red light on the independently measured 700 m road")
 
 
-@finding(5, "boot count is scoped to the current allocation")
+# Audit #5: boot count is scoped to the current allocation.
 def test_previous_allocation_does_not_add_to_boot_count(tmp_path, server, monkeypatch):
     from tools.figure_data_export import build_L4
 
@@ -233,7 +233,7 @@ def test_previous_allocation_does_not_add_to_boot_count(tmp_path, server, monkey
     expect(count, 1, "successful launches in allocation 106")
 
 
-@finding(5, "measured savings require measured boots for the supplied queue")
+# Audit #5: measured savings require measured boots for the supplied queue.
 def test_queue_without_boot_log_does_not_claim_measurement(tmp_path):
     queue = tmp_path / "job_queue.json"
     queue.write_text(json.dumps({"jobs": [{"id": 1, "status": "completed", "duration": 100}]}))

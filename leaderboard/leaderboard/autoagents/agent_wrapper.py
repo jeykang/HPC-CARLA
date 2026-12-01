@@ -134,29 +134,16 @@ class AgentWrapper(object):
                     sensor_rotation = carla.Rotation(pitch=sensor_spec['pitch'],
                                                      roll=sensor_spec['roll'],
                                                      yaw=sensor_spec['yaw'])
-                elif sensor_spec['type'].startswith('sensor.lidar.ray_cast_semantic'):
-                    bp.set_attribute('range', str(85))
-                    bp.set_attribute('rotation_frequency', str(10)) # default: 10, change to 20 for old lidar models
-                    bp.set_attribute('channels', str(64))
-                    bp.set_attribute('upper_fov', str(10))
-                    bp.set_attribute('lower_fov', str(-30))
-                    bp.set_attribute('points_per_second', str(600000))
-                    sensor_location = carla.Location(x=sensor_spec['x'], y=sensor_spec['y'],
-                                                     z=sensor_spec['z'])
-                    sensor_rotation = carla.Rotation(pitch=sensor_spec['pitch'],
-                                                     roll=sensor_spec['roll'],
-                                                     yaw=sensor_spec['yaw'])
                 elif sensor_spec['type'].startswith('sensor.lidar'):
-                    bp.set_attribute('range', str(85))
-                    bp.set_attribute('rotation_frequency', str(10)) # default: 10, change to 20 to generate 360 degree LiDAR point cloud
-                    bp.set_attribute('channels', str(64))
-                    bp.set_attribute('upper_fov', str(10))
-                    bp.set_attribute('lower_fov', str(-30))
-                    bp.set_attribute('points_per_second', str(600000))
-                    bp.set_attribute('atmosphere_attenuation_rate', str(0.004))
-                    bp.set_attribute('dropoff_general_rate', str(0.45))
-                    bp.set_attribute('dropoff_intensity_limit', str(0.8))
-                    bp.set_attribute('dropoff_zero_intensity', str(0.4))
+                    attributes = dict(range=85, rotation_frequency=10, channels=64,
+                                      upper_fov=10, lower_fov=-30, points_per_second=600000)
+                    if not sensor_spec['type'].startswith('sensor.lidar.ray_cast_semantic'):
+                        attributes.update(atmosphere_attenuation_rate=0.004, dropoff_general_rate=0.45,
+                                          dropoff_intensity_limit=0.8, dropoff_zero_intensity=0.4)
+                    if 'sensor_tick' in sensor_spec:
+                        attributes['sensor_tick'] = sensor_spec['sensor_tick']
+                    for name, default in attributes.items():
+                        bp.set_attribute(name, str(sensor_spec.get(name, default)))
                     sensor_location = carla.Location(x=sensor_spec['x'], y=sensor_spec['y'],
                                                      z=sensor_spec['z'])
                     sensor_rotation = carla.Rotation(pitch=sensor_spec['pitch'],

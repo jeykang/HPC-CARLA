@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Aggregate CARLA 'System Time / Game Time' ratios from worker logs.
+"""Aggregate CARLA simulation-speed ratios from worker logs.
 
 The leaderboard prints a result table per route containing:
-    | Ratio (System Time / Game Time) | 0.082 |
+    | Ratio (Game Time / System Time) | 0.082 |
 This ratio is the sim speed: 1.0 == real-time, higher == faster. It's the
 metric that determines collection throughput, and it's per-route (so robust to
 the cluster's stochastic job failures — only completed routes contribute).
@@ -20,7 +20,7 @@ import re
 import glob
 
 # Label, then (across the box-drawing separator) the first float.
-RATIO_RE = re.compile(r'Ratio \(System Time / Game Time\).*?([0-9]+\.[0-9]+)')
+RATIO_RE = re.compile(r'Ratio \((?:System Time / Game Time|Game Time / System Time)\).*?([0-9]+\.[0-9]+)')
 ANSI_RE = re.compile(r'\x1b\[[0-9;]*[mGKH]')
 
 
@@ -71,7 +71,7 @@ def main(argv):
         print(f"{f}: {fmt(stats(v))}")
     print("-" * 70)
     print(f"OVERALL: {fmt(stats(allv))}")
-    return 0
+    return 0 if allv else 1
 
 
 if __name__ == '__main__':

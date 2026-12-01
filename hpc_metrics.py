@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # hpc_metrics.py
+import fcntl
 import os, sys, json, time, subprocess, socket
 from pathlib import Path
 from datetime import datetime, timezone
@@ -14,6 +15,14 @@ class NVMLUnavailable(Exception): ...
 
 def iso_now():
     return datetime.now(timezone.utc).isoformat()
+
+def append_event(path, event):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.write(json.dumps(event) + "\n")
+        stream.flush()
+
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -189,6 +198,15 @@ class MetricsWriter:
         return mapping
 
     def write_gpu_samples(self, samples):
+        static = self.metrics_dir / "static.json"
+        if not static.exists():
+            tmp = static.with_suffix(f".{os.getpid()}.tmp")
+            hardware = {"node": node_name(), "architecture": os.uname().machine,
+                        "cpu_count": os.cpu_count(), "gpus": [
+                            {k: gpu.get(k) for k in ("index", "uuid", "name", "mem_total_MiB")}
+                            for gpu in samples]}
+            tmp.write_text(json.dumps(hardware))
+            os.replace(tmp, static)
         job_map = self._active_job_by_gpu()
         ts = iso_now()
         # append JSONL

@@ -151,8 +151,17 @@ def _agent_of(run_dir, dataset_root):
 def discover_run_dirs(dataset_root):
     """Bounded glob of <agent>/weather_*/map_*/<route>/ dirs holding output."""
     dirs = set()
-    for name in ("results.json", "run_summary.json"):
+    queue_path = os.path.join(os.environ.get("STATE_DIR", os.path.join(
+        os.environ.get("PROJECT_ROOT", os.getcwd()), "collection_state")), "job_queue.json")
+    queue = _read_json(queue_path) or {}
+    jobs = queue.get("jobs", []) if isinstance(queue, dict) else queue
+    live = {j.get("attempt_id") for j in jobs if isinstance(j, dict) and j.get("status") == "running"}
+    for name in ("results.json", "run_summary.json", "manifest.json"):
         for p in glob.glob(os.path.join(dataset_root, "*", "weather_*", "map_*", "*", name)):
+            if name == "manifest.json" and live:
+                manifest = _read_json(p) or {}
+                if manifest.get("attempt_id") and manifest["attempt_id"] in live:
+                    continue
             dirs.add(os.path.dirname(p))
     return sorted(dirs)
 

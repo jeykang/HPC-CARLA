@@ -58,7 +58,7 @@ class ResultOutputProvider(object):
         list_statistics.extend([["End Time", "{}".format(self._end_time)]])
         list_statistics.extend([["Duration (System Time)", "{}s".format(system_time)]])
         list_statistics.extend([["Duration (Game Time)", "{}s".format(game_time)]])
-        list_statistics.extend([["Ratio (System Time / Game Time)", "{}".format(ratio)]])
+        list_statistics.extend([["Ratio (Game Time / System Time)", "{}".format(ratio)]])
 
         output += tabulate(list_statistics, tablefmt='fancy_grid')
         output += "\n\n"

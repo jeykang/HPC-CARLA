@@ -136,10 +136,16 @@ class SLURMConfig:
 class ContinuousCLI:
     def __init__(self, project_root: str = None):
         self.project_root = Path(project_root or os.environ.get('PROJECT_ROOT', os.getcwd())).resolve()
-        self.state_dir = self.project_root / 'collection_state'
-        self.log_dir = self.project_root / 'logs'
-        self.dataset_dir = self.project_root / 'dataset'
-        
+        # An explicit root selects its own campaign. Otherwise honor the same
+        # environment paths as the workers, harvester and reporting commands.
+        def campaign_dir(key, default):
+            return self.project_root / default if project_root else Path(
+                os.environ.get(key) or self.project_root / default).resolve()
+
+        self.state_dir = campaign_dir("STATE_DIR", "collection_state")
+        self.log_dir = campaign_dir("LOG_DIR", "logs")
+        self.dataset_dir = campaign_dir("DATASET_DIR", "dataset")
+
         # Set environment variables for child processes
         os.environ['PROJECT_ROOT'] = str(self.project_root)
         os.environ['STATE_DIR'] = str(self.state_dir)
@@ -321,7 +327,7 @@ class ContinuousCLI:
         # documents what the run was configured with. (Port bases are computed
         # per-node below, so they are intentionally not forwarded here.)
         _passthrough = [
-            'JOB_TIMEOUT_SEC', 'AGENT_GPU_PIN', 'AGENT_GPU_OFFSET',
+            'JOB_TIMEOUT_SEC', 'JOB_MAX_ATTEMPTS', 'AGENT_GPU_PIN', 'AGENT_GPU_OFFSET',
             'DEAD_SERVER_BACKOFF_SEC', 'CARLA_SIF', 'RUN_SEED',
             # CARLA server render/quality/logging knobs (segfault debugging).
             'CARLA_RENDER_FLAG', 'CARLA_QUALITY', 'CARLA_UE4_STDOUT',
@@ -373,7 +379,7 @@ class ContinuousCLI:
             '# Each node gets a different port range',
             'export BASE_RPC_PORT=$((2000 + NODE_ID * 1000))',
             'export BASE_TM_PORT=$((8000 + NODE_ID * 1000))',
-            'echo "This node will use RPC ports ${BASE_RPC_PORT}-$((BASE_RPC_PORT + GPUS_PER_NODE * 10))"',
+            'echo "This node will use RPC ports ${BASE_RPC_PORT}-$((BASE_RPC_PORT + (GPUS_PER_NODE - 1) * ${PORT_SPACING:-100}))"',
             "",
         ])
         
@@ -391,7 +397,7 @@ class ContinuousCLI:
         
         # Add the main logic
         # If multi-node, launch one coordinator per node via srun; else inline
-        if int(num_nodes) > 1:
+        if num_nodes > 1 or (slurm_config.nodes and '-' in str(slurm_config.nodes)):
             script_parts.extend([
                 f"export COORDINATOR_SCRIPT={shlex.quote(str(self.coordinator_script))}",
                 'echo "Launching per-node coordinators with srun..."',
@@ -569,7 +575,7 @@ class ContinuousCLI:
             
             with open(log_file, 'w') as log:
                 process = subprocess.Popen(['bash', str(self.coordinator_script)],
-                                         stdout=log, stderr=subprocess.STDOUT)
+                                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 print(f"✓ Started with PID: {process.pid}")
                 print(f"✓ Log file: {log_file}")
                 print("Monitor with: python continuous_cli.py monitor")
@@ -589,13 +595,9 @@ class ContinuousCLI:
         if pid_file.exists():
             try:
                 pid = int(pid_file.read_text())
-                if force:
-                    os.kill(pid, signal.SIGKILL)
-                    print(f"✓ Force stopped process {pid}")
-                else:
-                    os.kill(pid, signal.SIGTERM)
-                    print(f"✓ Sent stop signal to process {pid}")
-                    print("Jobs will complete gracefully...")
+                send = os.killpg if os.getpgid(pid) == pid else os.kill
+                send(pid, signal.SIGKILL if force else signal.SIGTERM)
+                print(f"Sent stop signal to coordinator {pid}")
                 pid_file.unlink()
             except ProcessLookupError:
                 print("Process not running")
@@ -608,25 +610,12 @@ class ContinuousCLI:
         if job_file.exists():
             try:
                 job_id = job_file.read_text().strip()
-                subprocess.run(['scancel', job_id])
+                subprocess.run(['scancel', job_id], check=True)
                 print(f"✓ Cancelled SLURM job {job_id}")
                 job_file.unlink()
             except Exception as e:
                 print(f"Error cancelling SLURM job: {e}")
-        
-        # Try to find and stop SLURM job by name (skipped where SLURM is absent,
-        # e.g. after a `start --local` on a workstation)
-        job_name = 'carla_collection_persistent'
-        try:
-            result = subprocess.run(['squeue', '-n', job_name, '-h', '-o', '%A'],
-                                  capture_output=True, text=True)
-            if result.stdout.strip():
-                job_ids = result.stdout.strip().split('\n')
-                for job_id in job_ids:
-                    subprocess.run(['scancel', job_id])
-                    print(f"✓ Cancelled SLURM job {job_id}")
-        except FileNotFoundError:
-            pass
+                return False
         
         # On a forced stop, also clear the per-GPU health state
         if force:
@@ -714,7 +703,7 @@ class ContinuousCLI:
                         '--stale-hours', str(stale_hours)])
 
     def prune(self, dry_run: bool = False):
-        """Drop pending jobs made redundant by harder completed ones."""
+        """Report pruning policy (retain all conditions)."""
         cmd = ['python3', str(self.manager_script), 'prune']
         if dry_run:
             cmd.append('--dry-run')
@@ -793,8 +782,8 @@ class ContinuousCLI:
     
     def export(self, output: str = 'collection_results.json'):
         """Export results"""
-        subprocess.run(['python3', str(self.manager_script), 'export',
-                       '--output', output])
+        return subprocess.run(['python3', str(self.manager_script), 'export',
+                               '--output', output]).returncode
     
     def optimize(self):
         """Optimize runtime estimates"""
@@ -816,11 +805,14 @@ class ContinuousCLI:
         else:
             subprocess.run(['python3', str(health_manager), 'status'])
     
-    def restart_gpu(self, gpu_id: int):
+    def restart_gpu(self, gpu_id: int, node: Optional[str] = None):
         """Request a CARLA restart for one GPU"""
         health_manager = self.project_root / 'carla_health_manager.py'
         if health_manager.exists():
-            subprocess.run(['python3', str(health_manager), 'restart', str(gpu_id)])
+            args = ['python3', str(health_manager), 'restart', str(gpu_id)]
+            if node:
+                args.extend(['--node', node])
+            return subprocess.run(args).returncode == 0
         else:
             print("Health manager not found")
     
@@ -1097,6 +1089,8 @@ Examples:
     restart_parser = subparsers.add_parser('restart-gpu', help='Request a CARLA restart for one GPU')
     restart_parser.add_argument('gpu_id', type=int, help='GPU ID to restart')
     
+    restart_parser.add_argument('--node', help='Compute node owning the local GPU ordinal')
+
     # Reset command
     reset_parser = subparsers.add_parser('reset', help='Reset queue')
     reset_parser.add_argument('--agents', nargs='+', help='Agents')
@@ -1112,8 +1106,8 @@ Examples:
     reclaim_parser.add_argument('--stale-hours', type=float, default=6.0,
                                 help='Hours before a running job is considered stale (default 6)')
 
-    # Prune command (drop pending jobs made redundant by harder completed ones)
-    prune_parser = subparsers.add_parser('prune', help='Drop pending jobs made redundant by harder completed ones')
+    # Compatibility command retained for existing workflows.
+    prune_parser = subparsers.add_parser('prune', help='Report pruning policy (retain all conditions)')
     prune_parser.add_argument('--dry-run', action='store_true', help='Report without modifying the queue')
 
     # Validate-config command (offline pipeline validation + introspection)
@@ -1223,7 +1217,7 @@ Examples:
         cli.health(args.gpu_id if 'gpu_id' in args else None)
     
     elif args.command == 'restart-gpu':
-        cli.restart_gpu(args.gpu_id)
+        sys.exit(0 if cli.restart_gpu(args.gpu_id, args.node) else 1)
     
     elif args.command == 'reset':
         sys.exit(0 if cli.reset(args.agents, args.weather, args.routes, smoke=args.smoke, limit=args.limit) else 1)
@@ -1250,7 +1244,7 @@ Examples:
         cli.cancel(args.agent)
     
     elif args.command == 'export':
-        cli.export(getattr(args, 'output_flag', None) or args.output)
+        sys.exit(cli.export(getattr(args, 'output_flag', None) or args.output))
     
     elif args.command == 'optimize':
         cli.optimize()

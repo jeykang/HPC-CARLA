@@ -20,6 +20,7 @@ import argparse
 import ast
 import glob
 import os
+from pathlib import Path
 import sys
 
 import yaml
@@ -78,6 +79,22 @@ def validate_config(path, defined=None):
             errors.append(f"step[{i}] missing 'class'/'class_name'")
         if not isinstance(args, dict):
             errors.append(f"step[{i}] 'args' must be a mapping"); args = {}
+        if isinstance(module, str) and module not in defined:
+            parts = module.split(".")
+            if all(part.isidentifier() for part in parts):
+                roots = [Path(_REPO) / "leaderboard", Path(_REPO), *map(Path, sys.path)]
+                for root in roots:
+                    base = root.joinpath(*parts)
+                    source = next((p for p in (base.with_suffix(".py"), base / "__init__.py") if p.is_file()), None)
+                    if source:
+                        tree = _module_ast(source)
+                        names = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
+                        names.update(a.asname or a.name for n in tree.body if isinstance(n, ast.ImportFrom)
+                                     for a in n.names)
+                        defined[module] = names
+                        break
+            if module not in defined:
+                errors.append(f"step[{i}]: cannot locate module '{module}'")
         if module in defined and klass and klass not in defined[module]:
             errors.append(f"step[{i}]: class '{klass}' not found in {module}")
         steps.append({"i": i, "class": klass, "args": args})

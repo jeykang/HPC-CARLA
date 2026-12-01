@@ -18,7 +18,6 @@ from audit_support import (
     checkpoint,
     evaluate,
     expect,
-    finding,
     fork_and_join,
     read_jobs,
     write_jobs,
@@ -39,7 +38,7 @@ def export(manager, root):
 
 @pytest.mark.parametrize(
     "shortens",
-    [False, pytest.param(True, marks=finding(1, "a shorter retry hides unique saved episodes"))],
+    [False, True],
     ids=["growing-prefixes", "shorter-retry"],
 )
 def test_retry_prefixes_preserve_the_union_of_issued_episodes(tmp_path, monkeypatch, shortens):
@@ -73,7 +72,7 @@ def test_retry_prefixes_preserve_the_union_of_issued_episodes(tmp_path, monkeypa
     expect(mismatches, [], "issued episode ledger after each attempt, seed 3180796")
 
 
-@finding(1, "a first-attempt checkpoint disappears across worker death and reclaim")
+# Audit #1: a first-attempt checkpoint disappears across worker death and reclaim.
 def test_checkpoint_visibility_across_worker_death(manager, tmp_path):
     def crash():
         evaluate(manager, checkpoint(1, 3), after_save=lambda: os._exit(73))
@@ -90,14 +89,14 @@ def test_checkpoint_visibility_across_worker_death(manager, tmp_path):
     )
 
 
-@finding(1, "evaluator repetitions have distinct episode identities")
+# Audit #1: evaluator repetitions have distinct episode identities.
 def test_indices_distinguish_repetitions(manager, tmp_path):
     assert evaluate(manager, checkpoint(2, 2, ids=[0, 0])) == 0
     scores = sorted(r["score_composed"] for r in harvest(manager, tmp_path / "dataset"))
     expect(scores, [0, 20], "scores of the two indexed repetitions")
 
 
-@finding(2, "manifest-only failures count towards campaign health")
+# Audit #2: manifest-only failures count towards campaign health.
 def test_manifest_only_failure_counts(manager, tmp_path):
     from tools import classify_outcomes
 
@@ -106,7 +105,7 @@ def test_manifest_only_failure_counts(manager, tmp_path):
     expect(sum(g["outcomes"]["infra_fail"] for g in groups.values()), 1, "failed attempted runs")
 
 
-@finding(3, "terminal history must recover across a failed archive replacement")
+# Audit #3: terminal history must recover across a failed archive replacement.
 @pytest.mark.parametrize("finish_path", ["normal", "reclaim"])
 def test_archive_rename_failure_is_recoverable(manager, tmp_path, monkeypatch, finish_path):
     if finish_path == "reclaim":
@@ -147,7 +146,7 @@ def test_archive_rename_failure_is_recoverable(manager, tmp_path, monkeypatch, f
     )
 
 
-@finding(3, "terminal input-validation failures belong to attempt history")
+# Audit #3: terminal input-validation failures belong to attempt history.
 def test_missing_input_writes_terminal_history(manager, tmp_path):
     jobs = read_jobs(manager.queue_file)
     jobs[0]["agent"] = "missing_agent_config"
@@ -198,7 +197,7 @@ def test_reclaim_twice_archives_one_completed_attempt(manager):
     )
 
 
-@finding(4, "per-town and overall completion count distinct jobs")
+# Audit #4: per-town and overall completion count distinct jobs.
 def test_completed_job_count_after_retry(manager, tmp_path):
     assert evaluate(manager, checkpoint(1, 3), rc=1) == 1
     assert manager.retry_failed() == 1
@@ -258,7 +257,7 @@ def active_hours(manager):
 @pytest.mark.parametrize("report,expected", [("timeline", 7200), ("compute", 2.0)])
 @pytest.mark.parametrize(
     "same_job",
-    [False, pytest.param(True, marks=finding(4, "distinct attempts each consume execution time"))],
+    [False, True],
     ids=["different-jobs", "retry"],
 )
 def test_both_execution_intervals_contribute(manager, tmp_path, same_job, report, expected):
@@ -308,7 +307,7 @@ def test_harvest_multiset_is_invariant_to_terminal_status_and_order(tmp_path):
         expect(observed, ledger, f"harvest multiset, seed 20261201 example {case}")
 
 
-@finding(14, "a wall-clock timeout is eligible for retry under the technical reference")
+# Audit #14: a wall-clock timeout is eligible for retry under the technical reference.
 def test_timeout_requeues_work(manager, monkeypatch):
     process = Mock(pid=101)
     process.wait.side_effect = [subprocess.TimeoutExpired("evaluator", 3600), -15]

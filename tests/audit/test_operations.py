@@ -14,12 +14,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from audit_support import ROOT, expect, finding
+from audit_support import ROOT, expect
 
 
 @pytest.mark.parametrize(
     "request_nodes",
-    ["2", pytest.param("1-2", marks=finding(12, "launch on every granted node"))],
+    ["2", "1-2"],
     ids=["fixed", "range"],
 )
 def test_node_range(tmp_path, monkeypatch, request_nodes):
@@ -58,7 +58,7 @@ def test_node_range(tmp_path, monkeypatch, request_nodes):
     )
 
 
-@finding(11, "per-physical-GPU HOME on shared storage")
+# Audit #11: per-physical-GPU HOME on shared storage.
 def test_private_server_home(tmp_path):
     binds = []
     for node in ("node-a", "node-b"):
@@ -75,7 +75,7 @@ def test_private_server_home(tmp_path):
     expect(len(set(binds)), 2, "distinct HOME mounts for equal local ordinals")
 
 
-@finding(13, "stop is scoped to the selected campaign")
+# Audit #13: stop is scoped to the selected campaign.
 def test_stop_scope(tmp_path):
     from continuous_cli import ContinuousCLI
 
@@ -96,7 +96,7 @@ def test_stop_scope(tmp_path):
     expect(set(cancels), {"101"}, "cancelled allocation IDs")
 
 
-@finding(13, "local stop ends new work")
+# Audit #13: local stop ends new work.
 @pytest.mark.parametrize("force", [False, True], ids=["graceful", "force"])
 def test_local_stop(tmp_path, monkeypatch, force):
     from continuous_cli import ContinuousCLI
@@ -157,7 +157,7 @@ def test_local_stop(tmp_path, monkeypatch, force):
         coordinator.wait()
 
 
-@finding(14, "published comparison roster and condition count")
+# Audit #14: published comparison roster and condition count.
 def test_portable_default_queue(tmp_path, monkeypatch):
     """Run unmodified launch script; collect its args at the CLI boundary, without sbatch."""
     import subprocess
@@ -198,7 +198,7 @@ def test_portable_default_queue(tmp_path, monkeypatch):
     )
 
 
-@finding(14, "one-hour evaluator wall clock")
+# Audit #14: one-hour evaluator wall clock.
 def test_default_evaluator_cap(tmp_path, monkeypatch):
     from unittest.mock import MagicMock
 
@@ -222,7 +222,7 @@ def test_default_evaluator_cap(tmp_path, monkeypatch):
     expect(actual, 3600, "published one-hour wall-clock cap")
 
 
-@finding(9, "preserve a park decision on the no-listener branch")
+# Audit #9: preserve a park decision on the no-listener branch.
 def test_no_boot_after_unkillable_server_loses_rpc(tmp_path, server, monkeypatch):
     import itertools
 
@@ -259,7 +259,7 @@ def test_no_boot_after_unkillable_server_loses_rpc(tmp_path, server, monkeypatch
     expect(start_markers, [], "launches while old process survives and park is raised")
 
 
-@finding(9, "a busy previous Traffic Manager port blocks reuse")
+# Audit #9: a busy previous Traffic Manager port blocks reuse.
 def test_old_tm_port_must_be_free(tmp_path, server):
     root = tmp_path
     srv = server
@@ -293,7 +293,7 @@ def test_old_tm_port_must_be_free(tmp_path, server):
     )
 
 
-@finding(9, "startup isolates an unkillable incumbent before work is assigned")
+# Audit #9: startup isolates an unkillable incumbent before work is assigned.
 def test_wedged_incumbent_is_isolated_on_startup(server, monkeypatch):
     import itertools
 
@@ -316,7 +316,7 @@ def test_wedged_incumbent_is_isolated_on_startup(server, monkeypatch):
     )
 
 
-@finding(10, "simultaneous starts must retain both registry entries and stop targets")
+# Audit #10: simultaneous starts must retain both registry entries and stop targets.
 def test_concurrent_starts_retain_every_server(server):
     import multiprocessing
     from threading import BrokenBarrierError

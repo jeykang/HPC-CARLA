@@ -21,6 +21,8 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Tuple
 
+from hpc_metrics import append_event
+from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
 
 
@@ -36,6 +38,7 @@ class ContinuousManager:
         self.gpu_status_file = self.state_dir / 'gpu_status.json'
         self.runtime_file = self.state_dir / 'runtime_estimates.json'
         self.completed_file = self.state_dir / 'completed_jobs.json'
+        self.journal = self.state_dir / '.terminal-commit.json'
         self.lock_file = self.state_dir / '.scheduler.lock'
 
         self.node_name = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
@@ -76,10 +79,67 @@ class ContinuousManager:
         with open(self.lock_file, 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
+                if self.journal.exists():
+                    self._publish_terminal(json.loads(self.journal.read_text()))
                 return func()
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
     
+    def _commit_terminal(self, queue, changed, entries):
+        """Persist intent before either view changes. Caller holds the scheduler lock."""
+        gpu_state = self._load_gpu_status()
+        for row in entries:
+            if row.get("gpu") is None or not row.get("node"):
+                continue
+            node = gpu_state.setdefault("nodes", {}).setdefault(row["node"], {})
+            totals = node.setdefault(str(row["gpu"]), {"jobs_completed": 0, "total_runtime": 0})
+            totals["jobs_completed"] = int(totals.get("jobs_completed") or 0) + int(row["status"] == "completed")
+            totals["total_runtime"] = int(totals.get("total_runtime") or 0) + max(0, row.get("duration") or 0)
+        events = self.state_dir / "metrics" / "events.jsonl"
+        intent = {'queue_rows': changed, 'attempts': entries, 'gpu_state': gpu_state,
+                  'event_offset': events.stat().st_size if events.exists() else 0}
+        _atomic_write_json(self.journal, intent)
+        self._publish_terminal(intent, queue)
+
+    def _publish_terminal(self, intent, queue=None):
+        replay = queue is None
+        if replay:
+            queue = json.loads(self.queue_file.read_text())
+            by_id = {row['id']: row for row in intent['queue_rows']}
+            queue['jobs'] = [by_id.get(row['id'], row) for row in queue['jobs']]
+        history = json.loads(self.completed_file.read_text()) if self.completed_file.exists() else {'jobs': []}
+        known = {attempt_key(row) for row in history['jobs']}
+        new_entries = [row for row in intent['attempts'] if attempt_key(row) not in known]
+        history['jobs'].extend(new_entries)
+        _atomic_write_json(self.completed_file, history)
+        _atomic_write_json(self.queue_file, queue)
+        _atomic_write_json(self.gpu_status_file, intent["gpu_state"])
+        recorded = set()
+        events = self.state_dir / "metrics" / "events.jsonl"
+        if replay and events.exists():
+            with events.open("rb") as src:
+                src.seek(intent["event_offset"])
+                for line in src:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("event") == "end":
+                        recorded.add(attempt_key(event))
+        for row in intent["attempts"]:
+            if attempt_key(row) not in recorded:
+                self._job_event("end", row)
+        self.journal.unlink()
+
+    def _job_event(self, event, row):
+        fields = ("id", "attempt_id", "attempts", "start_time", "allocation_id", "agent", "node", "gpu", "status", "exit_code")
+        record = {key: row.get(key) for key in fields}
+        record.update(event=event, ts=row.get("start_time" if event == "start" else "end_time") or row.get("reclaimed_at"))
+        try:
+            append_event(self.state_dir / "metrics" / "events.jsonl", record)
+        except OSError as exc:
+            print(f"Could not record {event} telemetry: {exc}", file=sys.stderr)
+
     def _attempt_lock(self, job_id):
         locks = self.state_dir / 'worker_locks'
         locks.mkdir(exist_ok=True)
@@ -310,10 +370,13 @@ class ContinuousManager:
         (stage_root / _safe_name(save_path)).
         """
         try:
-            import shutil
+            try:
+                from team_code.sensor_stager import discard_partial_stage
+            except ModuleNotFoundError:  # host-side manager, outside the leaderboard package
+                from leaderboard.team_code.sensor_stager import discard_partial_stage
             root = os.environ.get('HPC_CARLA_STAGE_ROOT') or '/dev/shm/hpc_carla_stage'
             name = str(save_path).strip('/').replace('/', '__').replace(' ', '_') or 'route'
-            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            discard_partial_stage(os.path.join(root, name))
         except Exception:
             pass
 
@@ -337,17 +400,6 @@ class ContinuousManager:
         })
         _atomic_write_json(p, data)
 
-    def _bump_gpu_stats(self, gpu_id: int, duration_s: int, completed_ok: bool):
-        st = self._load_gpu_status()
-        nodes = st.setdefault("nodes", {})
-        nd = nodes.setdefault(self.node_name, {})
-        gi = nd.setdefault(str(int(gpu_id)), {"jobs_completed": 0, "total_runtime": 0})
-        if completed_ok:
-            gi["jobs_completed"] = int(gi.get("jobs_completed", 0)) + 1
-        gi["total_runtime"] = int(gi.get("total_runtime", 0)) + max(0, int(duration_s))
-        _atomic_write_json(self.gpu_status_file, st)
-
-        
     def _route_scores(self, route_names):
         model = DifficultyModel(self.routes_dir, self.scenarios_dir, strict=True)
         return {name: sum(model.route_terms(name)) for name in sorted(set(route_names))}
@@ -491,7 +543,13 @@ class ContinuousManager:
             dataset_dir = os.environ.get('DATASET_DIR',
                 str(self.project_root / 'dataset'))
             now = datetime.utcnow()
-            newly_completed = []
+            terminal = []
+            # A pre-journal worker may already have published its final queue row.
+            history = json.loads(self.completed_file.read_text()) if self.completed_file.exists() else {"jobs": []}
+            known = {attempt_key(r) for r in history["jobs"]}
+            missing = [dict(r) for r in q["jobs"] if r.get("status") in ("completed", "failed")
+                       and attempt_key(r) not in known]
+            changed = []
             reclaimed_pending = 0
 
             for job in q['jobs']:
@@ -516,47 +574,38 @@ class ContinuousManager:
                     save_path = '%s_rep%02d' % (save_path, int(job['repeat']))
 
                 whole_file_done, cp = _attempt_checkpoint(save_path, job)
+                changed.append(job)
                 if whole_file_done:
                     # The evaluation finished — mark completed and archive it.
-                    job['status']   = 'completed'
+                    job['status']   = 'failed' if _policy_error(cp) else 'completed'
                     job['end_time'] = job.get('end_time') or now.isoformat() + 'Z'
                     try:
                         with open(Path(save_path) / 'run_summary.json') as sf:
                             job['global_steps'] = json.load(sf).get('global_steps')
                     except Exception:
                         pass
-                    try:
-                        records = cp.get('records', [])
-                        if records:
-                            composed  = [r['scores']['score_composed'] for r in records if 'scores' in r]
-                            route_pct = [r['scores']['score_route']    for r in records if 'scores' in r]
-                            job['score_composed'] = round(sum(composed) / len(composed), 4) if composed else None
-                            job['score_route']    = round(sum(route_pct) / len(route_pct), 4) if route_pct else None
-                            job['score_n_routes'] = len(records)
-                    except Exception:
-                        pass
-                    newly_completed.append(job)
+                    job.update(_checkpoint_scores(cp))
+                    terminal.append(dict(job))
                 else:
+                    if job.get("attempt_id"):
+                        # The worker's actual end time is unknowable after death.
+                        terminal.append(dict(job, status="failed", end_time=None, duration=None,
+                                             reclaimed_at=now.isoformat() + 'Z', **_checkpoint_scores(cp)))
                     job['status']   = 'pending'
                     job['end_time'] = None
                     reclaimed_pending += 1
 
-            if newly_completed or reclaimed_pending:
+            if missing:
+                # Older writes can leave history behind the queue. The old GPU
+                # total may already include the job, so do not increment it.
+                history["jobs"].extend(missing)
+                _atomic_write_json(self.completed_file, history)
+            if terminal:
+                self._commit_terminal(q, changed, terminal)
+            elif reclaimed_pending:
                 _atomic_write_json(self.queue_file, q)
 
-            # Archive the recovered completions. Appended even if the job already
-            # has an entry from an earlier failed attempt, so the archive's latest
-            # entry for a job always reflects its latest finished attempt.
-            if newly_completed:
-                if self.completed_file.exists():
-                    with open(self.completed_file) as f:
-                        comp = json.load(f)
-                else:
-                    comp = {'jobs': []}
-                comp['jobs'].extend(dict(job) for job in newly_completed)
-                _atomic_write_json(self.completed_file, comp)
-
-            reclaimed_complete = len(newly_completed)
+            reclaimed_complete = sum(j["status"] == "completed" for j in terminal)
             print(f"Reclaimed {reclaimed_complete} completed + {reclaimed_pending} pending (was stale-running)")
             return reclaimed_complete, reclaimed_pending
 
@@ -730,12 +779,12 @@ class ContinuousManager:
     def export_results(self, output_file: str = 'collection_results.json'):
         """Export completed job results"""
         try:
-            with open(self.completed_file, 'r') as f:
-                completed_data = json.load(f)
-            
+            completed_data = self._with_lock(lambda: json.loads(self.completed_file.read_text()))
+            latest = {row['id']: row for row in completed_data['jobs']}
+            completed = [row for row in latest.values() if row.get('status') == 'completed']
             results = {
                 'summary': {
-                    'total_completed': len(completed_data['jobs']),
+                    'total_completed': len(completed),
                     'export_time': datetime.utcnow().isoformat() + 'Z'
                 },
                 'jobs': completed_data['jobs'],
@@ -771,9 +820,10 @@ class ContinuousManager:
                 for job in completed_data['jobs']:
                     town = job.get('town', 'unknown')
                     by_town.setdefault(town, {'completed': 0, 'total_time': 0})
-                    by_town[town]['completed'] += 1
                     by_town[town]['total_time'] += job.get('duration') or 0
                 
+                for job in completed:
+                    by_town[job.get('town', 'unknown')]['completed'] += 1
                 results['by_town'] = by_town
             
             with open(output_file, 'w') as f:
@@ -787,61 +837,9 @@ class ContinuousManager:
             return None
     
     def prune_redundant(self, dry_run: bool = False) -> int:
-        """Mark pending easy-weather jobs redundant when a harder variant already completed.
-
-        Logic: for each (agent, route) pair, compute the difficulty score of every
-        completed job.  Any *pending* job whose difficulty score is strictly lower than
-        the maximum completed difficulty for that pair is considered redundant — if the
-        model handled the hardest condition we've seen, the easier variant adds little
-        new signal — and is marked 'skipped'.
-
-        Returns the number of jobs pruned.  Pass dry_run=True to report without writing.
-        """
-        # All comparisons are within one route, so its constant term cancels.
-        def _do_prune():
-            try:
-                with open(self.completed_file) as f:
-                    comp = json.load(f)
-                completed_jobs = comp.get('jobs', [])
-            except Exception:
-                completed_jobs = []
-
-            with open(self.queue_file) as f:
-                q = json.load(f)
-
-            # Max difficulty successfully completed per (agent, route)
-            best: dict = {}
-            for j in completed_jobs:
-                if j.get('status') == 'completed':
-                    key = (j['agent'], j['route'])
-                    d = DifficultyModel.weather_difficulty(j.get('weather', 0))
-                    best[key] = max(best.get(key, 0.0), d)
-
-            pruned = 0
-            for j in q['jobs']:
-                if j.get('status') != 'pending':
-                    continue
-                key = (j['agent'], j['route'])
-                if key not in best:
-                    continue
-                d = DifficultyModel.weather_difficulty(j.get('weather', 0))
-                if d < best[key]:
-                    if not dry_run:
-                        j['status'] = 'skipped'
-                    pruned += 1
-                    print(f"  {'[dry] ' if dry_run else ''}skip job {j['id']}"
-                          f" {j['agent']}/{j['route']} w{j['weather']}"
-                          f" (weather difficulty {d:.2f} < best {best[key]:.2f})")
-
-            if not dry_run and pruned:
-                _atomic_write_json(self.queue_file, q)
-
-            return pruned
-
-        n = self._with_lock(_do_prune)
-        label = "would prune" if dry_run else "pruned"
-        print(f"Redundant pruning: {label} {n} pending jobs.")
-        return n
+        """Retain all conditions until an axis-specific pruning rule is validated."""
+        print("Scalar difficulty orders dispatch only. All pending conditions are retained.")
+        return 0
 
     def optimize_runtime_estimates(self):
         """Optimize runtime estimates based on completed jobs"""
@@ -857,7 +855,7 @@ class ContinuousManager:
             
             combinations = {}
             for job in completed_data['jobs']:
-                if job.get('duration'):
+                if job.get('status') == 'completed' and job.get('duration'):
                     key = f"{job['agent']}_{job['route']}"
                     combinations.setdefault(key, []).append(job['duration'])
             
@@ -911,7 +909,7 @@ class ContinuousManager:
             
             by_agent = {}
             for job in completed_data['jobs']:
-                if job.get('duration'):
+                if job.get('status') == 'completed' and job.get('duration'):
                     a = job['agent']
                     by_agent.setdefault(a, {'durations': [], 'routes': {}})
                     by_agent[a]['durations'].append(job['duration'])
@@ -1015,17 +1013,8 @@ class ContinuousManager:
             with open(self.queue_file, 'r') as f:
                 q = json.load(f)
 
-            # Choose among PENDING for BALANCED, non-redundant collection:
-            #   1. fewest attempts first (fair retries)
-            #   2. HARDEST scenario first (route geometry + scenario + weather) — BY DESIGN:
-            #      a hard completion lets `prune` drop the easier same-route variants as
-            #      redundant (an agent that clears the hard condition clears the easy one),
-            #      so we don't waste GPU-hours on superseded easy jobs.
-            #   3. difficulty is agent-independent (route×weather), so sorting by it groups all
-            #      agents' same-(route,weather) jobs together; the agent tiebreak then
-            #      interleaves them, so concurrent workers spread evenly across agents instead
-            #      of one agent monopolising the fleet (the old interfuser-priority=0 hogged
-            #      all GPUs and starved cilrs/neat/roach, which defaulted to 99).
+            # Balance retries and illumination coverage, then drain each tied
+            # condition across agents before moving to the next condition.
             def output_key(j):
                 return (j['agent'], str(j.get('weather', 0)), str(j.get('town', '')).lstrip('0'),
                         Path(j['route']).stem, j.get('repeat'))
@@ -1068,6 +1057,7 @@ class ContinuousManager:
                     0 if under else 1,         # coverage-deficit bins first (until quota)
                     c if under else 0,         # within coverage: least-covered bin first
                     -(route_scores[j['route']] + DifficultyModel.weather_difficulty(j['weather'])),       # hardest first (primary once quotas met)
+                    j['route'], j['weather'],  # finish a condition before another tied condition
                     j.get('agent', ''),        # interleave agents within a tier
                     -_estimate_sec(j),         # longest first (tiebreak)
                 )
@@ -1075,10 +1065,13 @@ class ContinuousManager:
             job = min(pending, key=_sort_key)
             lease = leases.enter_context(self._attempt_lock(job['id']))
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            job['previous_attempt_id'] = job.get('attempt_id')
             job['attempt_id'] = uuid.uuid4().hex
             job['allocation_id'] = os.environ.get('SLURM_JOB_ID')
             seed = job.get('seed')
             job['effective_seed'] = int(os.environ.get('RUN_SEED', '2000') if seed is None else seed)
+            for key in ('end_time', 'duration', 'score_route', 'score_composed', 'score_n_routes', 'route_statuses', 'exit_code'):
+                job.pop(key, None)
             job['status'] = 'running'
             job['attempts'] = int(job.get('attempts', 0)) + 1
 
@@ -1089,6 +1082,7 @@ class ContinuousManager:
 
             job['start_time'] = datetime.utcnow().isoformat() + 'Z'
             _atomic_write_json(self.queue_file, q)
+            self._job_event("start", job)
             return job, lease
 
         reservation = self._with_lock(_reserve_next)
@@ -1141,8 +1135,9 @@ class ContinuousManager:
                         j['status'] = 'failed'
                         j['end_time'] = datetime.utcnow().isoformat() + 'Z'
                         j['duration'] = 0
+                        j['exit_code'] = 1
+                        self._commit_terminal(q, [j], [j])
                         break
-                _atomic_write_json(self.queue_file, q)
                 lease.close()
             self._with_lock(_fail)
             return 1
@@ -1315,6 +1310,8 @@ class ContinuousManager:
                     q = json.load(f)
                 for j in q['jobs']:
                     if owns_attempt(j):
+                        self._job_event("end", dict(j, status="requeued", exit_code=3,
+                                                    end_time=datetime.utcnow().isoformat() + "Z"))
                         j['status'] = 'pending'
                         j['attempts'] = max(0, int(j.get('attempts', 1)) - 1)
                         j['start_time'] = None
@@ -1350,7 +1347,7 @@ class ContinuousManager:
         # ~0.12) a single route can burn many real hours, and a 20-route file
         # (e.g. routes_town04_long) can run for days. JOB_TIMEOUT_SEC bounds the
         # real wall-clock per job regardless of game-time progress.
-        job_timeout = int(os.environ.get('JOB_TIMEOUT_SEC', str(4 * 3600)))
+        job_timeout = int(os.environ.get('JOB_TIMEOUT_SEC', '3600'))
         start_ts = time.time()
         rc = None
         proc = None
@@ -1399,8 +1396,7 @@ class ContinuousManager:
                         rc = proc.wait(timeout=30)
                     except Exception:
                         rc = 124
-                if rc is None:
-                    rc = 124  # conventional 'timed out' exit code
+                rc = 124  # preserve timeout across termination and signal handling
         except OSError as exc:
             print(f"[run] evaluation setup failed: {exc}", file=sys.stderr)
             rc = 1
@@ -1420,6 +1416,8 @@ class ContinuousManager:
         self._purge_sensor_stage(save_path)
 
         complete, checkpoint = _attempt_checkpoint(save_path, job)
+        if rc == 0 and _policy_error(checkpoint):
+            rc = 1
         if rc == 0 and not complete:
             print("[run] evaluator exited successfully with an incomplete checkpoint", file=sys.stderr)
             rc = 1
@@ -1436,39 +1434,19 @@ class ContinuousManager:
                     break
             else:
                 return
-            _atomic_write_json(self.queue_file, q)
+            j['exit_code'] = rc
+            entry = dict(j)
 
-            if self.completed_file.exists():
-                with open(self.completed_file, 'r') as f:
-                    comp = json.load(f)
-            else:
-                comp = {'jobs': []}
-            entry = dict(job)
-            entry['status'] = 'completed' if rc == 0 else 'failed'
-            entry['end_time'] = datetime.utcnow().isoformat() + 'Z'
-            entry['duration'] = int(end_ts - start_ts)
-
-            # Parse leaderboard scores from results.json if available.
-            try:
-                records = checkpoint.get('records', [])
-                if records:
-                    composed = [r['scores']['score_composed'] for r in records if 'scores' in r]
-                    route_pct = [r['scores']['score_route']    for r in records if 'scores' in r]
-                    entry['score_composed']   = round(sum(composed)  / len(composed),  4) if composed  else None
-                    entry['score_route']      = round(sum(route_pct) / len(route_pct), 4) if route_pct else None
-                    entry['score_n_routes']   = len(records)
-                    entry['route_statuses']   = [r.get('status', '') for r in records]
-            except Exception:
-                pass  # results.json absent or malformed; scores omitted
-
-            comp['jobs'].append(entry)
-            _atomic_write_json(self.completed_file, comp)
+            entry.update(_checkpoint_scores(checkpoint))
+            j.update(entry)
+            if rc == 124 and j['attempts'] < int(os.environ.get('JOB_MAX_ATTEMPTS', '3')):
+                j['status'] = 'pending'
+            self._commit_terminal(q, [j], [entry])
 
             gpu_id_for_display = job.get('gpu')
             if gpu_id_for_display is None:
                 gpu_id_for_display = self._derive_gpu_id(port)
 
-            self._bump_gpu_stats(gpu_id_for_display, duration, rc == 0)
             self._write_health(
                 gpu_id=gpu_id_for_display,
                 status="idle",
@@ -1481,6 +1459,24 @@ class ContinuousManager:
 
         self._with_lock(_finish)
         return rc
+
+def _checkpoint_scores(checkpoint):
+    records = [r for r in (checkpoint.get("records") or []) if isinstance(r, dict)]
+    if not records:
+        return {}
+    summary = {"score_n_routes": len(records), "route_statuses": [r.get("status", "") for r in records]}
+    for field in ("score_composed", "score_route"):
+        values = [(r.get("scores") or {}).get(field) for r in records if isinstance(r.get("scores"), dict)]
+        values = [v for v in values if isinstance(v, (int, float))]
+        summary[field] = round(sum(values) / len(values), 4) if values else None
+    return summary
+
+
+def _policy_error(checkpoint):
+    return any(r.get('status') in ("Failed - Agent crashed", "Failed - Agent couldn't be set up",
+                                    "Failed - Agent's sensors were invalid")
+               for r in (checkpoint.get("records") or []) if isinstance(r, dict))
+
 
 def _attempt_checkpoint(save_path, job):
     """Return completion and available route records belonging to this attempt."""
@@ -1565,7 +1561,7 @@ def main():
     subparsers.add_parser('optimize', help='Optimize runtime estimates')
     subparsers.add_parser('analyze', help='Show runtime analysis')
 
-    prune_parser = subparsers.add_parser('prune', help='Skip pending jobs made redundant by harder completed jobs')
+    prune_parser = subparsers.add_parser('prune', help='Report pruning policy (retain all conditions)')
     prune_parser.add_argument('--dry-run', action='store_true', help='Report without modifying the queue')
 
     reclaim_parser = subparsers.add_parser('reclaim', help='Recover jobs stuck in running state after worker crash')
@@ -1610,7 +1606,7 @@ def main():
     elif args.command == 'cancel':
         manager.cancel_pending(args.agent)
     elif args.command == 'export':
-        manager.export_results(args.output)
+        sys.exit(0 if manager.export_results(args.output) else 1)
     elif args.command == 'optimize':
         manager.optimize_runtime_estimates()
     elif args.command == 'analyze':

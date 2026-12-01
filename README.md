@@ -113,17 +113,20 @@ route IDs, agents, weather conditions, and repeats.
   — the queue drains as `[all agents × condition 1], [all agents × condition 2], …`, so an early
   cutoff leaves **every agent with balanced coverage on the same conditions**. (This replaced an old
   hard-coded agent priority that drained one agent first and starved the others.)
-- **Hardest-first.** Within a tier the hardest `(route+scenario+weather)` runs first, so `prune` can
-  drop the easier same-route variants as redundant.
+- **Hardest-first.** Within a tier the hardest `(route+scenario+weather)` runs first. Scalar difficulty does not justify dropping a condition.
 - **Illumination-stratified coverage.** Pure hardest-first collapses the completed sample onto the
-  darkest+rainiest presets (night). `COVERAGE_QUOTA` (env, default 3) guarantees that many finished
+  darkest+rainiest presets (night). `COVERAGE_QUOTA` (env, default 3) prioritizes bins with fewer than that many running or completed
   jobs per `(agent, illumination-bin ∈ {noon, sunset, night})` before reverting to hardest-first;
   `COVERAGE_QUOTA=0` restores the original sort exactly.
 
 ### Difficulty and per-model sensitivity
+For episode-level model fits, place the output of `tools/route_map_density.py` beside the
+harvest as `route_map_density.csv` or pass `--route-features PATH` to either analysis tool.
+The vector model uses distinct junctions and matched scenario-trigger sites on each route.
+Reports identify legacy waypoint-based exposure estimates and weather-only samples.
+
 Queue creation and additions precompute the route and scenario terms once per distinct route file.
-Each job gets a scalar difficulty (route geometry + scenario density + weather) used for scheduling
-and pruning. But a *single scalar* washes out against performance because different architectures
+Each job gets a scalar difficulty (route geometry + scenario density + weather) used for scheduling. But a *single scalar* washes out against performance because different architectures
 fail on different axes. So difficulty is also analysed as a **vector**:
 
 - [`tools/weather_axes.py`](tools/weather_axes.py) decomposes the 0–20 weather ordinal into physical
