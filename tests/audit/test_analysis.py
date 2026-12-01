@@ -1,0 +1,254 @@
+"""Statistical and launch-manifest contracts from the WORKS paper."""
+
+import contextlib
+import csv
+import io
+import json
+import math
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+from audit_support import ROOT, expect, finding
+
+
+@finding(7, "fit and comparison must use measured episode geometry")
+@pytest.mark.parametrize("axis", ["geom", "scen"])
+def test_reconstructed_geometry(tmp_path, axis):
+    from tools import difficulty_model_comparison as comparison
+    from tools import sensitivity_matrix as sensitivity
+    from tools.route_difficulty import DifficultyModel
+    from tools.route_geometry import geometry_ids
+
+    routes = ROOT / "leaderboard/data/training_routes"
+    name = "routes_town03_tiny.xml"
+    ids = geometry_ids(routes / name)
+    first = next(iter(ids))
+    second = next(key for key in ids if ids[key] != ids[first])
+    source = tmp_path / "sample.csv"
+    with source.open("w", newline="") as out:
+        writer = csv.DictWriter(
+            out,
+            fieldnames=[
+                "agent",
+                "route_file",
+                "route_id",
+                "weather",
+                "status",
+                "route_geometry_id",
+                "path_len_m",
+                "n_distinct_junctions",
+                "junctions_per_km",
+            ],
+        )
+        writer.writeheader()
+        for key, length, crossings in [(first, 100, 0), (second, 350, 3)]:
+            writer.writerow(
+                {
+                    "agent": "tcp",
+                    "route_file": name,
+                    "route_id": key,
+                    "weather": 0,
+                    "status": "Completed",
+                    "route_geometry_id": ids[key],
+                    "path_len_m": length,
+                    "n_distinct_junctions": crossings,
+                    "junctions_per_km": crossings / (length / 1000),
+                }
+            )
+    model = DifficultyModel(routes, ROOT / "leaderboard/data/scenarios")
+    features = [loader(source, model) for loader in (sensitivity.load_rows, comparison.load)]
+    for rows in features:
+        assert len(rows) == 2
+    pairs = [[r["feat"][axis] for r in rows] for rows in features]
+    expect([a != b for a, b in pairs], [True, True], f"distinct episode {axis} in each loader")
+
+
+@finding(20, "the scalar alone does not authorize pruning")
+def test_prune(tmp_path):
+    from manage_continuous import ContinuousManager
+
+    manager = ContinuousManager(tmp_path)
+    base = {"id": 1, "agent": "tcp", "route": "routes_town07_tiny.xml", "town": "07"}
+    manager.queue_file.write_text(json.dumps({"jobs": [dict(base, weather=0, status="pending")]}))
+    manager.completed_file.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    dict(
+                        base,
+                        id=2,
+                        weather=20,
+                        status="completed",
+                        score_composed=0,
+                        route_statuses=["Failed - Agent timed out"],
+                    )
+                ]
+            }
+        )
+    )
+    manager.prune_redundant()
+    state = json.loads(manager.queue_file.read_text())["jobs"][0]["status"]
+    expect(state, "pending", "independent lower-weather job remains eligible")
+
+
+@finding(8, "maximum likelihood dominates any feasible comparator")
+def test_likelihood_no_worse_than_feasible_point(tmp_path):
+    from tools import sensitivity_matrix as sensitivity
+    from tools.route_difficulty import DifficultyModel
+
+    csv_path = tmp_path / "per_route_results.csv"
+    with csv_path.open("w", newline="") as dst:
+        writer = csv.writer(dst)
+        writer.writerow(("agent", "weather", "route_file", "route_id", "status"))
+        for preset in range(4):
+            for route_id in range(10):
+                status = "Failed - Agent timed out" if preset == 1 else "Completed"
+                writer.writerow(
+                    ("tcp", preset, "routes_town07_tiny.xml", f"RouteScenario_{route_id}", status)
+                )
+    model = DifficultyModel(
+        ROOT / "leaderboard/data/training_routes", ROOT / "leaderboard/data/scenarios", strict=True
+    )
+    rows = sensitivity.load_rows(csv_path, model)
+    assert len(rows) == 40
+    sensitivity.normalize_geom(rows)
+    result = sensitivity.analyze_agent(rows, min_n=20)
+    axes = result["axes"]
+    assert {k for k, v in axes.items() if "lambda" in v} == {"illum_dark", "cloud"}
+    fitted = [axes[k]["lambda"] for k in ("illum_dark", "cloud")]
+
+    def neg_log_likelihood(weights):
+        total = 0
+        for row in rows:
+            hazard = sum(w * row["feat"][key] for w, key in zip(weights, ("illum_dark", "cloud")))
+            total += -math.log(-math.expm1(-hazard)) if row["fail"] else hazard
+        return total
+
+    other = [1.3, 0.0]
+    observed, competitor = neg_log_likelihood(fitted), neg_log_likelihood(other)
+    expect(
+        observed <= competitor + 1e-6,
+        True,
+        f"negative log-likelihood at fit {observed} versus feasible comparator {competitor}",
+    )
+
+
+@finding(5, "successful first launches belong to the boot count")
+def test_boot_count_includes_initial_and_recovery(tmp_path, server):
+    from tools.figure_data_export import build_L4
+
+    pool = tmp_path / "carla_pool_node-A.log"
+    worker = tmp_path / "worker_node-A_gpu0.log"
+    with (
+        patch.object(server, "is_port_open", return_value=False),
+        patch.object(server, "start_one", return_value=123),
+        patch.object(server, "_kill_gpu_server"),
+        patch.object(server, "_wait_healthy", return_value=True),
+    ):
+        with pool.open("w") as f, contextlib.redirect_stdout(f):
+            info = server.start_pool([0], 2000, 100, 5000)
+            print(json.dumps({"started": info}, indent=2))
+        with worker.open("w") as f, contextlib.redirect_stdout(f):
+            rc = server.ensure(0, 2000, 100, 5000)
+    assert info["0"]["listening"] and rc == 0
+    build_L4(str(tmp_path / "worker_*.log"), tmp_path / "state", tmp_path)
+    with (tmp_path / "figL4_server_boots_current.csv").open() as f:
+        (row,) = csv.DictReader(f)
+    expect(int(row["server_boots"]), 2, "one successful initial launch plus one recovery")
+
+
+@finding(6, "infraction denominator is the driven road distance")
+def test_infraction_rate_uses_driven_kilometres():
+    from leaderboard.utils.statistics_manager import StatisticsManager
+    from srunner.scenariomanager.traffic_events import TrafficEventType as T
+
+    start, bend, end = (SimpleNamespace(x=x, y=y, z=0) for x, y in [(0, 0), (300, 0), (300, 400)])
+    config = SimpleNamespace(trajectory=[start, end], index=0)
+    planner = Mock()
+    planner.trace_route.return_value = [
+        (SimpleNamespace(transform=SimpleNamespace(location=loc)), 0) for loc in [start, bend, end]
+    ]
+    deps = {
+        "agents.navigation.global_route_planner": SimpleNamespace(
+            GlobalRoutePlanner=lambda dao: planner
+        ),
+        "agents.navigation.global_route_planner_dao": SimpleNamespace(GlobalRoutePlannerDAO=Mock()),
+        "agents.navigation.local_planner": SimpleNamespace(RoadOption=Mock()),
+    }
+    world = Mock()
+    world.get_map.return_value.to_opendrive.return_value = "<OpenDRIVE/>"
+    with patch.dict(sys.modules, deps):
+        from leaderboard.utils.route_manipulation import interpolate_trajectory
+
+        _, interpolated = interpolate_trajectory(world, config.trajectory)
+    assert [(tr.location.x, tr.location.y) for tr, _ in interpolated] == [(0, 0), (300, 0), (300, 400)]
+
+    def event(kind):
+        return SimpleNamespace(get_type=lambda: kind, get_message=lambda: "fixture")
+
+    criteria = SimpleNamespace(
+        list_traffic_events=[event(T.TRAFFIC_LIGHT_INFRACTION), event(T.ROUTE_COMPLETED)]
+    )
+    stats = StatisticsManager()
+    stats.set_route("RouteScenario_0", 0)
+    stats.set_scenario(
+        SimpleNamespace(
+            route=interpolated,
+            timeout_node=SimpleNamespace(timeout=False),
+            get_criteria=lambda: [criteria],
+        )
+    )
+    record = stats.compute_route_statistics(config)
+    assert record.scores["score_route"] == 100
+    rate = stats.compute_global_statistics(1).infractions["red_light"]
+    expect(rate, pytest.approx(1 / 0.7), "one red light on the independently measured 700 m road")
+
+
+@finding(5, "boot count is scoped to the current allocation")
+def test_previous_allocation_does_not_add_to_boot_count(tmp_path, server, monkeypatch):
+    from tools.figure_data_export import build_L4
+
+    worker = tmp_path / "worker_node-A_gpu0.log"
+    # Mimic tee -a into the long-lived worker log and two allocation-specific logs.
+    with (
+        patch.object(server, "is_port_open", return_value=False),
+        patch.object(server, "_kill_gpu_server"),
+        patch.object(server, "start_one", return_value=1234),
+        patch.object(server, "_wait_healthy", return_value=True),
+    ):
+        for allocation in ("105", "106"):
+            monkeypatch.setenv("SLURM_JOB_ID", allocation)
+            text = io.StringIO()
+            with contextlib.redirect_stdout(text):
+                assert server.ensure(0, 2000, 100, 5000) == 0
+            (tmp_path / f"slurm-{allocation}.out").write_text(text.getvalue())
+            with worker.open("a") as fp:
+                fp.write(text.getvalue())
+    build_L4(str(worker), tmp_path / "state", tmp_path)
+    with (tmp_path / "figL4_server_boots_current.csv").open() as fp:
+        count = sum(int(row["server_boots"]) for row in csv.DictReader(fp))
+    expect(count, 1, "successful launches in allocation 106")
+
+
+@finding(5, "measured savings require measured boots for the supplied queue")
+def test_queue_without_boot_log_does_not_claim_measurement(tmp_path):
+    queue = tmp_path / "job_queue.json"
+    queue.write_text(json.dumps({"jobs": [{"id": 1, "status": "completed", "duration": 100}]}))
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tools/gpu_hours_audit.py"),
+            "--queue",
+            str(queue),
+            "--completed",
+            str(tmp_path / "missing.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    measured = [line for line in result.stdout.splitlines() if "persistence (measured" in line.lower()]
+    expect(measured, [], "measured boot claims without a boot observation")
