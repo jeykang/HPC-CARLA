@@ -51,6 +51,23 @@ def _safe_name(path):
     return path.strip("/").replace("/", "__").replace(" ", "_") or "route"
 
 
+STORAGE_ERRORS_FILE = "storage_errors.json"
+DEFAULT_STAGE_ROOT = "/dev/shm/hpc_carla_stage"
+
+
+def storage_error_note(final_dir, stage_root=None):
+    """Node-local path of the storage-error note for one job directory.
+
+    The agent records failed sensor writes next to the data
+    (``<final_dir>/storage_errors.json``) and here: when the dataset filesystem
+    is the one failing, a note written to it may not land either. The
+    scheduler reads this copy on the same node right after the evaluator exits.
+    It lives beside the per-job stage directories, never inside one.
+    """
+    root = stage_root or os.environ.get("HPC_CARLA_STAGE_ROOT") or DEFAULT_STAGE_ROOT
+    return os.path.join(root, ".storage_errors", _safe_name(final_dir) + ".json")
+
+
 def discard_partial_stage(path):
     if os.path.exists(os.path.join(path, ".unpublished")):
         os.rename(path, path + ".recovery-" + uuid.uuid4().hex)

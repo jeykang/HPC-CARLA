@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # hpc_metrics.py
 import fcntl
-import os, sys, json, time, subprocess, socket
+import os, re, sys, json, time, subprocess, socket
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -37,6 +37,59 @@ def safe_int(x, default=None):
 
 def node_name():
     return os.environ.get('SLURMD_NODENAME') or os.uname().nodename
+
+
+_DEVICE_TOKEN = re.compile(r"^(\d+|GPU-[0-9A-Za-z-]+|MIG-[0-9A-Za-z/-]+)$")
+
+
+def visible_gpu_device(ordinal, env=None):
+    """Device identifier for a worker's local GPU ordinal.
+
+    Workers number their GPUs 0..N-1. That is the device index only when the
+    allocation's devices are numbered from zero (device cgroups, or a whole-node
+    job). Where the scheduler hands out physical indices instead, for example
+    CUDA_VISIBLE_DEVICES=4,5,6,7 on a shared node, ordinal 0 has to select
+    device 4. Returns the ordinal itself when no usable list is inherited.
+    """
+    env = os.environ if env is None else env
+    entries = [e.strip() for e in (env.get("CUDA_VISIBLE_DEVICES") or "").split(",") if e.strip()]
+    ordinal = int(ordinal)
+    if 0 <= ordinal < len(entries) and all(_DEVICE_TOKEN.match(e) for e in entries):
+        return entries[ordinal]
+    return str(ordinal)
+
+
+def find_gpucomp():
+    """Locate libnvidia-gpucomp.so.<driver> for the NVIDIA driver of THIS node.
+
+    The file name carries the driver version and the directory varies by node
+    type (for example 575.57.08 under /usr/lib/x86_64-linux-gnu, 580.82.07 under
+    /cm/local/apps/cuda/libs/current/lib64), so it has to be looked up on the
+    node that launches the container. Returns the absolute path, or None.
+    """
+    import glob
+    # 1) ldconfig cache - most reliable; respects the node's configured lib paths.
+    try:
+        out = subprocess.run(
+            ["ldconfig", "-p"], capture_output=True, text=True, timeout=10
+        ).stdout
+        for line in out.splitlines():
+            if "libnvidia-gpucomp.so" in line and "=>" in line:
+                path = line.split("=>")[-1].strip()
+                if os.path.exists(path):
+                    return path
+    except Exception:
+        pass
+    # 2) Fallback: glob known locations (L40S, H100/Bright-cluster, RHEL).
+    for pattern in (
+        "/usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.*",
+        "/cm/local/apps/cuda/libs/current/lib64/libnvidia-gpucomp.so.*",
+        "/usr/lib64/libnvidia-gpucomp.so.*",
+    ):
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return hits[0]
+    return None
 
 class GPUSampler:
     """

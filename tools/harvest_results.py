@@ -294,6 +294,7 @@ class Counters:
         self.files_corrupt = 0        # unreadable / bad JSON / no _checkpoint
         self.files_empty = 0          # valid but zero records
         self.attempt_mismatches = 0  # job references to another attempt
+        self.other_campaign = 0      # archived output left by an earlier campaign
         self.records_seen = 0         # records before dedupe
         self.dupes_dropped = 0        # records dropped by resume dedupe
 
@@ -339,6 +340,14 @@ def harvest(jobs, dataset_dir, routes_dir=None):
             except (OSError, ValueError):
                 continue
             if not isinstance(manifest, dict) or manifest.get("job_id") != job.get("id"):
+                continue
+            # Job ids restart from 0 at every `reset`, and the dataset tree is
+            # kept, so the directory a new campaign's first attempt archives can
+            # be the PREVIOUS campaign's output for the same id. `reset` stamps
+            # a campaign id on the queue rows and each manifest; require it to
+            # match. (Rows from a queue built before that have none: unchanged.)
+            if job.get("campaign_id") and manifest.get("campaign_id") != job["campaign_id"]:
+                counters.other_campaign += 1
                 continue
             predecessor = manifest.get("attempt_id")
             successors.append(predecessor)
@@ -493,6 +502,7 @@ def print_summary(rows, counters, out_paths):
     print(f"  corrupt / no _checkpoint                  : {counters.files_corrupt}")
     print(f"  empty (0 records)                         : {counters.files_empty}")
     print(f"Job references to a different attempt       : {counters.attempt_mismatches}")
+    print(f"Archived outputs of an earlier campaign     : {counters.other_campaign} (left out)")
     print(f"Records seen (pre-dedupe)                   : {counters.records_seen}")
     print(f"Duplicate route-evals dropped (resumes)     : {counters.dupes_dropped}")
     print("-" * 74)

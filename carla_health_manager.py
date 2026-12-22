@@ -65,7 +65,10 @@ def _scan_beats(stale_after=30):
         hb = d.get('last_heartbeat') or d.get('timestamp')
         d['age_sec'] = _age_sec(hb) if hb else float('inf')
         status = (d.get('status') or 'unknown').lower()
-        if d['age_sec'] > stale_after and status not in ('down','stale','busy'):
+        # 'degraded' (worker pausing after repeated fast failures) and 'failed'
+        # (worker stopped) are written once and then not refreshed; keep them
+        # visible instead of letting them age into 'stale'.
+        if d['age_sec'] > stale_after and status not in ('down','stale','busy','degraded','failed'):
             d['status'] = 'stale'
         beats.append(d)
     return beats
@@ -156,7 +159,7 @@ def _print_table(beats, nodes_hint=None):
 
     run_idx = _index_running_jobs()
     jobs_map = _gpu_jobs_map()
-    seen_nodes, busy, idle, stale = set(), 0, 0, 0
+    seen_nodes, busy, idle, stale, troubled = set(), 0, 0, 0, 0
 
     for b in sorted(beats, key=lambda x: (x.get('node','zzz'), int(x.get('gpu_id', -1)))):
         node = b.get('node','?'); seen_nodes.add(node)
@@ -171,6 +174,7 @@ def _print_table(beats, nodes_hint=None):
         if st == 'busy': busy += 1
         elif st == 'idle': idle += 1
         elif st == 'stale': stale += 1
+        elif st in ('degraded', 'failed'): troubled += 1
 
         jobs = jobs_map.get((node, int(gpu))) if str(gpu).isdigit() else None
         if jobs is None:
@@ -189,7 +193,8 @@ def _print_table(beats, nodes_hint=None):
     for n in sorted(nodes_hint - seen_nodes):
         print(f"{n:<22} {'—':>3}  {'unknown':<8} {'—':>5}  {'—':>6}  {'—':>5}  {'—':>5}   {'—':>5} {'—':>6} {'—':>5} {'—':>5}  (no heartbeat)")
     print("-"*138)
-    print(f"Summary: busy={busy} idle={idle} stale={stale} total={len(beats)}")
+    trouble = f" degraded/failed={troubled}" if troubled else ""
+    print(f"Summary: busy={busy} idle={idle} stale={stale}{trouble} total={len(beats)}")
     print("="*138)
 
 def cmd_status(args):
@@ -247,7 +252,8 @@ def cmd_log(args):
 def cmd_cleanup(args):
     beats = _scan_beats(stale_after=args.stale_after); removed = 0
     for b in beats:
-        if b.get('status') in ('stale','down') and b.get('file'):
+        old_failure = b.get('status') == 'failed' and b.get('age_sec', 0) > args.stale_after
+        if (b.get('status') in ('stale','down') or old_failure) and b.get('file'):
             try:
                 Path(b['file']).unlink(missing_ok=True); removed += 1
             except Exception: pass

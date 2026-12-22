@@ -148,28 +148,66 @@ def _agent_of(run_dir, dataset_root):
     return parts[0] if parts and parts[0] != ".." else "unknown"
 
 
-def discover_run_dirs(dataset_root):
-    """Bounded glob of <agent>/weather_*/map_*/<route>/ dirs holding output."""
-    dirs = set()
+# What the latest discover_run_dirs() call left out, for the callers' reports.
+LAST_SCAN = {"campaign_id": None, "other_campaign": 0}
+
+
+def discover_run_dirs(dataset_root, all_campaigns=False):
+    """Bounded glob of <agent>/weather_*/map_*/<route>/ dirs holding output.
+
+    The dataset tree outlives a queue `reset`, so it can hold directories that
+    the current campaign never wrote: an earlier campaign's runs, a smoke run.
+    `reset` stamps a campaign id on the queue and on every manifest written
+    after it. When the queue has one, only directories whose manifest carries
+    the same id are returned; `all_campaigns=True` returns everything, as does a
+    queue without an id (built before the id existed, or not found).
+    """
+    dirs, skipped, manifests = set(), set(), {}
     queue_path = os.path.join(os.environ.get("STATE_DIR", os.path.join(
         os.environ.get("PROJECT_ROOT", os.getcwd()), "collection_state")), "job_queue.json")
     queue = _read_json(queue_path) or {}
     jobs = queue.get("jobs", []) if isinstance(queue, dict) else queue
+    campaign = None
+    if isinstance(queue, dict) and not all_campaigns:
+        campaign = queue.get("campaign_id") or None
     live = {j.get("attempt_id") for j in jobs if isinstance(j, dict) and j.get("status") == "running"}
+
+    def manifest_of(run_dir):
+        if run_dir not in manifests:
+            data = _read_json(os.path.join(run_dir, "manifest.json"))
+            manifests[run_dir] = data if isinstance(data, dict) else {}
+        return manifests[run_dir]
+
     for name in ("results.json", "run_summary.json", "manifest.json"):
         for p in glob.glob(os.path.join(dataset_root, "*", "weather_*", "map_*", "*", name)):
+            run_dir = os.path.dirname(p)
+            if campaign and manifest_of(run_dir).get("campaign_id") != campaign:
+                skipped.add(run_dir)
+                continue
             if name == "manifest.json" and live:
-                manifest = _read_json(p) or {}
+                manifest = manifest_of(run_dir)
                 if manifest.get("attempt_id") and manifest["attempt_id"] in live:
                     continue
-            dirs.add(os.path.dirname(p))
+            dirs.add(run_dir)
+    LAST_SCAN.update(campaign_id=campaign, other_campaign=len(skipped))
     return sorted(dirs)
 
 
-def aggregate(dataset_root):
+def campaign_note():
+    """One line about directories the latest scan left out, or ''."""
+    if not LAST_SCAN["other_campaign"]:
+        return ""
+    return (f"NOTE: {LAST_SCAN['other_campaign']} run director"
+            f"{'y' if LAST_SCAN['other_campaign'] == 1 else 'ies'} under the dataset root "
+            f"were left out: not written by the current campaign "
+            f"({LAST_SCAN['campaign_id']}, from job_queue.json). "
+            f"Pass --all-campaigns to count everything.")
+
+
+def aggregate(dataset_root, all_campaigns=False):
     """Classify every run dir under dataset_root; return per-agent aggregates."""
     per_agent = defaultdict(lambda: {"outcomes": Counter(), "scores": [], "runs": 0})
-    for run_dir in discover_run_dirs(dataset_root):
+    for run_dir in discover_run_dirs(dataset_root, all_campaigns=all_campaigns):
         agent = _agent_of(run_dir, dataset_root)
         info = classify_run_dir(run_dir)
         per_agent[agent]["outcomes"] += info["outcomes"]
@@ -222,6 +260,9 @@ def main(argv):
                     help="dataset root to scan (default: $DATASET_DIR or ./dataset)")
     ap.add_argument("--paths", nargs="+", help="classify specific results.json files instead")
     ap.add_argument("--json", help="write the per-agent summary as JSON to this path")
+    ap.add_argument("--all-campaigns", action="store_true",
+                    help="count every run directory under the dataset root, not only those "
+                         "written by the current campaign (the one job_queue.json describes)")
     args = ap.parse_args(argv)
 
     if args.paths:
@@ -237,8 +278,10 @@ def main(argv):
                   ", ".join(f"{k}={o.get(k,0)}" for k in CATEGORIES if o.get(k)))
         return 0
 
-    per_agent = aggregate(args.dataset)
+    per_agent = aggregate(args.dataset, all_campaigns=args.all_campaigns)
     print_report(per_agent)
+    if campaign_note():
+        print(campaign_note())
     if args.json:
         serial = {a: {"outcomes": dict(v["outcomes"]), "runs": v["runs"],
                       "n_scores": len(v["scores"]),

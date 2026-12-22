@@ -155,6 +155,15 @@ class LeaderboardEvaluator(object):
         if self._agent_watchdog._timer:
             self._agent_watchdog.stop()
 
+        # The route indexer keeps every route's configuration for the whole
+        # route file. Without this, each finished route's agent (and the model
+        # it loaded) would stay referenced from its configuration until the job
+        # ends.
+        route_config = getattr(self, '_agent_route_config', None)
+        if route_config is not None:
+            self._agent_route_config = None
+            route_config.agent = None
+
         if hasattr(self, 'agent_instance') and self.agent_instance:
             agent = self.agent_instance
             self.agent_instance = None
@@ -268,6 +277,7 @@ class LeaderboardEvaluator(object):
             agent_class_name = getattr(self.module_agent, 'get_entry_point')()
             self.agent_instance = getattr(self.module_agent, agent_class_name)(args.agent_config)
             config.agent = self.agent_instance
+            self._agent_route_config = config
 
             # Check and store the sensors
             if not self.sensors:

@@ -63,10 +63,10 @@ if (( collect_off )); then
   exit 0
 fi
 
-# Print the SAVE_PATH of the job currently running on THIS node+GPU, or nothing.
-# Path layout mirrors manage_continuous.py:
+# Print "<SAVE_PATH><TAB><attempt id>" of the job currently running on THIS
+# node+GPU, or nothing. Path layout mirrors manage_continuous.py:
 #   <DATASET>/<agent>/weather_<w>/map_<NN>/<route_stem>[_rep<NN>]
-_current_save_path() {
+_current_job() {
   python3 - "$QUEUE_FILE" "$NODE_NAME" "$GPU_ID" "$DATASET_DIR" <<'PY'
 import json, sys, os
 qf, node, gpu, ds = sys.argv[1:]
@@ -90,7 +90,7 @@ for j in q.get('jobs', []):
     if j.get('repeat') is not None:      # repeat-variance jobs get a suffixed dir
         try:    path = "%s_rep%02d" % (path, int(j['repeat']))
         except Exception: pass
-    print(path)
+    print("%s\t%s" % (path, j.get('attempt_id') or ''))
     break
 PY
 }
@@ -100,22 +100,29 @@ _count() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
 
 echo "[watchdog] start node=$NODE_NAME gpu=$GPU_ID rpc=$RPC_PORT interval=${WATCHDOG_INTERVAL}s stall=${WATCHDOG_STALL}s" | tee -a "$log"
 
-cur=""; last_count=0; last_change=$(date +%s)
+cur=""; cur_attempt=""; last_count=0; last_change=$(date +%s)
 while true; do
   sleep "$WATCHDOG_INTERVAL"
-  sp="$(_current_save_path)"
+  info="$(_current_job)"
+  sp="${info%%$'\t'*}"
+  attempt=""
+  if [[ "$info" == *$'\t'* ]]; then attempt="${info#*$'\t'}"; fi
   now=$(date +%s)
 
   # No job running on this GPU -> nothing to watch.
-  if [[ -z "$sp" ]]; then cur=""; last_change=$now; continue; fi
+  if [[ -z "$sp" ]]; then cur=""; cur_attempt=""; last_change=$now; continue; fi
 
-  # New job (different save path) -> reset progress tracking.
-  if [[ "$sp" != "$cur" ]]; then
-    cur="$sp"; last_count=$(_count "$sp"); last_change=$now; continue
+  # New job, or a new attempt of the same job -> reset progress tracking. A
+  # retried job reuses its directory: the previous attempt's output is moved
+  # away and the count starts again from almost nothing, so comparing against
+  # the old attempt's count would read a healthy re-run as a stall.
+  if [[ "$sp" != "$cur" || "$attempt" != "$cur_attempt" ]]; then
+    cur="$sp"; cur_attempt="$attempt"; last_count=$(_count "$sp"); last_change=$now; continue
   fi
 
+  # Any change is activity, a drop included (the directory was replaced).
   cnt=$(_count "$sp")
-  if (( cnt > last_count )); then
+  if (( cnt != last_count )); then
     last_count=$cnt; last_change=$now; continue
   fi
 
