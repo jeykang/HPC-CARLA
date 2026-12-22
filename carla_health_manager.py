@@ -225,7 +225,9 @@ def cmd_restart(args):
             raise SystemExit("No compute-node heartbeat for this GPU. Supply --node.")
         node = owners[0] if owners else os.uname().nodename
     flag = RESTART_DIR / f"{node}_gpu{gpu_id}.restart"
-    flag.write_text(_iso())
+    # The worker replaces the server on this flag even if its port still
+    # answers (ensure --force) and logs the text as the reason.
+    flag.write_text(_iso() + " operator restart-gpu\n")
     print(f"Requested restart for {node} GPU {gpu_id}: {flag}")
 
 def cmd_log(args):

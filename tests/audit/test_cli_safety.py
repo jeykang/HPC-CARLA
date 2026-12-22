@@ -1,0 +1,375 @@
+"""The operator CLI: which campaign it addresses, what `stop` is allowed to signal
+and cancel, and what `start` does with filters on an existing queue."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from audit_support import ROUTE, expect, read_jobs
+
+SLEEPER = "import time; time.sleep(120)"
+
+
+def spawn(argv):
+    """A process of this test's own, leader of its own session."""
+    return subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def reap(*children):
+    for child in children:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)     # its own session: this takes its children too
+        except ProcessLookupError:
+            pass
+        child.wait()
+
+
+def no_scheduler(*args, **kwargs):
+    raise FileNotFoundError("no SLURM here")
+
+
+@pytest.fixture
+def cli(tmp_path):
+    from continuous_cli import ContinuousCLI
+
+    instance = ContinuousCLI(tmp_path)
+    instance.coordinator_script.write_text("sleep 120\n")
+    return instance
+
+
+def coordinator(cli):
+    """A process that really is this campaign's coordinator script."""
+    return spawn(["bash", str(cli.coordinator_script)])
+
+
+def record(cli, process, **changes):
+    (cli.state_dir / "coordinator.pid").write_text(str(process.pid))
+    meta = {"pid": process.pid, "host": os.uname().nodename, "start_ticks": cli._proc_start_ticks(process.pid),
+            "script": str(cli.coordinator_script)}
+    meta.update(changes)
+    (cli.state_dir / "coordinator.meta.json").write_text(json.dumps(meta))
+
+
+def records(cli):
+    return sorted(p.name for p in cli.state_dir.glob("coordinator.*"))
+
+
+# ------------------------------------------------------------ which campaign
+
+
+# The worker, watchdog and coordinator follow STATE_DIR/LOG_DIR/DATASET_DIR.
+# The two command-line tools computed a default from the project directory and
+# so addressed a different campaign than the one that was running.
+def test_command_line_follows_the_campaign_of_the_environment(tmp_path, monkeypatch):
+    import continuous_cli
+
+    seen = {}
+    monkeypatch.setattr(continuous_cli.ContinuousCLI, "status",
+                        lambda self: seen.update(state=self.state_dir, logs=self.log_dir, data=self.dataset_dir))
+    monkeypatch.setattr(sys, "argv", ["continuous_cli.py", "status"])
+    continuous_cli.main()
+    expect(
+        seen,
+        {"state": tmp_path / "state", "logs": tmp_path / "logs", "data": tmp_path / "dataset"},
+        "directories addressed without --project-root",
+    )
+    other = tmp_path / "other"
+    monkeypatch.setattr(sys, "argv", ["continuous_cli.py", "--project-root", str(other), "status"])
+    continuous_cli.main()
+    expect(
+        seen,
+        {"state": other / "collection_state", "logs": other / "logs", "data": other / "dataset"},
+        "directories addressed with an explicit --project-root",
+    )
+
+
+def test_scheduler_command_follows_state_dir(manager, tmp_path, monkeypatch, capsys):
+    import manage_continuous
+
+    monkeypatch.setenv("PROJECT_ROOT", str(tmp_path / "checkout"))   # no campaign there
+    monkeypatch.setattr(sys, "argv", ["manage_continuous.py", "status"])
+    manage_continuous.main()
+    lines = [line.split() for line in capsys.readouterr().out.splitlines()]
+    expect(["total", ":", "1"] in lines, True, "status of the campaign in $STATE_DIR")
+
+
+# ------------------------------------------------------------- stop: the PID
+
+
+# The pid file outlives the coordinator. `stop` used to signal whatever process
+# had that number by then.
+def test_stop_does_not_signal_a_stranger_with_the_recorded_pid(cli):
+    stranger = spawn([sys.executable, "-c", SLEEPER])
+    try:
+        (cli.state_dir / "coordinator.pid").write_text(str(stranger.pid))   # as older runs left it
+        with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+            assert cli.stop()
+        time.sleep(0.2)
+        expect(stranger.poll(), None, "exit status of the unrelated process")
+        expect(records(cli), [], "stale coordinator records")
+    finally:
+        reap(stranger)
+
+
+@pytest.mark.parametrize("force,expected", [(False, -signal.SIGTERM), (True, -signal.SIGKILL)])
+def test_stop_signals_the_coordinator_it_recorded(cli, force, expected):
+    process = coordinator(cli)
+    try:
+        record(cli, process)
+        with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+            assert cli.stop(force=force)
+        expect(process.wait(timeout=10), expected, "exit status of the coordinator")
+        expect(records(cli), [], "coordinator records after the stop")
+    finally:
+        reap(process)
+
+
+def test_same_program_under_a_reused_pid_is_not_signalled(cli):
+    process = coordinator(cli)
+    try:
+        record(cli, process, start_ticks=cli._proc_start_ticks(process.pid) - 1000)
+        with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+            assert cli.stop()
+        time.sleep(0.2)
+        expect(process.poll(), None, "exit status of the later process")
+    finally:
+        reap(process)
+
+
+def test_coordinator_on_another_host_is_reported_not_signalled(cli, capsys):
+    process = coordinator(cli)       # same number, but the record is from another machine
+    try:
+        record(cli, process, host="login-elsewhere")
+        with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+            expect(cli.stop(), False, "result of a stop that could not reach the coordinator")
+        time.sleep(0.2)
+        expect(process.poll(), None, "exit status of the local process with that number")
+        assert "login-elsewhere" in capsys.readouterr().out
+        expect(records(cli), ["coordinator.meta.json", "coordinator.pid"], "records kept for a stop on that host")
+    finally:
+        reap(process)
+
+
+def test_record_of_a_coordinator_that_is_gone_is_cleared(cli):
+    process = coordinator(cli)
+    record(cli, process)
+    reap(process)
+    with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+        assert cli.stop()
+    expect(records(cli), [], "coordinator records")
+
+
+def test_local_start_records_what_stop_checks(cli):
+    (cli.state_dir / "job_queue.json").write_text('{"jobs": []}')
+    with patch.object(cli, "check_prerequisites", return_value=True), patch.object(cli, "_setup_eval_env"):
+        assert cli.start(use_slurm=False)
+    pid = int((cli.state_dir / "coordinator.pid").read_text())
+    try:
+        meta = json.loads((cli.state_dir / "coordinator.meta.json").read_text())
+        expect(
+            (meta["pid"], meta["host"], meta["start_ticks"]),
+            (pid, os.uname().nodename, cli._proc_start_ticks(pid)),
+            "identity recorded for the coordinator",
+        )
+        expect(cli._coordinator_check(pid)[0], "ours", "verdict on the coordinator just started")
+        with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+            assert cli.stop()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and os.waitpid(pid, os.WNOHANG) == (0, 0):
+            time.sleep(0.02)
+        expect(cli._coordinator_check(pid)[0], "gone", "verdict after the stop")
+    finally:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+# ------------------------------------------------------- stop: the SLURM jobs
+
+
+def scheduler(replies):
+    cancelled = []
+
+    def run(args, **kwargs):
+        assert args[0] == "scancel", args
+        cancelled.append(args[1])
+        code, message = replies.get(args[1], (0, ""))
+        return SimpleNamespace(returncode=code, stdout="", stderr=message)
+
+    return cancelled, run
+
+
+@pytest.fixture
+def three_jobs(cli):
+    """A campaign served by three allocations; only the last is in current_slurm_job.txt."""
+    (cli.state_dir / "current_slurm_job.txt").write_text("303\n")
+    markers = cli.state_dir / "slurm_jobs"
+    markers.mkdir()
+    for name in ("101.node-a", "101.node-b", "202.submitted", "303.node-c", "README"):
+        (markers / name).touch()
+    return markers
+
+
+# Only the most recently recorded job used to be cancelled; earlier allocations
+# of the same campaign kept running and taking jobs.
+def test_stop_cancels_every_job_of_the_campaign(cli, three_jobs):
+    cancelled, run = scheduler({"202": (1, "scancel: error: Kill job error on job id 202: Invalid job id specified")})
+    with patch("continuous_cli.subprocess.run", side_effect=run):
+        expect(cli.stop(), True, "result when every job is cancelled or already over")
+    expect(cancelled, ["303", "101", "202"], "jobs cancelled, latest first")
+    expect(sorted(p.name for p in three_jobs.iterdir()), ["README"], "markers left")
+    expect((cli.state_dir / "current_slurm_job.txt").exists(), False, "record of the latest job")
+
+
+def test_one_failed_cancel_does_not_stop_the_rest(cli, three_jobs):
+    cancelled, run = scheduler({"303": (1, "scancel: error: Unable to contact slurm controller")})
+    with patch("continuous_cli.subprocess.run", side_effect=run):
+        expect(cli.stop(), False, "result when a job could not be cancelled")
+    expect(cancelled, ["303", "101", "202"], "jobs a cancel was attempted for")
+    expect(sorted(p.name for p in three_jobs.iterdir()), ["303.node-c", "README"], "markers kept for a retry")
+    expect((cli.state_dir / "current_slurm_job.txt").read_text().strip(), "303", "record of the job still running")
+
+
+def test_stop_with_nothing_recorded_says_so(cli, capsys):
+    with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+        assert cli.stop()
+    assert "Nothing to stop" in capsys.readouterr().out
+
+
+def test_stop_reports_its_result_as_exit_status(cli, three_jobs, monkeypatch):
+    import continuous_cli
+
+    _, run = scheduler({"101": (1, "scancel: error: something else")})
+    monkeypatch.setattr(sys, "argv", ["continuous_cli.py", "--project-root", str(cli.project_root), "stop"])
+    with patch("continuous_cli.subprocess.run", side_effect=run), pytest.raises(SystemExit) as stopped:
+        continuous_cli.main()
+    expect(stopped.value.code, 1, "exit status of a stop that left a job running")
+
+
+# -------------------------------------------------- stop --force on this host
+
+
+def test_forced_stop_ends_what_this_host_still_runs(cli):
+    node = os.environ["SLURMD_NODENAME"]
+    daemon = spawn([sys.executable, "-c", SLEEPER, "metrics_daemon.py"])
+    try:
+        (cli.state_dir / f"carla_servers_{node}.json").write_text('{"servers": {}}')
+        (cli.state_dir / f"metrics_daemon_{node}.pid").write_text(str(daemon.pid))
+        commands = []
+        with patch("continuous_cli.subprocess.run", side_effect=lambda args, **kw: commands.append(args[1:])):
+            cli._stop_local_processes()
+        expect(
+            commands,
+            [[str(cli.project_root / "carla_server_manager.py"), "stop", "--kill-clients"]],
+            "server manager call of a forced stop",
+        )
+        expect(daemon.wait(timeout=10), -signal.SIGTERM, "exit status of this host's metrics daemon")
+        expect((cli.state_dir / f"metrics_daemon_{node}.pid").exists(), False, "metrics pid file")
+    finally:
+        reap(daemon)
+
+
+def test_forced_stop_on_the_login_node_touches_nothing(cli):
+    stranger = spawn([sys.executable, "-c", SLEEPER])
+    try:
+        (cli.state_dir / f"metrics_daemon_{os.environ['SLURMD_NODENAME']}.pid").write_text(str(stranger.pid))
+        with patch("continuous_cli.subprocess.run", side_effect=AssertionError("nothing is recorded for this host")):
+            cli._stop_local_processes()
+        time.sleep(0.2)
+        expect(stranger.poll(), None, "exit status of an unrelated process named by a stale pid file")
+    finally:
+        reap(stranger)
+
+
+# ---------------------------------------------------------------------- start
+
+
+@pytest.fixture
+def queued(manager):
+    """CLI on the fixture campaign: one job, agent tcp, weather 0, one route file."""
+    from continuous_cli import ContinuousCLI
+
+    return ContinuousCLI(None)
+
+
+@pytest.mark.parametrize(
+    "filters,matches",
+    [
+        ({}, True),
+        ({"agents": ["tcp"]}, True),
+        ({"agents": ["tcp"], "weather": [0], "routes": [ROUTE]}, True),
+        ({"agents": ["cilrs"]}, False),
+        ({"agents": ["tcp", "cilrs"]}, False),
+        ({"weather": [0, 1]}, False),
+        ({"agents": ["tcp"], "routes": ["routes_town01_short.xml"]}, False),
+    ],
+)
+def test_filters_are_compared_with_the_existing_queue(queued, filters, matches):
+    given = {"agents": None, "weather": None, "routes": None, **filters}
+    expect(queued._filters_match_queue(**given), matches, f"filters {filters} describe the queue")
+
+
+# `start --agents cilrs` on an existing queue used to run that queue as it was,
+# every other agent included, without a word.
+def test_start_refuses_filters_the_queue_would_ignore(queued, manager, capsys):
+    before = manager.queue_file.read_bytes()
+    with (
+        patch.object(queued, "check_prerequisites", return_value=True),
+        patch.object(queued, "_setup_eval_env"),
+        patch("continuous_cli.subprocess.run", side_effect=AssertionError("nothing may be submitted")),
+        patch("continuous_cli.subprocess.Popen", side_effect=AssertionError("nothing may be started")),
+    ):
+        expect(queued.start(use_slurm=False, agents=["cilrs"]), False, "result of the start")
+    expect(manager.queue_file.read_bytes() == before, True, "queue left as it was")
+    message = capsys.readouterr().err
+    assert "--reset" in message and "cilrs" in message and "tcp" in message
+
+
+def test_start_refuses_while_a_lock_overlap_is_on_record(queued, manager, capsys):
+    manager.lock_violation_file.write_text("{}")
+    with (
+        patch.object(queued, "check_prerequisites", return_value=True),
+        patch("continuous_cli.subprocess.run", side_effect=AssertionError("nothing may be submitted")),
+        patch("continuous_cli.subprocess.Popen", side_effect=AssertionError("nothing may be started")),
+    ):
+        expect(queued.start(use_slurm=False), False, "result of the start")
+    assert "fs_lock_selftest.py" in capsys.readouterr().err
+
+
+def test_submission_is_recorded_for_stop(queued, manager):
+    from continuous_cli import SLURMConfig
+
+    def sbatch(args, **kwargs):
+        assert args[0] == "sbatch"
+        return SimpleNamespace(returncode=0, stdout="Submitted batch job 4242\n", stderr="")
+
+    with (
+        patch.object(queued, "check_prerequisites", return_value=True),
+        patch.object(queued, "_setup_eval_env"),
+        patch("continuous_cli.shutil.which", return_value="/usr/bin/sbatch"),
+        patch("continuous_cli.subprocess.run", side_effect=sbatch),
+    ):
+        assert queued.start(use_slurm=True, slurm_config=SLURMConfig())
+    expect(queued._recorded_slurm_jobs(), ["4242"], "jobs `stop` would cancel")
+    expect(len(read_jobs(manager.queue_file)), 1, "existing queue kept")
+
+
+def test_failure_handling_knobs_reach_the_compute_nodes(cli, monkeypatch):
+    from continuous_cli import SLURMConfig
+
+    knobs = {"JOB_MAX_LAUNCH_FAILURES": "5", "LAUNCH_FAIL_SEC": "30", "RESTART_SERVER_ON_SIM_FAILURE": "0",
+             "FAST_FAIL_LIMIT": "4", "FAST_FAIL_SEC": "90", "FAST_FAIL_BACKOFF_SEC": "10",
+             "FAST_FAIL_BACKOFF_MAX_SEC": "100", "FAST_FAIL_MAX_BACKOFFS": "3", "CARLA_HOME_MODE": "bind",
+             "COORDINATOR_POLL_SEC": "5"}
+    for name, value in knobs.items():
+        monkeypatch.setenv(name, value)
+    script = cli.generate_slurm_script(SLURMConfig()).read_text()
+    missing = [name for name, value in knobs.items() if f"export {name}={value}\n" not in script]
+    expect(missing, [], "knobs not carried into the generated job script")

@@ -2,6 +2,7 @@
 driver-library bind, forced restarts and stopping servers with clients attached."""
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -28,8 +29,10 @@ def evaluator(port, spelling="split"):
 
 def reap(children):
     for child in children:
-        if child.poll() is None:
-            child.kill()
+        try:
+            os.killpg(child.pid, signal.SIGKILL)     # its own session: this takes its children too
+        except ProcessLookupError:
+            pass
         child.wait()
 
 

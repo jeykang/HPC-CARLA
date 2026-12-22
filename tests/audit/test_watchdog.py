@@ -1,0 +1,116 @@
+"""The per-GPU progress watchdog (the real carla_watchdog.sh) against a job
+directory this test fills, with `pkill` replaced by a recorder on PATH."""
+
+import json
+import os
+import signal
+import subprocess
+import time
+
+import pytest
+from audit_support import ROOT, expect
+
+NODE = "node-A"
+
+
+class Watched:
+    def __init__(self, root):
+        self.root, self.state = root, root / "state"
+        self.directory = root / "dataset" / "tcp" / "weather_0" / "map_07" / "routes_town07_tiny"
+        self.kills = root / "kills"
+        self.flag = self.state / "restart" / f"{NODE}_gpu0.restart"
+        self.process, self.files = None, 0
+        self.state.mkdir()
+        fake = root / "bin" / "pkill"
+        fake.parent.mkdir()
+        fake.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> {self.kills}\n')
+        fake.chmod(0o755)
+
+    def attempt(self, attempt_id):
+        """The scheduler reserved the job for a (new) attempt on this GPU."""
+        job = {"id": 3, "status": "running", "node": NODE, "gpu": 0, "agent": "tcp", "weather": 0,
+               "town": "07", "route": "routes_town07_tiny.xml", "attempt_id": attempt_id}
+        scratch = self.state / "job_queue.json.new"
+        scratch.write_text(json.dumps({"jobs": [job]}))
+        os.replace(scratch, self.state / "job_queue.json")
+
+    def write_frames(self, count):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        for _ in range(count):
+            self.files += 1
+            (self.directory / f"{self.files:06d}.png").touch()
+
+    def archive_output(self):
+        """What a retry does: the previous attempt's output is moved out of the way."""
+        os.rename(self.directory, self.root / f"previous_{self.files}")
+
+    def start(self):
+        env = dict(
+            os.environ, PROJECT_ROOT=str(self.root), STATE_DIR=str(self.state),
+            DATASET_DIR=str(self.root / "dataset"), LOG_DIR=str(self.root / "logs"),
+            SLURMD_NODENAME=NODE, GPU_ID="0", PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            WATCHDOG_INTERVAL="0.2", WATCHDOG_STALL="1", WATCHDOG_COOLDOWN="0",
+        )
+        self.process = subprocess.Popen(
+            ["bash", str(ROOT / "carla_watchdog.sh")], env=env, cwd=self.root,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+
+    def stop(self):
+        if self.process is not None:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)   # this fixture's own session only
+            except ProcessLookupError:
+                pass
+            self.process.wait()
+
+
+@pytest.fixture
+def watched(tmp_path):
+    instance = Watched(tmp_path)
+    yield instance
+    instance.stop()
+
+
+# A retried job reuses its directory, emptied. The watchdog compared the new
+# attempt's small, growing file count with the old attempt's large one, saw "no
+# new data", and killed a healthy run.
+def test_healthy_rerun_of_the_same_job_is_left_alone(watched):
+    watched.attempt("first")
+    watched.write_frames(40)
+    watched.start()
+    time.sleep(0.8)                      # the watchdog has seen the first attempt's 40 files
+    watched.archive_output()
+    watched.attempt("second")
+    for _ in range(16):                  # 4 s of steady progress, far below 40 files
+        watched.write_frames(1)
+        time.sleep(0.25)
+    watched.stop()
+    expect(watched.kills.exists(), False, "kill issued against a run that was writing frames")
+    expect(watched.flag.exists(), False, "server restart requested")
+
+
+def test_a_stalled_job_is_still_recycled(watched):
+    watched.attempt("first")
+    watched.write_frames(5)
+    watched.start()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not watched.flag.exists():
+        time.sleep(0.05)
+    expect(watched.flag.exists(), True, "server restart requested for a job that stopped writing")
+    assert watched.flag.read_text().startswith("watchdog: no new data for")
+    targets = watched.kills.read_text().splitlines()
+    expect(len(targets), 2, "kills issued (evaluator, then server)")
+    assert "leaderboard_evaluator" in targets[0] and "2000" in targets[0]
+    assert "carla-rpc-port=2000" in targets[1]
+
+
+def test_progress_resets_the_clock(watched):
+    watched.attempt("first")
+    watched.write_frames(1)
+    watched.start()
+    for _ in range(14):                  # 3.5 s, well past WATCHDOG_STALL=1
+        watched.write_frames(1)
+        time.sleep(0.25)
+    watched.stop()
+    expect(watched.kills.exists(), False, "kill issued while frames kept arriving")

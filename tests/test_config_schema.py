@@ -28,6 +28,74 @@ def test_all_agent_configs_valid():
         assert res["ok"], f"{os.path.basename(path)}: {res['errors']}"
 
 
+def _validate_variant(change):
+    """Validate a copy of the shipped TCP config after `change(steps)` edited its pipeline."""
+    import tempfile
+
+    import yaml
+
+    source = os.path.join(_REPO, "leaderboard", "team_code", "configs", "tcp.yaml")
+    with open(source) as handle:
+        config = yaml.safe_load(handle)
+    change(config["pipeline"])
+    with tempfile.TemporaryDirectory() as scratch:
+        path = os.path.join(scratch, "variant.yaml")
+        with open(path, "w") as handle:
+            yaml.safe_dump(config, handle)
+        return vc.validate_config(path, vc.defined_classes())
+
+
+def _step(steps, class_name):
+    return next(s for s in steps if (s.get("class_name") or s.get("class")) == class_name)
+
+
+def test_misspelled_step_argument_is_reported():
+    # The agent refuses such a step at start-up; the validator has to say so
+    # before a job is submitted. (It used to pass, and the step ran on defaults.)
+    def misspell(steps):
+        args = _step(steps, "TCPPIDControl")["args"]
+        args["aim_dst"] = args.pop("aim_dist")
+
+    res = _validate_variant(misspell)
+    assert not res["ok"], "a misspelled argument must fail validation"
+    assert any("TCPPIDControl has no argument 'aim_dst'" in e and "aim_dist" in e for e in res["errors"]), res["errors"]
+
+
+def test_unchanged_copy_of_a_shipped_config_is_valid():
+    res = _validate_variant(lambda steps: None)
+    assert res["ok"], res["errors"]
+
+
+def test_constructor_signatures_are_read_from_source():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as scratch:
+        source = os.path.join(scratch, "steps.py")
+        with open(source, "w") as handle:
+            handle.write(
+                "class Base:\n"
+                "    def __init__(self, checkpoint, device='cuda', *, half=False):\n"
+                "        pass\n"
+                "class Child(Base):\n"
+                "    pass\n"
+                "class Open:\n"
+                "    def __init__(self, **options):\n"
+                "        pass\n"
+                "class Plain:\n"
+                "    gain = 1.0\n"
+            )
+        expected = (["checkpoint", "device", "half"], ["checkpoint"], False)
+        assert vc.constructor_args(source, "Base") == expected, vc.constructor_args(source, "Base")
+        assert vc.constructor_args(source, "Child") == expected, "constructor inherited within the file"
+        assert vc.constructor_args(source, "Open") == ([], [], True)
+        assert vc.constructor_args(source, "Plain") is None, "no constructor: nothing to check against"
+        missing = vc._arg_errors(3, "Base", {"device": "cpu", "hlaf": True}, expected)
+        assert missing == [
+            "step[3]: Base has no argument 'hlaf' (accepted: checkpoint, device, half)",
+            "step[3]: Base requires 'checkpoint'",
+        ], missing
+
+
 def _run_all():
     if not _CONFIGS:
         print("  FAIL: no agent configs found")
@@ -43,6 +111,14 @@ def _run_all():
             failed += 1
             print(f"  FAIL {name:16} {res['errors']}")
     print(f"\n{len(_CONFIGS)-failed}/{len(_CONFIGS)} configs valid")
+    for fn in (test_misspelled_step_argument_is_reported, test_unchanged_copy_of_a_shipped_config_is_valid,
+               test_constructor_signatures_are_read_from_source):
+        try:
+            fn()
+            print(f"  PASS {fn.__name__}")
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            print(f"  FAIL {fn.__name__}: {type(e).__name__}: {e}")
     return failed
 
 

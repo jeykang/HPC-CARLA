@@ -703,8 +703,11 @@ class ContinuousCLI:
         if cmdline is None:
             return 'gone', ''
         started = self._proc_start_ticks(pid)
-        if meta.get('start_ticks') is not None and started is not None and started != meta['start_ticks']:
-            return 'other', cmdline[:80]
+        if meta.get('start_ticks') is not None and started is not None:
+            # Same PID and same start time: the very process `start` recorded.
+            # (Its command line is not consulted: it reads empty for an instant
+            # while a program is being loaded.)
+            return ('ours', '') if started == meta['start_ticks'] else ('other', cmdline[:80])
         if self.coordinator_script.name not in cmdline:
             return 'other', cmdline[:80]
         return 'ours', ''
