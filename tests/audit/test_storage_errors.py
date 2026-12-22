@@ -4,10 +4,9 @@ a note, and the scheduler records the job as a storage failure, not an agent cra
 import errno
 import json
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock
 
 import pytest
 from audit_support import checkpoint, evaluate, expect, read_jobs
@@ -126,25 +125,6 @@ def test_note_counting(tmp_path, durable, local, expected):
 
 
 # -------------------------------------------------------------------- agent
-
-
-@pytest.fixture
-def agent_type():
-    pytest.importorskip("numpy")
-    dependencies = {
-        "carla": MagicMock(),
-        "cv2": SimpleNamespace(imwrite=Mock(return_value=True)),
-        "leaderboard.autoagents.autonomous_agent": SimpleNamespace(AutonomousAgent=object, Track=Mock()),
-        "leaderboard.envs.sensor_interface": SimpleNamespace(
-            CallBack=Mock(), OpenDriveMapReader=Mock(), SpeedometerReader=Mock(),
-            SensorConfigurationInvalid=ValueError,
-        ),
-        "srunner.scenariomanager.carla_data_provider": SimpleNamespace(CarlaDataProvider=Mock()),
-    }
-    with patch.dict(sys.modules, dependencies):
-        from team_code.consolidated_agent import ConsolidatedAgent
-
-        yield ConsolidatedAgent
 
 
 def driving_agent(agent_type, directory, stager=None):

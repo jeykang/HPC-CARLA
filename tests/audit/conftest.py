@@ -1,4 +1,7 @@
 import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from audit_support import ROOT, ROUTE
@@ -44,3 +47,23 @@ def server():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def agent_type():
+    """The agent wrapper class, importable without CARLA, OpenCV or the leaderboard."""
+    pytest.importorskip("numpy")
+    dependencies = {
+        "carla": MagicMock(),
+        "cv2": SimpleNamespace(imwrite=Mock(return_value=True)),
+        "leaderboard.autoagents.autonomous_agent": SimpleNamespace(AutonomousAgent=object, Track=Mock()),
+        "leaderboard.envs.sensor_interface": SimpleNamespace(
+            CallBack=Mock(), OpenDriveMapReader=Mock(), SpeedometerReader=Mock(),
+            SensorConfigurationInvalid=ValueError,
+        ),
+        "srunner.scenariomanager.carla_data_provider": SimpleNamespace(CarlaDataProvider=Mock()),
+    }
+    with patch.dict(sys.modules, dependencies):
+        from team_code.consolidated_agent import ConsolidatedAgent
+
+        yield ConsolidatedAgent
