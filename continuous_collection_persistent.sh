@@ -44,6 +44,24 @@ fi
 GAVE_UP_MARKER="$STATE_DIR/gave_up/${ALLOCATION}.${NODE_NAME}"
 rm -f "$GAVE_UP_MARKER"
 
+# The scheduler writes this record when it finds its lock held by two processes
+# at once (manage_continuous.py: _with_lock), which means file locks in
+# STATE_DIR are not exclusive between the processes sharing it. No node takes a
+# job while it exists; an operator removes it after checking the filesystem.
+LOCK_VIOLATION="$STATE_DIR/lock_violation.json"
+lock_violation_notice() {
+  echo "[coordinator] $1: file locks in $STATE_DIR were found not to be exclusive between the" \
+       "processes sharing it (details in $LOCK_VIOLATION). Check the filesystem with" \
+       "tools/fs_lock_selftest.py, then remove that file to run again." | tee -a "$clog"
+}
+if [[ -f "$LOCK_VIOLATION" ]]; then
+  lock_violation_notice "not starting"
+  if [[ -n "$JOB_MARKER" ]]; then
+    rm -f "$JOB_MARKER" "$STATE_DIR/slurm_jobs/${SLURM_JOB_ID}.submitted"
+  fi
+  exit 1
+fi
+
 worker_pids=()
 watchdog_pids=()
 sleep_pid=""
@@ -163,6 +181,12 @@ reported_workers_gone=0
 
 # Supervisor: exit once the global queue is empty AND nothing is running.
 while true; do
+  # The scheduler found its lock held by two processes at once: the queue can
+  # no longer be trusted to be updated one writer at a time. Stop taking jobs.
+  if [[ -f "$LOCK_VIOLATION" ]]; then
+    lock_violation_notice "stopping"
+    exit 1
+  fi
   status=$(python3 - "$NODE_NAME" <<'PY'
 import json, os, sys
 node = sys.argv[1]

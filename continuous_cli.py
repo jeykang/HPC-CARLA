@@ -340,8 +340,9 @@ class ContinuousCLI:
             # Failure handling: launch-failure budget, fast-failure back-off,
             # server restart after a simulator failure, per-GPU HOME mode.
             'JOB_MAX_LAUNCH_FAILURES', 'LAUNCH_FAIL_SEC', 'RESTART_SERVER_ON_SIM_FAILURE',
-            'FAST_FAIL_LIMIT', 'FAST_FAIL_SEC', 'FAST_FAIL_BACKOFF_SEC', 'FAST_FAIL_MAX_BACKOFFS',
-            'CARLA_HOME_MODE',
+            'FAST_FAIL_LIMIT', 'FAST_FAIL_SEC', 'FAST_FAIL_BACKOFF_SEC', 'FAST_FAIL_BACKOFF_MAX_SEC',
+            'FAST_FAIL_MAX_BACKOFFS', 'CARLA_HOME_MODE', 'CARLA_HOME_CHECK_TIMEOUT_SEC',
+            'COORDINATOR_POLL_SEC', 'KEEP_CARLA_SERVERS',
         ]
         _fwd = [f"export {k}={shlex.quote(os.environ[k])}" for k in _passthrough if os.environ.get(k)]
         # An empty value is meaningful for this one ("do not bind the library").
@@ -526,6 +527,18 @@ class ContinuousCLI:
             return False
         if use_slurm is None:
             use_slurm = sbatch is not None
+
+        # The scheduler stops a run when it finds its lock held by two
+        # processes at once, and no node takes a job while that record exists.
+        # Say so here instead of submitting a job that would end at once.
+        violation = self.state_dir / 'lock_violation.json'
+        if violation.exists():
+            print(f"Cannot start: {violation} records that file locks in {self.state_dir} were not "
+                  f"exclusive between the processes sharing it, so the job queue cannot be updated "
+                  f"safely.\nCheck the filesystem with tools/fs_lock_selftest.py (see "
+                  f"examples/CLUSTER_SETUP.md), then remove that file to start again.",
+                  file=sys.stderr)
+            return False
         self._setup_eval_env()
 
         # Initialize queue if needed

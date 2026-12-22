@@ -1,0 +1,248 @@
+"""Dataset writes that fail with an I/O error: the agent keeps driving and leaves
+a note, and the scheduler records the job as a storage failure, not an agent crash."""
+
+import errno
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+
+import pytest
+from audit_support import checkpoint, evaluate, expect, read_jobs
+
+FULL = OSError(errno.ENOSPC, "No space left on device")
+
+
+def save_dir(tmp_path):
+    """Where the fixture campaign's only job writes (see manage_continuous.run_next_job)."""
+    return tmp_path / "dataset" / "tcp" / "weather_0" / "map_07" / "routes_town07_tiny"
+
+
+def node_local_note(directory):
+    from team_code.sensor_stager import storage_error_note
+
+    return Path(storage_error_note(str(directory)))
+
+
+def completes_with_note(note, *, durable=True, local=False):
+    """Evaluator that drives every route and reports failed writes the way the agent does."""
+    from leaderboard.utils.checkpoint_tools import save_dict
+
+    def run(checkpoint_path):
+        directory = Path(checkpoint_path).parent
+        save_dict(checkpoint_path, checkpoint(1, 1))
+        if durable:
+            (directory / "storage_errors.json").write_text(json.dumps(note))
+        if local:
+            target = node_local_note(directory)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(note))
+        return 0
+
+    return run
+
+
+# ---------------------------------------------------------------- scheduler
+
+
+def test_completed_drive_with_failed_writes_is_a_storage_failure(manager, tmp_path):
+    assert evaluate(manager, completes_with_note({"errors": 7})) == 1
+    (job,) = read_jobs(manager.queue_file)
+    expect(
+        (job["status"], job.get("failure_kind"), job.get("storage_errors"), job["exit_code"]),
+        ("failed", "storage", 7, 1),
+        "job whose routes all completed while sensor writes failed",
+    )
+    expect(job["route_statuses"], ["Completed"], "route records of the drive itself")
+    expect(
+        (manager.state_dir / "restart" / "node-A_gpu0.restart").exists(),
+        False,
+        "server restart requested for a storage failure",
+    )
+
+
+# The dataset filesystem is the one failing, so the note beside the data may
+# not exist. The node-local copy must be enough, and must not outlive the job.
+def test_node_local_note_is_enough(manager, tmp_path):
+    assert evaluate(manager, completes_with_note({"errors": 2}, durable=False, local=True)) == 1
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job.get("failure_kind")), ("failed", "storage"), "job with a node-local note only")
+    directory = save_dir(tmp_path)
+    expect(
+        json.loads((directory / "storage_errors.json").read_text())["errors"],
+        2,
+        "note kept beside the data",
+    )
+    expect(node_local_note(directory).exists(), False, "node-local note after the job ended")
+
+
+def test_storage_failure_is_not_retried_by_itself(manager, monkeypatch):
+    monkeypatch.setenv("LAUNCH_FAIL_SEC", "0")
+    from leaderboard.utils.checkpoint_tools import save_dict
+
+    def killed_after_failed_writes(checkpoint_path):
+        save_dict(checkpoint_path, checkpoint(1, 2))
+        (Path(checkpoint_path).parent / "storage_errors.json").write_text('{"errors": 1}')
+        return 255   # the evaluator's own crash exit, e.g. after a failed final flush
+
+    assert evaluate(manager, killed_after_failed_writes) == 255
+    (job,) = read_jobs(manager.queue_file)
+    expect(
+        (job["status"], job.get("failure_kind")),
+        ("failed", "storage"),
+        "job that crashed out with failed writes on record",
+    )
+
+
+# A note left on the node by an attempt whose scheduler process died must not
+# be charged to the next attempt of the same job.
+def test_stale_node_local_note_is_dropped_before_a_new_attempt(manager, tmp_path):
+    stale = node_local_note(save_dir(tmp_path))
+    stale.parent.mkdir(parents=True)
+    stale.write_text('{"errors": 99}')
+    assert evaluate(manager, checkpoint(1, 1)) == 0
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job.get("storage_errors")), ("completed", None), "clean attempt after a stale note")
+    expect((save_dir(tmp_path) / "storage_errors.json").exists(), False, "stale note copied into the new attempt")
+
+
+@pytest.mark.parametrize(
+    "durable,local,expected",
+    [(None, None, 0), ({"errors": 3}, None, 3), ({"errors": 3}, {"errors": 5}, 5), ("garbage", None, 0),
+     ({"errors": "many"}, None, 1)],
+)
+def test_note_counting(tmp_path, durable, local, expected):
+    from manage_continuous import _collect_storage_errors
+
+    directory = tmp_path / "job"
+    directory.mkdir()
+    for content, path in ((durable, directory / "storage_errors.json"), (local, node_local_note(directory))):
+        if content is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content if isinstance(content, str) else json.dumps(content))
+    expect(_collect_storage_errors(str(directory)), expected, "failed writes reported for the directory")
+
+
+# -------------------------------------------------------------------- agent
+
+
+@pytest.fixture
+def agent_type():
+    pytest.importorskip("numpy")
+    dependencies = {
+        "carla": MagicMock(),
+        "cv2": SimpleNamespace(imwrite=Mock(return_value=True)),
+        "leaderboard.autoagents.autonomous_agent": SimpleNamespace(AutonomousAgent=object, Track=Mock()),
+        "leaderboard.envs.sensor_interface": SimpleNamespace(
+            CallBack=Mock(), OpenDriveMapReader=Mock(), SpeedometerReader=Mock(),
+            SensorConfigurationInvalid=ValueError,
+        ),
+        "srunner.scenariomanager.carla_data_provider": SimpleNamespace(CarlaDataProvider=Mock()),
+    }
+    with patch.dict(sys.modules, dependencies):
+        from team_code.consolidated_agent import ConsolidatedAgent
+
+        yield ConsolidatedAgent
+
+
+def driving_agent(agent_type, directory, stager=None):
+    """An agent mid-route: configuration and model loading are behind it."""
+    agent = object.__new__(agent_type)
+    agent._global_step, agent._data_collection_started_at = 0, None
+    agent.collect_data, agent.save_path = True, str(directory)
+    agent.sensor_data_paths, agent._frames_saved_by_sensor = {}, {}
+    agent._extensions, agent._pipeline, agent._stager = [], None, stager
+    agent._inner_agent = SimpleNamespace(run_step=lambda data, timestamp: "steer")
+    agent._config, agent.external_config = {}, None
+    for done in ("_ensure_config_loaded", "_ensure_extensions_loaded",
+                 "_ensure_pipeline_or_inner_loaded", "_initialize_data_collection"):
+        setattr(agent, done, lambda *args, **kwargs: None)
+    agent._coerce_control = agent._postprocess_control = lambda control: control
+    return agent
+
+
+def notes(directory):
+    paths = (Path(directory) / "storage_errors.json", node_local_note(directory))
+    return [json.loads(path.read_text()) if path.exists() else None for path in paths]
+
+
+# A failed write used to propagate out of run_step, and the leaderboard recorded
+# the route as "Agent crashed": a full filesystem read as a driving failure.
+def test_failed_write_does_not_stop_the_drive(agent_type, tmp_path):
+    directory = tmp_path / "job"
+    stager = SimpleNamespace(after_tick=Mock(side_effect=FULL), finalize=Mock())
+    agent = driving_agent(agent_type, directory, stager)
+    for _ in range(3):
+        expect(agent.run_step({}, 0.0), "steer", "control returned while writes fail")
+    expect(agent._storage_errors, 3, "failed writes counted")
+    durable, local = notes(directory)
+    expect((durable["errors"], local["errors"]), (1, 1), "note written at the first failure")
+    assert "No space left" in durable["first_error"]["message"]
+
+    agent.destroy()
+    durable, local = notes(directory)
+    expect((durable["errors"], local["errors"]), (3, 3), "final count in both notes")
+    summary = json.loads((directory / "run_summary.json").read_text())
+    expect(summary["storage_errors"], 3, "run summary")
+
+
+def test_errors_that_are_not_io_still_fail_the_agent(agent_type, tmp_path):
+    stager = SimpleNamespace(after_tick=Mock(side_effect=ValueError("bad frame")), finalize=Mock())
+    agent = driving_agent(agent_type, tmp_path / "job", stager)
+    with pytest.raises(ValueError):
+        agent.run_step({}, 0.0)
+
+
+# The final flush still ends the job (later routes would otherwise strand their
+# frames on the node), but it is on record as a storage failure first.
+def test_failed_final_flush_is_noted_then_raised(agent_type, tmp_path):
+    directory = tmp_path / "job"
+    stager = SimpleNamespace(after_tick=Mock(), finalize=Mock(side_effect=FULL))
+    agent = driving_agent(agent_type, directory, stager)
+    inner = agent._inner_agent
+    inner.destroy = Mock()
+    with pytest.raises(OSError):
+        agent.destroy()
+    durable, local = notes(directory)
+    expect((durable["errors"], local["errors"]), (1, 1), "note for the failed flush")
+    assert "final sensor flush" in durable["first_error"]["message"]
+    inner.destroy.assert_called_once()
+
+
+# One job directory serves every route of a route file, each with its own agent.
+def test_count_continues_across_the_routes_of_a_job(agent_type, tmp_path):
+    directory = tmp_path / "job"
+    for failures in (2, 3):
+        stager = SimpleNamespace(after_tick=Mock(side_effect=FULL), finalize=Mock())
+        agent = driving_agent(agent_type, directory, stager)
+        for _ in range(failures):
+            agent.run_step({}, 0.0)
+        agent.destroy()
+    durable, local = notes(directory)
+    expect((durable["errors"], local["errors"]), (5, 5), "failed writes over two routes")
+
+
+def test_unusable_dataset_directory_is_not_a_setup_failure(agent_type, tmp_path, monkeypatch):
+    blocker = tmp_path / "dataset"
+    blocker.write_text("a file where the dataset directory should be")
+    target = blocker / "tcp" / "job"
+    monkeypatch.setenv("SAVE_PATH", str(target))
+    agent = object.__new__(agent_type)
+    agent.save_path, agent._data_collection_started_at = None, None
+    agent._config, agent._global_step = {"collect_data": True}, 0
+    agent._initialize_data_collection()   # used to raise NotADirectoryError
+    expect(agent.collect_data, False, "data collection after the directory could not be made")
+    expect(agent._storage_errors, 1, "failed writes counted")
+    expect(json.loads(node_local_note(target).read_text())["errors"], 1, "node-local note")
+
+
+def test_clean_route_leaves_no_note(agent_type, tmp_path):
+    directory = tmp_path / "job"
+    directory.mkdir()
+    agent = driving_agent(agent_type, directory, SimpleNamespace(after_tick=Mock(), finalize=Mock()))
+    agent.run_step({}, 0.0)
+    agent.destroy()
+    expect(notes(directory), [None, None], "notes after a route without failed writes")
+    expect(os.path.isdir(os.path.dirname(str(node_local_note(directory)))), False, "note directory created")

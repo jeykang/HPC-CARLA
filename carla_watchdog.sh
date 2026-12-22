@@ -134,7 +134,9 @@ while true; do
     # the worker's `manage_continuous.py run` returns and re-ensures CARLA.
     pkill -9 -f "leaderboard_evaluator.*--port[ =]${RPC_PORT}($|[^0-9])" 2>/dev/null || true
     pkill -9 -f "carla-rpc-port=${RPC_PORT}($|[^0-9])" 2>/dev/null || true
-    touch "$STATE_DIR/restart/${NODE_NAME}_gpu${GPU_ID}.restart"
+    # The flag makes the worker replace the server even if the kill above missed
+    # it and its port still answers (ensure --force); its text is the reason logged.
+    echo "watchdog: no new data for ${age}s" > "$STATE_DIR/restart/${NODE_NAME}_gpu${GPU_ID}.restart" || true
     last_change=$(date +%s)
     sleep "$WATCHDOG_COOLDOWN"
   fi

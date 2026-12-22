@@ -145,6 +145,18 @@ while true; do
     3)  # Server unreachable: the job went back to the queue unspent and a
         # restart was requested; the top of the loop handles it.
         echo "[worker] CARLA unreachable (rc=3); continuing..." | tee -a "$log" ;;
+    4)  # The scheduler found its lock held by two processes at once and takes
+        # no more jobs (see _with_lock in manage_continuous.py). The reason is
+        # in the log just above; the coordinator ends the run on the same record.
+        msg="scheduler halted: file locks in $STATE_DIR are not exclusive (see $STATE_DIR/lock_violation.json)"
+        echo "[worker] $msg" | tee -a "$log"
+        heartbeat failed "$msg" || true
+        exit 76
+        ;;
+    124) # Wall-clock cap: the job did run, however short the cap is set.
+        echo "[worker] job hit the wall-clock cap (rc=124); continuing..." | tee -a "$log"
+        fast_fails=0; backoffs=0
+        ;;
     130) echo "[worker] interrupted"; exit 130 ;;
     *)  echo "[worker] job failed (rc=$rc) after ${job_seconds}s; continuing..." | tee -a "$log"
         if (( FAST_FAIL_LIMIT > 0 )); then
