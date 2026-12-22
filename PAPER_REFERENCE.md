@@ -127,7 +127,7 @@ cannot yet contrast camera-only vs LiDAR illumination sensitivity from the LAV s
 | GPUs per node | 8 × NVIDIA A100 (driver 575.57.08) |
 | Max parallelism | 16 concurrent CARLA evaluations (1 per GPU) when both nodes are up |
 | Job time limit | 336 h (14 days) |
-| Evaluator wall-clock (`JOB_TIMEOUT_SEC`) | 3600 s per route-file attempt. Expiry kills the evaluator and requeues its job up to `JOB_MAX_ATTEMPTS` (default 3). |
+| Evaluator wall-clock (`JOB_TIMEOUT_SEC`) | 3600 s per route-file attempt. Expiry kills the evaluator and requeues its job up to `JOB_MAX_ATTEMPTS` (default 3). Since 2026-12-22 simulator crashes, runs without a result and killed evaluators are requeued the same way (§9, "Failure handling"). |
 | Node allocation | Exclusive |
 
 **Effective capacity is well below 16 GPUs.** Under sustained multi-day load these A100 nodes crashed
@@ -169,6 +169,17 @@ then begin consuming jobs. Each node runs a separate coordinator process that cl
 and dispatches `singularity exec` subprocesses. A file-level lock (`.scheduler.lock`) serialises
 queue writes across nodes.
 
+That lock is a `flock`, and the design depends on the filesystem making it exclusive **between
+nodes**, and on a queue file replaced on one node being what the next lock holder on another node
+reads. Neither has been measured on this cluster's `/scratch` (WekaFS).
+`tools/fs_lock_selftest.py` measures both from several nodes without a GPU
+(`examples/CLUSTER_SETUP.md` §3). As a check during a run, each lock holder writes its identity to
+`.scheduler.owner` and reads it back before releasing; a different identity there means two
+processes were inside the lock at once. The holder then writes `lock_violation.json`, after which
+workers take no more jobs, the coordinators stop and `start` refuses until the file is removed.
+The check cannot see an overlap whose traces do not reach this node, so it does not replace the
+self-test.
+
 ### State files
 
 | File | Purpose |
@@ -179,6 +190,11 @@ queue writes across nodes.
 | `collection_state/gpu_status.json` | Per-GPU health snapshots |
 | `collection_state/health/<gpu>.json` | Per-GPU live status |
 | `collection_state/metrics/` | Node-level GPU/system utilisation time-series |
+| `collection_state/restart/<node>_gpu<N>.restart` | Request to replace that GPU's CARLA server; the text is the reason (operator, watchdog, or the job that failed) |
+| `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits; `stop` cancels each job listed |
+| `collection_state/gave_up/<allocation>.<node>` | The node has no worker left and jobs are still pending (§9, "Failure handling") |
+| `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling |
+| `collection_state/lock_violation.json` | Written when the scheduler lock was found held twice; halts the run until removed |
 
 The queue, archive, runtime, GPU-status and health files are replaced atomically (temp file +
 rename). The monitor, watchdog and coordinator read them without taking the scheduler lock, so an
@@ -1323,8 +1339,15 @@ crash precedes UE4's own logging, so `-stdout` capture shows only the crash hand
 - **Retry + park:** retry `CARLA_BOOT_ATTEMPTS` (default 3); if every boot segfaults, **park** the
   GPU — the worker stops pulling jobs (which would fast-fail `rc=3` and burn the queue) and
   periodically re-attempts recovery.
-- **Per-GPU HOME isolation** (`/carla_home`): the UE4 instances no longer share `~/.cache` shader
-  cache / lock files; first-render is staggered by GPU index.
+- **Per-GPU HOME isolation** (`/carla_home`): each server gets its own directory for `TMPDIR` and
+  `XDG_CACHE_HOME`; first-render is staggered by GPU index. *Correction (2026-12-22):* `HOME`
+  itself was requested through `SINGULARITYENV_HOME`, which the runtime refuses (every server log
+  has `WARNING: Overriding HOME environment variable with SINGULARITYENV_HOME is not permitted`),
+  so whatever the engine and the driver write under `$HOME` directly was still shared between the
+  servers of a node. The launcher now uses `--home <dir>:/carla_home` after checking with a
+  throwaway container that the runtime honours it, and otherwise keeps the previous launch
+  (`CARLA_HOME_MODE=flag|bind` forces either). Not yet run on the cluster, so the results below
+  were all obtained with the shared `HOME`.
 
 **Result:** servers still crash but recover — 2-GPU smokes: interfuser 8/8, tcp 8/8, and the three
 new (camera-lighter) agents 4/4 each, with 0 GPUs parked and no queue-burn. **LAV** is the
@@ -1399,6 +1422,51 @@ states, no OOM traces. This retro-explains the earlier storage-maintenance suspi
 subsystem (Weka), even though that specific maintenance window didn't line up. Our-side mitigation:
 shard/stage the per-frame writes to cut Weka metadata pressure; the rest is admin-side (weka client
 isolation, `UnkillableStepProgram`).
+
+### Failure handling (2026-12-22)
+
+Changes to what happens after a job fails. They were made after a code review and are covered by
+unit tests and local reproductions only; none has run on the cluster.
+
+**Attempt outcome.** A failed attempt records a `failure_kind` (table in `README.md`). `timeout`,
+`simulator`, `no_result` and `killed` are requeued while the job has attempts left; before this,
+only timeouts were, so a simulator crash ended the job after the routes it had finished. A retry
+still starts the route file from its first route and archives the previous attempt's directory,
+so a retried job costs its full runtime again. An attempt that ended within `LAUNCH_FAIL_SEC`
+without driving a route is handed back without using an attempt, at most
+`JOB_MAX_LAUNCH_FAILURES` times.
+
+**Server after a simulator failure.** The check before each job only asks whether the server's
+port accepts a connection. A server that hangs without exiting can pass it, and each following job
+then waits out the client timeout. A `simulator` or `no_result` failure now writes a restart flag,
+and the worker replaces the server with `ensure --force` before the next job. `restart-gpu` and
+the stall watchdog use the same flag, which was previously dropped whenever the port still
+answered. This case was found by reading the code; it has not been observed in the run logs.
+
+**Stall watchdog.** It tracked progress per job directory: new data meant a file count above the
+highest count seen for that directory. A retry reuses the directory and starts it empty. When the
+same GPU ran the job again without the watchdog seeing the GPU idle in between, the retry's count
+stayed below the previous attempt's, and the retry was killed as stalled once `WATCHDOG_STALL` had
+passed without it catching up. The watchdog now resets when the attempt id changes.
+
+**Worker that cannot run jobs.** A worker whose jobs fail within seconds pauses with exponential
+back-off and stops after `FAST_FAIL_MAX_BACKOFFS` pauses (defaults in `README.md`). Without this,
+one broken worker took a job every few seconds and marked the queue failed while the other workers
+were still on their first jobs. When no worker is left on any node of an allocation and jobs are
+pending, the coordinator ends the run instead of idling to the time limit.
+
+**Storage failures.** An I/O error while writing sensor data no longer propagates out of the
+agent's `run_step` (where the leaderboard recorded it as `Agent crashed`). The agent counts it,
+keeps driving and writes `storage_errors.json` next to the data; the scheduler records the job as
+failed with `failure_kind` `storage` and does not retry it.
+
+**Agent memory.** The route indexer keeps every route's configuration for the whole route file,
+and each configuration kept its route's agent, so the models of all finished routes stayed
+allocated. The GPU memory trace of job 1562 (CILRS, `routes_town07_short.xml`, weather 15, 14
+routes, A100) shows the evaluator process growing by about 50 MiB per route. The agent now drops
+its pipeline and wrapped agent in `destroy()` and the evaluator clears the configuration's
+reference in `_cleanup()`. A test drives four routes through the evaluator's loop and finds no
+earlier agent alive when the next is built; the effect on GPU memory has not been measured.
 
 ### Cross-cutting: stale container bytecode silently ignored source edits
 

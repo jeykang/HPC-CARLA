@@ -36,6 +36,69 @@ simulator crash is classified as an infrastructure failure.
 shard recovery, effective seeds, geometry grouping and launcher errors. It also kills a worker
 process while its stand-in evaluator is active and checks recovery on either side of completion.
 
+## Scheduler, launcher and command-line checks (`tests/audit/`)
+
+Also tier 1: `pytest` runs them by default, and they need neither CARLA nor SLURM nor a GPU.
+Where a shell script is under test, the real script runs in a temporary project directory with
+stand-ins for the programs it calls.
+
+| File | What it runs | What it checks |
+|---|---|---|
+| `test_failure_handling.py` | the scheduler with a stand-in evaluator | how an attempt's exit and route records map to a `failure_kind`, which kinds are retried, attempts handed back unspent, restart requests after a simulator failure |
+| `test_worker_loop.py` | `persistent_carla_worker.sh` with a scripted scheduler | pausing and stopping after repeated fast failures, forced server replacement on a restart flag, the halt on a recorded lock overlap |
+| `test_coordinator.py` | `continuous_collection_persistent.sh` and `launch_metrics_daemon.sh` with stand-in workers | cleanup on exit and on signals, job markers, ending the run when no worker is left |
+| `test_watchdog.py` | `carla_watchdog.sh` with a recording `pkill` | a healthy retry is left alone, a stalled attempt is still recycled |
+| `test_server_pool.py` | `carla_server_manager.py` with a stand-in container runtime | device selection, the driver-library bind, the per-GPU `HOME` check and its fallback, forced restarts, stopping servers that have clients |
+| `test_cli_safety.py` | `continuous_cli.py` with real child processes and a stand-in `scancel`/`sbatch` | which campaign the tools address, what `stop` signals and cancels, `start` with filters on an existing queue |
+| `test_campaign_scope.py` | the scheduler, the harvest and the report tools | results of an earlier campaign in the same dataset directory are left out after a `reset` |
+| `test_storage_errors.py` | the agent wrapper and the scheduler | a failed sensor write does not end the drive and is recorded as a `storage` failure |
+| `test_model_release.py` | the agent wrapper and the evaluator's per-route loop with stand-ins for CARLA | a finished route's agent and model are no longer referenced |
+| `test_lock_overlap.py` | the scheduler lock with real processes, `tools/fs_lock_selftest.py` | two holders inside the lock are recorded and stop the run, contention on a working lock is not taken for an overlap, the self-test reports missing updates and stale reads |
+| `test_health_status.py` | `carla_health_manager.py` | workers that paused or stopped stay visible in the health table |
+
+Of the 173 tests added with these files (and to `test_pipeline_engine.py` and
+`test_config_schema.py`), 147 fail on the code as it was before the fixes, 7 cannot be collected
+there because they import a function that did not exist, and 19 pass on both: those check
+behaviour that was meant to stay the same.
+
+**Python versions.** The whole suite was run with Python 3.13. Many files in `tests/audit/`
+use parenthesised `with` blocks, which Python 3.8 does not support (those tests fail there with
+`AttributeError: __enter__`), so run the suite with a newer Python than the one the code itself
+needs. The code that runs inside the container (`consolidated_agent.py`, `pipeline_engine.py`,
+`sensor_stager.py`, `leaderboard_evaluator.py`) has to work on the container's Python 3.7: the
+tests that exercise it (`test_pipeline_engine.py`, `test_sensor_stager.py`,
+`test_config_schema.py`, `audit/test_model_release.py` and the agent half of
+`audit/test_storage_errors.py`) were also run with Python 3.7.12 and pass there.
+
+### What the tests cannot show
+
+The stand-ins behave the way the code expects the real programs to behave. Whether the real
+ones do is only settled on a cluster:
+
+- **Per-GPU `HOME`.** Whether the site's container runtime permits `--home <dir>:/carla_home`.
+  The launcher checks this itself before launching a server and falls back if not, so a refusal
+  costs nothing new, but the servers then still share the host home. Check without a GPU:
+  `singularity exec --home /tmp:/carla_home "$CARLA_SIF" sh -c 'echo $HOME'` should print
+  `/carla_home`.
+- **Model memory.** That GPU memory really stops growing from route to route. The tests show
+  that the Python objects are released; what the CUDA allocator and the driver then return is
+  only visible in a GPU memory trace of a multi-route job.
+- **Locks across nodes.** That `flock` on the state directory's filesystem is exclusive between
+  nodes, and that a file replaced on one node is what another node reads next. Run
+  `tools/fs_lock_selftest.py` on two nodes (see `examples/CLUSTER_SETUP.md`).
+- **Replacing a hung server.** `ensure --force` is tested against a stand-in. Whether a server
+  that is really hung can be killed is a separate matter: a process in uninterruptible I/O wait
+  cannot, and that case still ends with the GPU parked.
+- **Ending an allocation.** That SLURM ends a multi-node job step the way the coordinator
+  expects when every node's coordinator exits after its workers stopped.
+- **`scancel` output.** `stop` treats a job as already over when `scancel` reports an invalid or
+  completed job id. The wording was not checked against the cluster's Slurm version; with a
+  different wording `stop` reports an error for such a job and still cancels the others.
+- **Node-local storage note.** The agent writes a second copy of its storage-error note to the
+  sensor staging root (`/dev/shm` by default) in case the copy next to the data cannot be
+  written either. The scheduler reads it on the host, which only works if the container and the
+  host see the same directory there.
+
 ## Tier 2 — heavy, in-container (`heavy` marker, excluded by default)
 
 Each agent's YAML goes through setup and at least one full inference tick with synthetic

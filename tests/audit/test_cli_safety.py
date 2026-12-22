@@ -158,8 +158,10 @@ def test_coordinator_on_another_host_is_reported_not_signalled(cli, capsys):
 
 def test_record_of_a_coordinator_that_is_gone_is_cleared(cli):
     process = coordinator(cli)
-    record(cli, process)
-    reap(process)
+    try:
+        record(cli, process)
+    finally:
+        reap(process)
     with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
         assert cli.stop()
     expect(records(cli), [], "coordinator records")

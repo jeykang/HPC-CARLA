@@ -49,14 +49,20 @@ section for your cluster:
 roach`, `all`) — that's the A100 baseline, and equal inputs are what make the
 comparison fair.
 
-> **GPU driver:** the CARLA *server* launch auto-detects
-> `libnvidia-gpucomp.so.<version>` for whatever driver your nodes run
-> (`carla_server_manager._find_gpucomp`). The *evaluator* launch is assembled on the
-> login node, which cannot see the compute nodes' driver, so it binds a fixed path
-> (default: our nodes' `/usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.575.57.08`).
-> If your compute nodes have a different driver version or library directory, export
-> `HPC_CARLA_GPUCOMP_LIB=/path/on/compute/node/libnvidia-gpucomp.so.<version>` before
-> `run_cluster.sh` (or `HPC_CARLA_GPUCOMP_LIB=""` to skip that bind).
+> **GPU driver:** both the CARLA *server* launch and the *evaluator* launch look up
+> `libnvidia-gpucomp.so.<version>` on the compute node that starts the container
+> (`hpc_metrics.find_gpucomp`: the `ldconfig` cache first, then a few known
+> directories), so nodes with different driver versions need no configuration. For the
+> evaluator launch, `HPC_CARLA_GPUCOMP_LIB=/path/on/compute/node/libnvidia-gpucomp.so.<version>`
+> exported before `run_cluster.sh` names the file instead; a path that a node does not
+> have is ignored there in favour of the lookup, and `HPC_CARLA_GPUCOMP_LIB=""` skips the
+> bind. The server launch always uses the lookup. (Until 2026-12-22 the evaluator launch
+> bound one fixed path, our nodes' driver 575.57.08.)
+>
+> **GPU numbering:** workers number a node's GPUs `0..N-1` and map that ordinal through the
+> `CUDA_VISIBLE_DEVICES` list the scheduler gives the job, so a job that is handed
+> devices `4,5,6,7` of a shared node uses those. Without such a list the ordinal is the
+> device index, as before.
 >
 > **`--gres` vs `--gpus-per-node`:** the CLI emits `--gpus-per-node=N`. If your SLURM
 > only accepts `--gres=gpu:N`, add it via `--slurm-extra` in `_slurm_args`, or use the
@@ -65,6 +71,35 @@ comparison fair.
 ---
 
 ## 3. Setup check, then smoke, then run
+
+**First, check the shared filesystem (no GPU needed).** Every node of a run updates one job
+queue under a file lock in `collection_state/`. That is only safe if the filesystem makes
+`flock` exclusive between nodes and shows a node the file another node has just replaced.
+This is a property of the filesystem and its mount options, so measure it once per cluster,
+on the filesystem that will hold `collection_state/`, from at least two nodes:
+
+```bash
+srun -N2 --ntasks-per-node=4 python3 tools/fs_lock_selftest.py /path/on/that/filesystem/fs_selftest 500
+```
+
+```bash
+python3 tools/fs_lock_selftest.py /path/on/that/filesystem/fs_selftest --verify 8 500
+```
+
+The directory must be new or empty (not `collection_state/` itself). Each of the 8 tasks
+prints one line; the filesystem is fine when `flock_overlaps`, `stale_reads`,
+`read_errors` and `ledger_went_back` are 0 on every line and `--verify` prints `PASS`.
+`--verify` takes the number of tasks and the rounds per task. If the check fails, do not
+run on more than one node with that filesystem: queue updates can be lost and jobs can run
+twice. A single-node run takes the same lock between processes of one node, which the
+check also covers when run with `-N1`.
+
+The scheduler also watches for this during a run. If a lock holder finds that another
+process held the lock at the same time, it writes `collection_state/lock_violation.json`,
+the workers take no more jobs and the coordinators exit; `status` shows a warning and
+`start` refuses. After checking the filesystem, remove that file to run again. Jobs that
+were running are put back in the queue by the next `start`, as after any interrupted
+allocation.
 
 ```bash
 ./examples/run_cluster.sh setup    # verifies SIF + SLURM + singularity, fetches weights, validates configs
@@ -91,6 +126,13 @@ with
 Finished jobs stay finished, and jobs that were cut off mid-run are put back in the
 queue. Do **not** use `run` for this: `run` builds a fresh queue, so every job would be
 scheduled again.
+
+**If a run ends early.** A worker whose jobs fail within seconds (a container that does
+not start, a GPU that cannot be used) pauses and, after about 45 minutes of that, stops.
+Once no worker is left on any node while jobs are still pending, the coordinator ends the
+allocation and leaves the queue as it is. The reason is in `logs/worker_<node>_gpu<N>.log`,
+and `python3 continuous_cli.py status` shows those GPUs as `degraded` or `failed`. Fix the
+cause, then `resume`.
 
 ---
 
