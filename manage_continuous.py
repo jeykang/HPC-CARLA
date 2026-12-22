@@ -128,7 +128,7 @@ class ContinuousManager:
         intruder = None
         with open(self.lock_file, 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            _settle_after_lock()
+            _settle_after_lock(self.state_dir)
             token = self._sign_lock()
             try:
                 if self.journal.exists():
@@ -1895,7 +1895,34 @@ def _atomic_write_json(path, obj) -> None:
             pass
         raise
 
-def _settle_after_lock() -> None:
+def _settle_setting(state_dir=None):
+    """(seconds, where from) of the pause after taking the scheduler lock; (0.0, None) = no pause.
+
+    STATE_FS_SETTLE_SEC decides when it holds a number: 0 or less turns the
+    pause off, also one that is stored. Otherwise the value that
+    tools/fs_preflight.py stored in <state>/fs_settle.json applies, after it
+    measured stale reads between the nodes of a job. The file is read every
+    time, so a pause stored while a job is running is in force for that job's
+    next update of the queue.
+    """
+    setting = (os.environ.get('STATE_FS_SETTLE_SEC') or '').strip()
+    if setting:
+        try:
+            seconds = float(setting)
+            return (seconds, 'STATE_FS_SETTLE_SEC') if seconds > 0 else (0.0, None)
+        except ValueError:
+            pass                      # not a number: as if it were not set
+    if state_dir is None:
+        return 0.0, None
+    stored = Path(state_dir) / 'fs_settle.json'
+    try:
+        seconds = float(json.loads(stored.read_text())['settle_sec'])
+    except (OSError, ValueError, TypeError, KeyError):
+        return 0.0, None
+    return (seconds, str(stored)) if seconds > 0 else (0.0, None)
+
+
+def _settle_after_lock(state_dir=None) -> None:
     """Optional pause between taking the scheduler lock and reading the state files.
 
     The queue is replaced by rename and read by name. A shared filesystem whose
@@ -1903,20 +1930,55 @@ def _settle_after_lock() -> None:
     as not strongly consistent between clients, refreshed after
     dentry_max_age_positive, 1000 ms by default) can let a node that takes the
     lock right after another node's update still open the file as it was
-    before it, and write a queue built from that. STATE_FS_SETTLE_SEC (seconds;
-    default 0 = off) makes every lock holder wait that long before it reads
-    anything, so that whatever this node cached before the lock was taken is
-    past its refresh time. Meant for filesystems on which
-    tools/fs_lock_selftest.py reports stale_reads, with a value above the
-    longest_stale_ms it reports; that tool takes FS_SELFTEST_SETTLE_SEC to
-    check the same pause.
+    before it, and write a queue built from that. The pause makes every lock
+    holder wait before it reads anything, so that whatever this node cached
+    before the lock was taken is past its refresh time. It is off unless
+    stale reads were measured (see _settle_setting), by the check that
+    multi-node jobs run at their start or by hand with
+    tools/fs_lock_selftest.py, which takes FS_SELFTEST_SETTLE_SEC to try the
+    same pause.
     """
-    try:
-        pause = float(os.environ.get('STATE_FS_SETTLE_SEC') or 0)
-    except ValueError:
-        return
+    pause = _settle_setting(state_dir)[0]
     if pause > 0:
         time.sleep(min(pause, 30.0))   # seconds; the cap catches a value meant as milliseconds
+
+
+def _filesystem_notes(state_dir):
+    """What `status` says about the shared filesystem: what the check at the
+    start of the last multi-node job found (tools/fs_preflight.py) and the
+    pause in force after taking the scheduler lock."""
+    notes = []
+    record = Path(state_dir) / 'fs_check.json'
+    try:
+        check = json.loads(record.read_text())
+    except (OSError, ValueError):
+        check = None
+    if isinstance(check, dict) and check.get('verdict') in ('clean', 'inconclusive', 'broken', 'stale'):
+        origin = (f"The shared-filesystem check of {check.get('checked_at', 'an earlier job')} "
+                  f"(SLURM job {check.get('slurm_job', '?')}, {check.get('nodes', '?')} nodes)")
+        reasons = "; ".join(str(reason) for reason in check.get('reasons') or [])
+        if check['verdict'] == 'clean':
+            notes.append(f"\n{origin} found the lock exclusive and no stale read.")
+        elif check['verdict'] == 'inconclusive':
+            notes.append(f"\n{origin} was inconclusive ({reasons or 'no reason on record'}): whether the "
+                         f"filesystem keeps the nodes apart is not known.")
+        elif check['verdict'] == 'broken':
+            notes.append(f"\nWARNING: {origin} found that the filesystem under {state_dir} does not keep "
+                         f"the nodes apart: {reasons}. Queue updates can be lost. See {record}.")
+        else:
+            with_pause = check.get('run_with_pause')
+            if _settle_setting(state_dir)[0] <= 0:
+                risk = " No pause is in force after taking the scheduler lock, so queue updates can be lost."
+            elif not (isinstance(with_pause, dict) and with_pause.get('verdict') == 'clean'):
+                risk = f" The pause was not shown to be enough, so queue updates can be lost. See {record}."
+            else:
+                risk = ""
+            notes.append(("\nWARNING: " if risk else "\n") + f"{origin} found that a node can read the "
+                         f"queue as it was before another node's update: {reasons}.{risk}")
+    pause, origin = _settle_setting(state_dir)
+    if pause > 0:
+        notes.append(f"Pause after taking the scheduler lock: {min(pause, 30.0):g} s ({origin}).")
+    return notes
 
 
 def _flush_to_storage(f) -> None:
@@ -2008,6 +2070,8 @@ def main():
             print("="*40)
         else:
             print("No active collection found")
+        for line in _filesystem_notes(manager.state_dir):
+            print(line)
         if manager.lock_violation_file.exists():
             print(f"\nWARNING: the scheduler is halted. {manager.lock_violation_file} records that "
                   f"file locks in {manager.state_dir} were not exclusive between the processes "

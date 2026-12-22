@@ -181,7 +181,10 @@ and the login node mounts `/scratch` with `dentry_max_age_positive=1000`. Whethe
 on another client can stay hidden for that long has not been established here.
 `tools/fs_lock_selftest.py` measures both from several nodes without a GPU
 (`examples/CLUSTER_SETUP.md` §3); if it reports stale reads, `STATE_FS_SETTLE_SEC` makes every
-lock holder wait before it reads the queue. As a check during a run, each lock holder writes its
+lock holder wait before it reads the queue. A multi-node job now makes that measurement on its
+own nodes before it starts any worker (`tools/fs_preflight.py`) and stores such a pause itself
+when it finds stale reads; this has not yet run on the cluster, so the question above is open
+until the first multi-node job reports. As a check during a run, each lock holder writes its
 identity to `.scheduler.owner` and reads it back before releasing; a different identity there
 means two processes were inside the lock at once. The holder then writes `lock_violation.json`,
 after which workers take no more jobs, the coordinators stop and `start` refuses until the file

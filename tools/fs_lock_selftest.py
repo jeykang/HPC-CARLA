@@ -26,12 +26,15 @@ Any two hosts that mount the filesystem will do (a login node and one other,
 for example): start the same number of tasks on each at the same moment, with
 enough rounds that they overlap for most of the run, and give --verify the
 total number of tasks. Standard library only, Python 3.6+.
+A multi-node job runs this on its own nodes before it starts any worker and
+acts on the result (tools/fs_preflight.py).
 Set FS_SELFTEST_NO_LOCK=1 to skip flock (negative control: must FAIL).
 
 If stale_reads is not 0, a node can read the queue as it was before another
 node's update. longest_stale_ms says for how long (3000 means the file had
 still not caught up after 3 s; only the first 20 stale reads of a task are
-timed, because the task holds the lock while it waits). FS_SELFTEST_SETTLE_SEC=<s>
+timed, or FS_SELFTEST_TIMED of them, because the task holds the lock while it
+waits). FS_SELFTEST_SETTLE_SEC=<s>
 makes every task wait that many seconds after taking the lock, which is what
 STATE_FS_SETTLE_SEC does in the scheduler: run again with a value above
 longest_stale_ms (and fewer rounds, since every round now takes that long) to
@@ -74,15 +77,22 @@ def read_counter(path):
 
 
 def worker(d, rounds):
-    host = socket.gethostname()
+    # FS_SELFTEST_HOST: report under this name (tests stand several hosts up on one).
+    host = os.environ.get("FS_SELFTEST_HOST") or socket.gethostname()
     who = "%s:%d" % (host, os.getpid())
     lock_path, counter = os.path.join(d, "lock"), os.path.join(d, "counter.json")
     ledger = os.open(os.path.join(d, "ledger"), os.O_RDWR | os.O_CREAT, 0o644)
     use_lock = os.environ.get("FS_SELFTEST_NO_LOCK") != "1"
     settle = float(os.environ.get("FS_SELFTEST_SETTLE_SEC") or 0)
+    timed = int(os.environ.get("FS_SELFTEST_TIMED") or TIMED_STALE_READS)
+    # FS_SELFTEST_MAX_SEC: start no new round after that many seconds and report
+    # the rounds made (tools/fs_preflight.py, which has a job waiting behind it).
+    budget, started, made = float(os.environ.get("FS_SELFTEST_MAX_SEC") or 0), time.time(), 0
     overlap = stale = errors = ledger_back = other_host = 0
     longest_ms, last_seen, first_error = 0.0, 0, None
     for _ in range(rounds):
+        if budget > 0 and time.time() - started >= budget:
+            break
         with open(lock_path, "w") as lk:
             if use_lock:
                 fcntl.flock(lk, fcntl.LOCK_EX)
@@ -102,7 +112,7 @@ def worker(d, rounds):
                 first_error = first_error or err
             if seen != gen:               # replaced file not visible under the lock
                 stale += 1
-                if stale <= TIMED_STALE_READS:
+                if stale <= timed:
                     t0 = time.time()
                     while time.time() - t0 < STALE_WAIT_SEC:
                         time.sleep(0.05)
@@ -118,14 +128,18 @@ def worker(d, rounds):
             os.replace(tmp, counter)
             write_ledger(ledger, gen + 1, 0, who)
             last_seen = gen + 1
+            made += 1
             if use_lock:
                 fcntl.flock(lk, fcntl.LOCK_UN)
         time.sleep(random.uniform(0.0, 0.03))
     os.close(ledger)
-    print("%-28s rounds=%d flock_overlaps=%d stale_reads=%d longest_stale_ms=%.0f "
-          "read_errors=%d%s ledger_went_back=%d other_host_handoffs=%d"
-          % (who, rounds, overlap, stale, longest_ms, errors,
-             "(%s)" % first_error if first_error else "", ledger_back, other_host), flush=True)
+    # One write for the line and its end: with unbuffered output (PYTHONUNBUFFERED)
+    # print() makes two, and the lines of tasks that share a pipe run together.
+    sys.stdout.write("%-28s rounds=%d flock_overlaps=%d stale_reads=%d longest_stale_ms=%.0f "
+                     "read_errors=%d%s ledger_went_back=%d other_host_handoffs=%d\n"
+                     % (who, made, overlap, stale, longest_ms, errors,
+                        "(%s)" % first_error if first_error else "", ledger_back, other_host))
+    sys.stdout.flush()
     return 0
 
 

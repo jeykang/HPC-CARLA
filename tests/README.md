@@ -54,12 +54,14 @@ stand-ins for the programs it calls.
 | `test_storage_errors.py` | the agent wrapper and the scheduler | a failed sensor write does not end the drive and is recorded as a `storage` failure |
 | `test_model_release.py` | the agent wrapper and the evaluator's per-route loop with stand-ins for CARLA | a finished route's agent and model are no longer referenced |
 | `test_lock_overlap.py` | the scheduler lock with real processes, `tools/fs_lock_selftest.py` | two holders inside the lock are recorded and stop the run, contention on a working lock is not taken for an overlap, state writes on a filesystem without `fsync`, the optional pause after taking the lock, the self-test reports missing updates, stale reads and whether the lock passed between hosts |
+| `test_fs_preflight.py` | `tools/fs_preflight.py` with a stand-in `srun` that starts every node's tasks on this host, the scheduler, a generated job script | the check a multi-node job makes of the shared filesystem before it starts: what it concludes from a measurement (clean, stale reads, a lock that does not exclude, nothing), the pause it stores for stale reads and tries in a second run, that only one exit status of a strict check stops a job and no fault of the check does, that the scheduler takes the stored pause and `status` reports it |
 | `test_health_status.py` | `carla_health_manager.py` | workers that paused or stopped stay visible in the health table |
 
-Of the 202 tests added with these files (and to `test_pipeline_engine.py` and
-`test_config_schema.py`), 169 fail on the code as it was before the fixes, 7 cannot be collected
-there because they import a function that did not exist, and 26 pass on both: those check
-behaviour that was meant to stay the same.
+Of the 345 tests added with these files (and to `test_pipeline_engine.py` and
+`test_config_schema.py`), 298 fail on the code as it was before the fixes, 7 cannot be collected
+there because they import a function that did not exist, and 40 pass on both: those check
+behaviour that was meant to stay the same, or something the earlier code could not get wrong
+(a job script without a filesystem check is not stopped by one).
 
 **Python versions.** The whole suite was run with Python 3.13. Many files in `tests/audit/`
 use parenthesised `with` blocks, which Python 3.8 does not support (those tests fail there with
@@ -89,6 +91,12 @@ ones do is only settled on a cluster:
   `tools/fs_lock_selftest.py` on two nodes (see `examples/CLUSTER_SETUP.md`). The same holds
   for `STATE_FS_SETTLE_SEC`: the tests show that the pause is taken, not that it is long enough
   for a given filesystem, which the self-test measures with `FS_SELFTEST_SETTLE_SEC`.
+- **The check at the start of a multi-node job.** `tools/fs_preflight.py` has only run against
+  a stand-in for `srun` that starts every node's tasks on one host, where the lock works and
+  no read is stale; the other verdicts are tested on prepared measurements. What it reports
+  from real nodes, whether the tasks' reports come back intact through the real `srun`, and
+  how `srun` ends a step that is stopped after a time-out are only seen in the first
+  multi-node job: read the `[fs-check]` lines at the top of its output file.
 - **Replacing a hung server.** `ensure --force` is tested against a stand-in. Whether a server
   that is really hung can be killed is a separate matter: a process in uninterruptible I/O wait
   cannot, and that case still ends with the GPU parked.

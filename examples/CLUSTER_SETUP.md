@@ -107,6 +107,49 @@ same number of tasks on each, and give `--verify` the total number of tasks:
 for i in 1 2 3 4; do python3 tools/fs_lock_selftest.py /path/on/that/filesystem/fs_selftest 500 & done; wait
 ```
 
+**A multi-node job also makes this check itself**, before it starts any worker, so a cluster
+on which two hosts cannot be had for a test is still checked on its first multi-node run. The
+job script that `start` generates runs [`tools/fs_preflight.py`](../tools/fs_preflight.py). It
+starts the self-test on every node of the allocation (one `srun` step shaped like the one that
+starts the coordinators) in a scratch directory inside `collection_state/`, which it removes
+afterwards, and prints lines beginning with `[fs-check]` into the job's output file. Two tasks
+on every node take the lock up to 100 times each and start no new round after half a minute;
+timing stale reads, if there are any, can add up to about a minute.
+
+| What it finds | What happens |
+|---|---|
+| The lock was never held twice and every lock holder read the file the one before it had put in place | Nothing changes. |
+| A node read a replaced file as it was before another node's update | It chooses a pause (half as long again as the longest stale read and as the mount's `dentry_max_age_positive`, between 1 and 10 s), runs the self-test again with that pause (about a minute, on at most four nodes) and stores it in `collection_state/fs_settle.json`. From then on every scheduler process waits that long each time it takes the lock, on every node and for commands on the login node. The job goes on. |
+| The lock was held by two tasks at once, or updates were lost | A warning in capitals. The job goes on, and the scheduler halts itself as described below if it sees two holders of its own lock. |
+| The check could not run or did not finish, a task did not report, or the lock hardly passed between the nodes | Nothing changes, and the output says why. |
+
+The result is kept in `collection_state/fs_check.json`, and `status` says what the last check
+found and which pause is in force. The settings are read where `start` is typed:
+
+- `FS_PREFLIGHT=off` skips the check.
+- `FS_PREFLIGHT=strict` stops the job before any worker starts (exit status 78) when the lock
+  failed, when the second run still showed stale reads with the pause, or when the pause could
+  not be stored. Without it the check never stops a job, also not when the check itself fails.
+- `STATE_FS_SETTLE_SEC`, when set, takes precedence over the stored pause (`0` turns it off).
+  To drop a stored pause, delete `fs_settle.json`: a later clean check keeps it.
+
+A single-node job has nothing to compare and skips the check. With a pause of 1.5 s in force a
+job spends about 3 s more in the scheduler. At the end of a campaign, when most workers are
+idle, their polls queue up for the lock, and a job that finishes then waits for its turn
+(about the length of the pause for each idle worker) before it is recorded.
+
+The check can also be run by hand inside any allocation of two or more nodes. With `--no-lock`
+it is a negative control: the tasks skip the lock, the result must be the warning, and nothing
+is stored.
+
+```bash
+python3 tools/fs_preflight.py --state-dir collection_state --nodes 2
+```
+
+**This check has not run on a cluster.** Its tests use a stand-in for `srun` that starts every
+node's tasks on one host. After the first multi-node job, read the `[fs-check]` lines at the
+top of the job's output file.
+
 **If `stale_reads` is not 0**, a node that takes the lock right after another node's update
 can still open the queue as it was before that update. `longest_stale_ms` says how long
 the old file stayed visible. This is the case to expect trouble from on WekaFS: its
@@ -118,7 +161,9 @@ performance ([mount modes](https://docs.weka.io/weka-system-overview/weka-client
 [mount options](https://docs.weka.io/weka-filesystems-and-object-stores/mounting-filesystems)).
 Without a change of mount options, the scheduler can wait out the cache instead: with
 `STATE_FS_SETTLE_SEC=<seconds>` in the environment of `start`, every lock holder pauses
-that long before it reads the queue. Check the value first with the self-test, which takes
+that long before it reads the queue. A multi-node job that measures stale reads at its start
+chooses and stores such a pause by itself (above). To do it by hand, check the value first
+with the self-test, which takes
 the same pause as `FS_SELFTEST_SETTLE_SEC`. Use a value above `longest_stale_ms` and fewer
 rounds, since each round then takes that long (8 tasks x 25 rounds at 1.5 s is about five
 minutes):

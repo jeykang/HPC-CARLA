@@ -344,8 +344,9 @@ class ContinuousCLI:
             'FAST_FAIL_MAX_BACKOFFS', 'CARLA_HOME_MODE', 'CARLA_HOME_CHECK_TIMEOUT_SEC',
             'COORDINATOR_POLL_SEC', 'KEEP_CARLA_SERVERS',
             # Pause after taking the scheduler lock, for filesystems whose
-            # clients see a replaced file late (see tools/fs_lock_selftest.py).
-            'STATE_FS_SETTLE_SEC',
+            # clients see a replaced file late (see tools/fs_lock_selftest.py),
+            # and the check that measures it at the start of a multi-node job.
+            'STATE_FS_SETTLE_SEC', 'FS_PREFLIGHT',
         ]
         _fwd = [f"export {k}={shlex.quote(os.environ[k])}" for k in _passthrough if os.environ.get(k)]
         # An empty value is meaningful for this one ("do not bind the library").
@@ -407,6 +408,27 @@ class ContinuousCLI:
         # If multi-node, launch one coordinator per node via srun; else inline
         if num_nodes > 1 or (slurm_config.nodes and '-' in str(slurm_config.nodes)):
             script_parts.extend([
+                '# The nodes share the state directory. Before any worker starts, measure',
+                '# from all of them whether its filesystem keeps them apart: a lock held on',
+                '# one node must exclude the others, and a file replaced on one node must be',
+                '# what the next lock holder reads (tools/fs_preflight.py). A fault in the',
+                '# check never stops the job; only FS_PREFLIGHT=strict lets a failed check',
+                '# stop it. FS_PREFLIGHT=off skips the check.',
+                'fs_mode=$(printf "%s" "${FS_PREFLIGHT:-on}" | tr "[:upper:]" "[:lower:]")',
+                'case "$fs_mode" in',
+                '  off|no|false|0) echo "Shared-filesystem check skipped (FS_PREFLIGHT=$FS_PREFLIGHT)." ;;',
+                '  *)',
+                '    fs_check=0',
+                '    python3 "$PROJECT_ROOT/tools/fs_preflight.py" --state-dir "$STATE_DIR" \\',
+                '        --nodes "$NUM_NODES" --mode "$fs_mode" || fs_check=$?',
+                '    if [ "$fs_check" -eq 78 ]; then',
+                '        echo "FS_PREFLIGHT=strict and the shared-filesystem check failed: not starting the coordinators."',
+                '        rm -f "$STATE_DIR/slurm_jobs/${SLURM_JOB_ID:-none}.submitted"',
+                '        exit 78',
+                '    fi',
+                '    ;;',
+                'esac',
+                '',
                 f"export COORDINATOR_SCRIPT={shlex.quote(str(self.coordinator_script))}",
                 'echo "Launching per-node coordinators with srun..."',
                 'srun --nodes=$NUM_NODES --ntasks-per-node=1 bash -c \'',

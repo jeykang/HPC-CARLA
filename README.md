@@ -427,7 +427,13 @@ listed in [`tests/README.md`](tests/README.md#what-the-tests-cannot-show).
   stop. `start` refuses while that file exists. The self-test also reports whether a node can
   still read the queue as it was before another node replaced it (`stale_reads`). For a
   filesystem where it can, `STATE_FS_SETTLE_SEC=<seconds>` makes every lock holder wait that
-  long before it reads the queue (off by default).
+  long before it reads the queue (off by default). A multi-node job runs the same measurement
+  on its own nodes before it starts any worker
+  ([`tools/fs_preflight.py`](tools/fs_preflight.py), `[fs-check]` lines in the job output): if
+  it finds stale reads it stores a pause in `collection_state/fs_settle.json`, which every
+  scheduler process then takes; if it finds the lock failing it warns and goes on, or stops the
+  job with `FS_PREFLIGHT=strict`; `FS_PREFLIGHT=off` skips it. This check has only run against a
+  stand-in for `srun`.
 
 ---
 
