@@ -154,6 +154,83 @@ def test_error_in_the_critical_section_is_not_masked(manager):
     expect(manager.lock_violation_file.exists(), False, "overlap recorded")
 
 
+# ------------------------------------------------ flushing the state files
+
+
+def test_state_write_survives_a_filesystem_without_fsync(tmp_path, monkeypatch):
+    import errno
+
+    import manage_continuous
+
+    target = tmp_path / "job_queue.json"
+
+    def no_fsync(fd):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(manage_continuous.os, "fsync", no_fsync)
+    manage_continuous._atomic_write_json(target, {"jobs": [1, 2, 3]})
+    expect(json.loads(target.read_text()), {"jobs": [1, 2, 3]}, "file written without fsync")
+
+
+@pytest.mark.parametrize("code", ["EIO", "ENOSPC"])
+def test_failed_flush_never_replaces_the_state_file(tmp_path, monkeypatch, code):
+    import errno
+
+    import manage_continuous
+
+    target = tmp_path / "job_queue.json"
+    manage_continuous._atomic_write_json(target, {"jobs": ["as it was"]})
+
+    def failing(fd):
+        raise OSError(getattr(errno, code), code)
+
+    monkeypatch.setattr(manage_continuous.os, "fsync", failing)
+    with pytest.raises(OSError):
+        manage_continuous._atomic_write_json(target, {"jobs": []})
+    expect(json.loads(target.read_text()), {"jobs": ["as it was"]}, f"file after a flush that failed with {code}")
+    expect(sorted(p.name for p in tmp_path.iterdir()), ["job_queue.json"], "files left behind")
+
+
+# A client can resolve a replaced file's name from its cache for a while (see
+# _settle_after_lock). The pause is off unless asked for.
+@pytest.mark.parametrize(
+    "setting,expected",
+    [(None, []), ("", []), ("0", []), ("soon", []), ("-1", []), ("1.5", [1.5]), ("1500", [30.0])],
+    ids=["unset", "empty", "zero", "not-a-number", "negative", "seconds", "capped"],
+)
+def test_pause_after_taking_the_lock_is_opt_in(manager, monkeypatch, setting, expected):
+    import manage_continuous
+
+    if setting is not None:
+        monkeypatch.setenv("STATE_FS_SETTLE_SEC", setting)
+    order = []
+    monkeypatch.setattr(manage_continuous.time, "sleep", lambda seconds: order.append(seconds))
+    manager._with_lock(lambda: order.append("critical section"))
+    expect(order, expected + ["critical section"], f"pauses before the critical section with {setting!r}")
+
+
+def test_selftest_applies_the_same_pause(tmp_path):
+    started = time.monotonic()
+    report = selftest(tmp_path / "selftest", 3, FS_SELFTEST_SETTLE_SEC="0.3")
+    expect(report.returncode, 0, f"exit status ({report.stderr})")
+    expect(time.monotonic() - started >= 0.9, True, "three rounds took at least three pauses")
+
+
+def test_lock_check_runs_without_fsync(manager, monkeypatch):
+    import errno
+
+    import manage_continuous
+
+    def no_fsync(fd):
+        raise OSError(errno.ENOSYS, "Function not implemented")
+
+    monkeypatch.setattr(manage_continuous.os, "fsync", no_fsync)
+    seen = []
+    manager._with_lock(lambda: seen.append(manager.lock_owner_file.read_text()))
+    assert seen and seen[0].startswith(f"{manager.node_name}:{os.getpid()}:"), seen
+    expect(manager.lock_violation_file.exists(), False, "overlap recorded")
+
+
 # ----------------------------------------------------------- run is stopped
 
 
@@ -221,12 +298,63 @@ def test_selftest_fails_when_updates_are_missing(tmp_path):
     assert "FAIL (lost updates: 5)" in verdict.stdout, verdict.stdout
 
 
+def test_selftest_says_when_the_directory_was_not_empty(tmp_path):
+    scratch = tmp_path / "selftest"
+    assert selftest(scratch, 5).returncode == 0
+    assert selftest(scratch, 5).returncode == 0              # a second run into the same directory
+    verdict = selftest(scratch, "--verify", 1, 5)
+    expect(verdict.returncode, 1, "exit status of the verdict")
+    assert "was the directory empty before the run?" in verdict.stdout, verdict.stdout
+
+
+# A run in which the lock never passes from one host to another says nothing
+# about locks between hosts, whatever else it reports.
+def test_selftest_counts_handoffs_from_another_host(tmp_path):
+    scratch = tmp_path / "selftest"
+    expect(fields(selftest(scratch, 4).stdout)["other_host_handoffs"], "0", "handoffs within one host")
+    (scratch / "ledger").write_bytes(b"000000000004 0 other-node:1".ljust(95) + b"\n")   # last holder elsewhere
+    seen = fields(selftest(scratch, 4).stdout)
+    expect(seen["other_host_handoffs"], "1", f"handoffs after another host held the lock ({seen})")
+    expect((seen["flock_overlaps"], seen["stale_reads"]), ("0", "0"), "problems reported")
+
+
 def test_selftest_reports_a_holder_already_inside(tmp_path):
     scratch = tmp_path / "selftest"
     scratch.mkdir()
     (scratch / "ledger").write_bytes(b"000000000000 1 other-node:1".ljust(95) + b"\n")   # busy: someone is inside
     report = selftest(scratch, 1)
     expect(fields(report.stdout)["flock_overlaps"], "1", f"overlaps reported ({report.stdout})")
+
+
+# A task holds the lock while it follows a stale read, so on a filesystem where
+# every handoff is stale an unbounded wait would turn minutes into hours.
+def test_selftest_times_only_the_first_stale_reads(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    import types
+
+    spec = importlib.util.spec_from_file_location("fs_lock_selftest_under_test", str(SELFTEST))
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+
+    clock, lookups = [0], []
+    monkeypatch.setattr(tool, "time", types.SimpleNamespace(
+        time=lambda: clock[0] / 1000,
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + int(round(seconds * 1000))),
+    ))
+
+    def never_current(path):
+        lookups.append(path)
+        return -1, None
+
+    monkeypatch.setattr(tool, "read_counter", never_current)
+    monkeypatch.setattr(tool, "TIMED_STALE_READS", 2)
+    monkeypatch.setattr(tool, "STALE_WAIT_SEC", 0.2)
+    scratch = tmp_path / "selftest"
+    scratch.mkdir()
+    expect(tool.worker(str(scratch), 6), 0, "exit status of the task")
+    seen = fields(capsys.readouterr().out)
+    expect((seen["rounds"], seen["stale_reads"], seen["longest_stale_ms"]), ("6", "6", "200"), "what the task reported")
+    expect(len(lookups), 6 + 2 * 4, "lookups: one a round, and four more while each of the first two was followed")
 
 
 def test_selftest_reports_a_replaced_file_it_cannot_see(tmp_path):

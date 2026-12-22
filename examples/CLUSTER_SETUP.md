@@ -62,7 +62,9 @@ comparison fair.
 > **GPU numbering:** workers number a node's GPUs `0..N-1` and map that ordinal through the
 > `CUDA_VISIBLE_DEVICES` list the scheduler gives the job, so a job that is handed
 > devices `4,5,6,7` of a shared node uses those. Without such a list the ordinal is the
-> device index, as before.
+> device index, as before. A list that names fewer devices than the node runs workers on
+> (a `CUDA_VISIBLE_DEVICES=0` carried over from a login shell, for example) is ignored in
+> the same way, and the worker log says so.
 >
 > **`--gres` vs `--gpus-per-node`:** the CLI emits `--gpus-per-node=N`. If your SLURM
 > only accepts `--gres=gpu:N`, add it via `--slurm-extra` in `_slurm_args`, or use the
@@ -89,10 +91,48 @@ python3 tools/fs_lock_selftest.py /path/on/that/filesystem/fs_selftest --verify 
 The directory must be new or empty (not `collection_state/` itself). Each of the 8 tasks
 prints one line; the filesystem is fine when `flock_overlaps`, `stale_reads`,
 `read_errors` and `ledger_went_back` are 0 on every line and `--verify` prints `PASS`.
-`--verify` takes the number of tasks and the rounds per task. If the check fails, do not
-run on more than one node with that filesystem: queue updates can be lost and jobs can run
-twice. A single-node run takes the same lock between processes of one node, which the
-check also covers when run with `-N1`.
+`other_host_handoffs` must be above 0 on the lines: it counts how often a task took the
+lock from a task on another host, and a run in which that never happened says nothing
+about locks between nodes. `--verify` takes the number of tasks and the rounds per task.
+If the check fails, do not run on more than one node with that filesystem: queue updates
+can be lost and jobs can run twice. A single-node run takes the same lock between
+processes of one node, which the check also covers when run with `-N1`.
+
+The check needs two hosts that mount the filesystem, not a SLURM allocation. Where nodes
+are hard to get, start the same command by hand on two such hosts (two login nodes, or a
+login node and any node you can reach) at the same moment, with the same directory and the
+same number of tasks on each, and give `--verify` the total number of tasks:
+
+```bash
+for i in 1 2 3 4; do python3 tools/fs_lock_selftest.py /path/on/that/filesystem/fs_selftest 500 & done; wait
+```
+
+**If `stale_reads` is not 0**, a node that takes the lock right after another node's update
+can still open the queue as it was before that update. `longest_stale_ms` says how long
+the old file stayed visible. This is the case to expect trouble from on WekaFS: its
+documentation describes the client's dentry cache as not strongly consistent across
+clients, with a cached entry refreshed after `dentry_max_age_positive` milliseconds
+(1000 by default; see `mount | grep weka` for the value in use), and says the cache can be
+switched off with `dentry_max_age_positive=0,dentry_max_age_negative=0` at some cost in
+performance ([mount modes](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes),
+[mount options](https://docs.weka.io/weka-filesystems-and-object-stores/mounting-filesystems)).
+Without a change of mount options, the scheduler can wait out the cache instead: with
+`STATE_FS_SETTLE_SEC=<seconds>` in the environment of `start`, every lock holder pauses
+that long before it reads the queue. Check the value first with the self-test, which takes
+the same pause as `FS_SELFTEST_SETTLE_SEC`. Use a value above `longest_stale_ms` and fewer
+rounds, since each round then takes that long (8 tasks x 25 rounds at 1.5 s is about five
+minutes):
+
+```bash
+FS_SELFTEST_SETTLE_SEC=1.5 srun -N2 --ntasks-per-node=4 python3 tools/fs_lock_selftest.py /path/on/that/filesystem/fs_selftest2 25
+```
+
+```bash
+python3 tools/fs_lock_selftest.py /path/on/that/filesystem/fs_selftest2 --verify 8 25
+```
+
+If `stale_reads` is 0 with the pause, export the same value as `STATE_FS_SETTLE_SEC` before
+`start`. If it is not, keep to one node.
 
 The scheduler also watches for this during a run. If a lock holder finds that another
 process held the lock at the same time, it writes `collection_state/lock_violation.json`,

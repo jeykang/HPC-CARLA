@@ -371,10 +371,15 @@ listed in [`tests/README.md`](tests/README.md#what-the-tests-cannot-show).
   therefore shared the host home. Before it launches a server, the launcher now starts a
   throwaway container with `--home <dir>:/carla_home` and uses `--home` if `HOME` reads
   `/carla_home` there and a file written to it appears in the per-GPU directory. Otherwise it
-  keeps the previous launch and says so in the log. `CARLA_HOME_MODE=flag` or `=bind` skips the
-  check and forces one or the other.
+  keeps the previous launch and says so in the log. That check shows what the runtime does, not
+  that CARLA boots with `--home`, so a boot that fails with it is repeated with the previous
+  launch, which keeps all of its `CARLA_BOOT_ATTEMPTS`; the boot telemetry
+  (`metrics/servers/<node>/carla_pool.jsonl`) records which of the two each launch used
+  (`home_mode`). `CARLA_HOME_MODE=flag` or `=bind` skips the check and forces one or the other.
 - **GPU selection and driver library.** A worker's GPU ordinal is now mapped through the
   `CUDA_VISIBLE_DEVICES` the scheduler handed the job, instead of being used as the device index.
+  A list that names fewer devices than the node runs workers on is ignored, with a message in the
+  log, and the ordinals are used as before.
   The evaluator's `libnvidia-gpucomp` bind is looked up on the compute node that runs it, not
   written into the job script on the login node with one driver version. `HPC_CARLA_GPUCOMP_LIB`
   still overrides it.
@@ -397,7 +402,10 @@ listed in [`tests/README.md`](tests/README.md#what-the-tests-cannot-show).
   without a GPU (see [`examples/CLUSTER_SETUP.md`](examples/CLUSTER_SETUP.md)). During a run, a
   lock holder that finds another holder's identity on the lock writes
   `collection_state/lock_violation.json`; workers then take no more jobs and the coordinators
-  stop. `start` refuses while that file exists.
+  stop. `start` refuses while that file exists. The self-test also reports whether a node can
+  still read the queue as it was before another node replaced it (`stale_reads`). For a
+  filesystem where it can, `STATE_FS_SETTLE_SEC=<seconds>` makes every lock holder wait that
+  long before it reads the queue (off by default).
 
 ---
 

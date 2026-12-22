@@ -210,6 +210,12 @@ def _gpu_home(gpu_id: int) -> Path:
 
 HOME_DEST = "/carla_home"
 _HOME_FLAG: Dict[str, bool] = {}   # outcome of the --home check, once per process
+_HOME_LAUNCH: Dict[int, str] = {}  # how each GPU's latest launch mounted its home: "flag" or "bind"
+_HOME_FALLBACK = set()             # GPUs put back on the plain bind after a failed --home boot
+
+
+def _home_mode() -> str:
+    return os.environ.get("CARLA_HOME_MODE", "auto").strip().lower()
 
 
 def _home_flag_usable(gpu_id: int) -> bool:
@@ -227,9 +233,11 @@ def _home_flag_usable(gpu_id: int) -> bool:
 
     CARLA_HOME_MODE=flag or =bind skips the check and forces one or the other.
     """
-    mode = os.environ.get("CARLA_HOME_MODE", "auto").strip().lower()
+    mode = _home_mode()
     if mode in ("flag", "bind"):
         return mode == "flag"
+    if gpu_id in _HOME_FALLBACK:      # a boot with --home failed (see ensure)
+        return False
     if "ok" not in _HOME_FLAG:
         home = _gpu_home(gpu_id)
         marker = f".home_check_{os.getpid()}"
@@ -260,6 +268,26 @@ def _home_flag_usable(gpu_id: int) -> bool:
                   f"shared host HOME (bind only). Set CARLA_HOME_MODE=flag to force --home.",
                   file=sys.stderr, flush=True)
     return _HOME_FLAG["ok"]
+
+
+def _fall_back_to_shared_home(gpu_id: int) -> bool:
+    """After a failed boot: put this GPU back on the launch that ran before.
+
+    The throwaway-container check shows that the runtime honours --home, not
+    that CARLA boots with it: nothing here has started a server that way on a
+    cluster. A boot that fails with --home is therefore repeated with the plain
+    bind (HOME shared, as it always was), so the option can cost one boot
+    attempt but cannot be what parks a GPU. Applies to this process only; the
+    next launch tries --home again. Not done when CARLA_HOME_MODE=flag forces
+    the option. Returns True when the GPU was switched.
+    """
+    if _HOME_LAUNCH.get(gpu_id) != "flag" or _home_mode() == "flag":
+        return False
+    _HOME_FALLBACK.add(gpu_id)
+    print(f"[server_manager] gpu{gpu_id}: the boot with --home failed; repeating it with the "
+          f"shared-HOME launch (bind only). Set CARLA_HOME_MODE=bind to skip --home altogether.",
+          file=sys.stderr, flush=True)
+    return True
 
 
 def _container_env_for_gpu(gpu_id: int) -> Dict[str, str]:
@@ -324,8 +352,10 @@ def _build_run_args(gpu_id: int, rpc: int, tm: int) -> List[str]:
     # the directory and makes it HOME; the plain bind only mounts it.
     if _home_flag_usable(gpu_id):
         args += ["--home", f"{_gpu_home(gpu_id)}:{HOME_DEST}"]
+        _HOME_LAUNCH[gpu_id] = "flag"
     else:
         args += ["-B", f"{_gpu_home(gpu_id)}:{HOME_DEST}"]
+        _HOME_LAUNCH[gpu_id] = "bind"
     # The NVIDIA driver requires libnvidia-gpucomp.so but the cluster's --nv
     # (legacy nvliblist.conf) doesn't auto-bind it. Without this, UE4's GL/Vulkan
     # RHI dlopens libGLX_nvidia which then can't resolve gpucomp, and CARLA
@@ -528,18 +558,23 @@ def ensure(gpu_id: int, base: int, spacing: int, tm_off: int, force: bool = Fals
             return 3                        # wedged + unkillable -> parked; stop here
     attempts = int(os.environ.get("CARLA_BOOT_ATTEMPTS", "3"))
     timeout  = int(os.environ.get("CARLA_BOOT_TIMEOUT_SEC", "120"))
-    for attempt in range(1, attempts + 1):
+    attempt = 0
+    while attempt < attempts:
+        attempt += 1
         if _kill_gpu_server(gpu_id, rpc) is False or is_port_open("127.0.0.1", tm):
             _park_gpu(gpu_id, f"port pair {rpc}/{tm} unavailable")
             return 3
         begin = time.monotonic()
         print(f"[server_manager] gpu{gpu_id}: launch attempt {attempt}/{attempts} on rpc {rpc}")
+        _HOME_LAUNCH.pop(gpu_id, None)
         pid = start_one(gpu_id, rpc, tm)
         healthy = bool(pid and _wait_healthy(rpc, pid, timeout))
         try:
             append_event(STATE_DIR / "metrics" / "servers" / NODE_NAME / "carla_pool.jsonl", {
                 "event": "boot", "ts": iso_now(), "node": NODE_NAME, "gpu_id": gpu_id,
                 "rpc_port": rpc, "listening": healthy, "ready_seconds": time.monotonic() - begin,
+                # "flag": launched with --home; "bind": the shared-HOME launch.
+                "home_mode": _HOME_LAUNCH.get(gpu_id),
                 "slurm_job_id": os.environ.get("SLURM_JOB_ID")})
         except OSError as exc:
             print(f"[server_manager] could not record boot telemetry: {exc}", file=sys.stderr)
@@ -549,6 +584,10 @@ def ensure(gpu_id: int, base: int, spacing: int, tm_off: int, force: bool = Fals
             return 0
         print(f"[server_manager] gpu{gpu_id}: boot attempt {attempt} failed", file=sys.stderr)
         _kill_gpu_server(gpu_id, rpc)   # tidy the failed attempt before retrying
+        if _fall_back_to_shared_home(gpu_id):
+            # The launch that ran before keeps all of its attempts: the failed
+            # one tried an option that this site may not be able to boot with.
+            attempt -= 1
     # Every attempt segfaulted on boot -> park the GPU so workers stop throwing
     # jobs at it (which would just fast-fail and burn the queue). The worker
     # periodically re-runs ensure(); a later success clears the park.

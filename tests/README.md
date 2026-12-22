@@ -48,17 +48,17 @@ stand-ins for the programs it calls.
 | `test_worker_loop.py` | `persistent_carla_worker.sh` with a scripted scheduler | pausing and stopping after repeated fast failures, forced server replacement on a restart flag, the halt on a recorded lock overlap |
 | `test_coordinator.py` | `continuous_collection_persistent.sh` and `launch_metrics_daemon.sh` with stand-in workers | cleanup on exit and on signals, job markers, ending the run when no worker is left |
 | `test_watchdog.py` | `carla_watchdog.sh` with a recording `pkill` | a healthy retry is left alone, a stalled attempt is still recycled |
-| `test_server_pool.py` | `carla_server_manager.py` with a stand-in container runtime | device selection, the driver-library bind, the per-GPU `HOME` check and its fallback, forced restarts, stopping servers that have clients |
+| `test_server_pool.py` | `carla_server_manager.py` with a stand-in container runtime | device selection and device lists that do not cover the node's workers, the driver-library bind, the per-GPU `HOME` check, a failed `--home` boot repeated with the previous launch, forced restarts, stopping servers that have clients |
 | `test_cli_safety.py` | `continuous_cli.py` with real child processes and a stand-in `scancel`/`sbatch` | which campaign the tools address, what `stop` signals and cancels, `start` with filters on an existing queue |
 | `test_campaign_scope.py` | the scheduler, the harvest and the report tools | results of an earlier campaign in the same dataset directory are left out after a `reset` |
 | `test_storage_errors.py` | the agent wrapper and the scheduler | a failed sensor write does not end the drive and is recorded as a `storage` failure |
 | `test_model_release.py` | the agent wrapper and the evaluator's per-route loop with stand-ins for CARLA | a finished route's agent and model are no longer referenced |
-| `test_lock_overlap.py` | the scheduler lock with real processes, `tools/fs_lock_selftest.py` | two holders inside the lock are recorded and stop the run, contention on a working lock is not taken for an overlap, the self-test reports missing updates and stale reads |
+| `test_lock_overlap.py` | the scheduler lock with real processes, `tools/fs_lock_selftest.py` | two holders inside the lock are recorded and stop the run, contention on a working lock is not taken for an overlap, state writes on a filesystem without `fsync`, the optional pause after taking the lock, the self-test reports missing updates, stale reads and whether the lock passed between hosts |
 | `test_health_status.py` | `carla_health_manager.py` | workers that paused or stopped stay visible in the health table |
 
-Of the 173 tests added with these files (and to `test_pipeline_engine.py` and
-`test_config_schema.py`), 147 fail on the code as it was before the fixes, 7 cannot be collected
-there because they import a function that did not exist, and 19 pass on both: those check
+Of the 202 tests added with these files (and to `test_pipeline_engine.py` and
+`test_config_schema.py`), 169 fail on the code as it was before the fixes, 7 cannot be collected
+there because they import a function that did not exist, and 26 pass on both: those check
 behaviour that was meant to stay the same.
 
 **Python versions.** The whole suite was run with Python 3.13. Many files in `tests/audit/`
@@ -79,13 +79,16 @@ ones do is only settled on a cluster:
   The launcher checks this itself before launching a server and falls back if not, so a refusal
   costs nothing new, but the servers then still share the host home. Check without a GPU:
   `singularity exec --home /tmp:/carla_home "$CARLA_SIF" sh -c 'echo $HOME'` should print
-  `/carla_home`.
+  `/carla_home`. Whether CARLA boots with `--home` needs a GPU. No server has been started
+  that way, which is why a boot that fails with it is repeated with the previous launch.
 - **Model memory.** That GPU memory really stops growing from route to route. The tests show
   that the Python objects are released; what the CUDA allocator and the driver then return is
   only visible in a GPU memory trace of a multi-route job.
 - **Locks across nodes.** That `flock` on the state directory's filesystem is exclusive between
   nodes, and that a file replaced on one node is what another node reads next. Run
-  `tools/fs_lock_selftest.py` on two nodes (see `examples/CLUSTER_SETUP.md`).
+  `tools/fs_lock_selftest.py` on two nodes (see `examples/CLUSTER_SETUP.md`). The same holds
+  for `STATE_FS_SETTLE_SEC`: the tests show that the pause is taken, not that it is long enough
+  for a given filesystem, which the self-test measures with `FS_SELFTEST_SETTLE_SEC`.
 - **Replacing a hung server.** `ensure --force` is tested against a stand-in. Whether a server
   that is really hung can be killed is a separate matter: a process in uninterruptible I/O wait
   cannot, and that case still ends with the GPU parked.

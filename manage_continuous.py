@@ -15,6 +15,7 @@ import signal
 import socket
 from typing import Optional
 import argparse
+import errno
 import fcntl
 import re
 import shlex
@@ -127,6 +128,7 @@ class ContinuousManager:
         intruder = None
         with open(self.lock_file, 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            _settle_after_lock()
             token = self._sign_lock()
             try:
                 if self.journal.exists():
@@ -149,8 +151,7 @@ class ContinuousManager:
         try:
             with open(self.lock_owner_file, 'w') as f:
                 f.write(token)
-                f.flush()
-                os.fsync(f.fileno())
+                _flush_to_storage(f)
             return token
         except OSError:
             return None
@@ -1885,8 +1886,7 @@ def _atomic_write_json(path, obj) -> None:
     try:
         with open(tmp, 'w') as f:
             json.dump(obj, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
+            _flush_to_storage(f)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -1894,6 +1894,46 @@ def _atomic_write_json(path, obj) -> None:
         except OSError:
             pass
         raise
+
+def _settle_after_lock() -> None:
+    """Optional pause between taking the scheduler lock and reading the state files.
+
+    The queue is replaced by rename and read by name. A shared filesystem whose
+    clients cache name lookups for a while (WekaFS documents its dentry cache
+    as not strongly consistent between clients, refreshed after
+    dentry_max_age_positive, 1000 ms by default) can let a node that takes the
+    lock right after another node's update still open the file as it was
+    before it, and write a queue built from that. STATE_FS_SETTLE_SEC (seconds;
+    default 0 = off) makes every lock holder wait that long before it reads
+    anything, so that whatever this node cached before the lock was taken is
+    past its refresh time. Meant for filesystems on which
+    tools/fs_lock_selftest.py reports stale_reads, with a value above the
+    longest_stale_ms it reports; that tool takes FS_SELFTEST_SETTLE_SEC to
+    check the same pause.
+    """
+    try:
+        pause = float(os.environ.get('STATE_FS_SETTLE_SEC') or 0)
+    except ValueError:
+        return
+    if pause > 0:
+        time.sleep(min(pause, 30.0))   # seconds; the cap catches a value meant as milliseconds
+
+
+def _flush_to_storage(f) -> None:
+    """Flush an open file to stable storage.
+
+    A filesystem that has no fsync for regular files (EINVAL / ENOSYS /
+    ENOTSUP) is not a reason to fail the write: the file is then as durable as
+    it was before this flush existed. Real write errors (EIO, ENOSPC, EDQUOT)
+    propagate, so an incomplete file is never renamed into place.
+    """
+    f.flush()
+    try:
+        os.fsync(f.fileno())
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP):
+            raise
+
 
 def main():
     parser = argparse.ArgumentParser(description='Manage continuous data collection')

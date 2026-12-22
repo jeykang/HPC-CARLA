@@ -40,6 +40,7 @@ def node_name():
 
 
 _DEVICE_TOKEN = re.compile(r"^(\d+|GPU-[0-9A-Za-z-]+|MIG-[0-9A-Za-z/-]+)$")
+_SHORT_LIST_REPORTED = set()
 
 
 def visible_gpu_device(ordinal, env=None):
@@ -50,11 +51,28 @@ def visible_gpu_device(ordinal, env=None):
     job). Where the scheduler hands out physical indices instead, for example
     CUDA_VISIBLE_DEVICES=4,5,6,7 on a shared node, ordinal 0 has to select
     device 4. Returns the ordinal itself when no usable list is inherited.
+
+    A list that names fewer devices than this node runs workers on (LOCAL_GPUS /
+    GPUS_PER_NODE) cannot be the list for these workers, for example a
+    CUDA_VISIBLE_DEVICES=0 carried over from a login shell. Mapping only the
+    ordinals it covers would put two workers on one device, so such a list is
+    ignored for every worker: all of them keep their ordinal, as before.
     """
     env = os.environ if env is None else env
-    entries = [e.strip() for e in (env.get("CUDA_VISIBLE_DEVICES") or "").split(",") if e.strip()]
+    listed = (env.get("CUDA_VISIBLE_DEVICES") or "").strip()
+    entries = [e.strip() for e in listed.split(",") if e.strip()]
     ordinal = int(ordinal)
-    if 0 <= ordinal < len(entries) and all(_DEVICE_TOKEN.match(e) for e in entries):
+    if not entries or not all(_DEVICE_TOKEN.match(e) for e in entries):
+        return str(ordinal)
+    workers = safe_int(env.get("LOCAL_GPUS") or env.get("GPUS_PER_NODE"))
+    if workers and len(entries) < workers:
+        if listed not in _SHORT_LIST_REPORTED:
+            _SHORT_LIST_REPORTED.add(listed)
+            print(f"[gpu] CUDA_VISIBLE_DEVICES={listed} names {len(entries)} device(s) but this node "
+                  f"runs {workers} workers; ignoring it and using each worker's ordinal as its "
+                  f"device index", file=sys.stderr, flush=True)
+        return str(ordinal)
+    if 0 <= ordinal < len(entries):
         return entries[ordinal]
     return str(ordinal)
 

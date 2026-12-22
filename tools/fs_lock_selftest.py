@@ -18,8 +18,24 @@ no GPU and no CARLA:
 DIR must be new or empty (a scratch directory next to collection_state, not
 collection_state itself). Every task prints one line; the run is good when
 flock_overlaps, stale_reads, read_errors and ledger_went_back are all 0 on
-every line and --verify prints PASS. Standard library only, Python 3.6+.
+every line and --verify prints PASS. other_host_handoffs counts the rounds in
+which the previous lock holder was on another host: it must be above 0, or the
+tasks never alternated between hosts and the run says nothing about them.
+
+Any two hosts that mount the filesystem will do (a login node and one other,
+for example): start the same number of tasks on each at the same moment, with
+enough rounds that they overlap for most of the run, and give --verify the
+total number of tasks. Standard library only, Python 3.6+.
 Set FS_SELFTEST_NO_LOCK=1 to skip flock (negative control: must FAIL).
+
+If stale_reads is not 0, a node can read the queue as it was before another
+node's update. longest_stale_ms says for how long (3000 means the file had
+still not caught up after 3 s; only the first 20 stale reads of a task are
+timed, because the task holds the lock while it waits). FS_SELFTEST_SETTLE_SEC=<s>
+makes every task wait that many seconds after taking the lock, which is what
+STATE_FS_SETTLE_SEC does in the scheduler: run again with a value above
+longest_stale_ms (and fewer rounds, since every round now takes that long) to
+see whether the wait removes the stale reads on this filesystem.
 """
 import fcntl
 import json
@@ -30,6 +46,8 @@ import sys
 import time
 
 REC = 96  # fixed-width ledger record, rewritten in place (same inode forever)
+TIMED_STALE_READS = 20   # per task: how many stale reads are followed until the file catches up
+STALE_WAIT_SEC = 3.0     # how long one of them is followed at most
 
 
 def read_ledger(fd):
@@ -56,21 +74,27 @@ def read_counter(path):
 
 
 def worker(d, rounds):
-    who = "%s:%d" % (socket.gethostname(), os.getpid())
+    host = socket.gethostname()
+    who = "%s:%d" % (host, os.getpid())
     lock_path, counter = os.path.join(d, "lock"), os.path.join(d, "counter.json")
     ledger = os.open(os.path.join(d, "ledger"), os.O_RDWR | os.O_CREAT, 0o644)
     use_lock = os.environ.get("FS_SELFTEST_NO_LOCK") != "1"
-    overlap = stale = errors = ledger_back = 0
+    settle = float(os.environ.get("FS_SELFTEST_SETTLE_SEC") or 0)
+    overlap = stale = errors = ledger_back = other_host = 0
     longest_ms, last_seen, first_error = 0.0, 0, None
     for _ in range(rounds):
         with open(lock_path, "w") as lk:
             if use_lock:
                 fcntl.flock(lk, fcntl.LOCK_EX)
+            if settle > 0:
+                time.sleep(settle)
             gen, busy, holder = read_ledger(ledger)
             if busy:                      # someone else is inside the critical section
                 overlap += 1
             if gen < last_seen:           # the in-place reference itself went backwards
                 ledger_back += 1
+            if holder != "-" and holder.rsplit(":", 1)[0] != host:
+                other_host += 1           # the lock came to this task from another host
             write_ledger(ledger, gen, 1, who)
             seen, err = read_counter(counter)
             if err:
@@ -78,13 +102,14 @@ def worker(d, rounds):
                 first_error = first_error or err
             if seen != gen:               # replaced file not visible under the lock
                 stale += 1
-                t0 = time.time()
-                while time.time() - t0 < 3.0:
-                    time.sleep(0.05)
-                    seen, _ = read_counter(counter)
-                    if seen == gen:
-                        break
-                longest_ms = max(longest_ms, (time.time() - t0) * 1000.0)
+                if stale <= TIMED_STALE_READS:
+                    t0 = time.time()
+                    while time.time() - t0 < STALE_WAIT_SEC:
+                        time.sleep(0.05)
+                        seen, _ = read_counter(counter)
+                        if seen == gen:
+                            break
+                    longest_ms = max(longest_ms, (time.time() - t0) * 1000.0)
             tmp = "%s.%s.tmp" % (counter, who.replace(":", "."))
             with open(tmp, "w") as f:     # written like _atomic_write_json
                 json.dump({"gen": gen + 1, "by": who}, f)
@@ -98,9 +123,9 @@ def worker(d, rounds):
         time.sleep(random.uniform(0.0, 0.03))
     os.close(ledger)
     print("%-28s rounds=%d flock_overlaps=%d stale_reads=%d longest_stale_ms=%.0f "
-          "read_errors=%d%s ledger_went_back=%d"
+          "read_errors=%d%s ledger_went_back=%d other_host_handoffs=%d"
           % (who, rounds, overlap, stale, longest_ms, errors,
-             "(%s)" % first_error if first_error else "", ledger_back), flush=True)
+             "(%s)" % first_error if first_error else "", ledger_back, other_host), flush=True)
     return 0
 
 
@@ -111,9 +136,15 @@ def verify(d, tasks, rounds):
     seen, err = read_counter(os.path.join(d, "counter.json"))
     want = tasks * rounds
     ok = gen == want and seen == want and not busy and not err
+    if ok:
+        verdict = "PASS"
+    elif min(gen, seen or 0) > want:
+        verdict = ("FAIL (more updates than the %d tasks x %d rounds given: was the directory "
+                   "empty before the run?)" % (tasks, rounds))
+    else:
+        verdict = "FAIL (lost updates: %d)" % (want - min(gen, seen or 0))
     print("expected=%d ledger=%d counter.json=%s busy=%d -> %s"
-          % (want, gen, seen if not err else err, busy,
-             "PASS" if ok else "FAIL (lost updates: %d)" % (want - min(gen, seen or 0))))
+          % (want, gen, seen if not err else err, busy, verdict))
     return 0 if ok else 1
 
 

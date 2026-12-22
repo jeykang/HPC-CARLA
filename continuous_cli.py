@@ -343,6 +343,9 @@ class ContinuousCLI:
             'FAST_FAIL_LIMIT', 'FAST_FAIL_SEC', 'FAST_FAIL_BACKOFF_SEC', 'FAST_FAIL_BACKOFF_MAX_SEC',
             'FAST_FAIL_MAX_BACKOFFS', 'CARLA_HOME_MODE', 'CARLA_HOME_CHECK_TIMEOUT_SEC',
             'COORDINATOR_POLL_SEC', 'KEEP_CARLA_SERVERS',
+            # Pause after taking the scheduler lock, for filesystems whose
+            # clients see a replaced file late (see tools/fs_lock_selftest.py).
+            'STATE_FS_SETTLE_SEC',
         ]
         _fwd = [f"export {k}={shlex.quote(os.environ[k])}" for k in _passthrough if os.environ.get(k)]
         # An empty value is meaningful for this one ("do not bind the library").

@@ -62,6 +62,40 @@ def test_worker_ordinal_selects_the_inherited_device(inherited, ordinal, expecte
     expect(visible_gpu_device(ordinal, env), expected, f"device for worker {ordinal} of {inherited!r}")
 
 
+# A list shorter than the node's worker count is not the list for these workers
+# (a value carried over from a login shell, say). Mapping only the ordinals it
+# covers would put two workers on one device.
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ({"CUDA_VISIBLE_DEVICES": "4,5,6,7", "GPUS_PER_NODE": "4"}, ["4", "5", "6", "7"]),
+        ({"CUDA_VISIBLE_DEVICES": "4,5,6,7", "LOCAL_GPUS": "4", "GPUS_PER_NODE": "8"}, ["4", "5", "6", "7"]),
+        ({"CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7", "LOCAL_GPUS": "4"}, ["0", "1", "2", "3"]),
+        ({"CUDA_VISIBLE_DEVICES": "1", "GPUS_PER_NODE": "4"}, ["0", "1", "2", "3"]),
+        ({"CUDA_VISIBLE_DEVICES": "4,5", "LOCAL_GPUS": "4"}, ["0", "1", "2", "3"]),
+        ({"CUDA_VISIBLE_DEVICES": "4,5", "GPUS_PER_NODE": "not a number"}, ["4", "5", "2", "3"]),
+    ],
+    ids=["exact", "worker-count-of-this-node", "more-devices", "leaked-single", "too-short", "count-unknown"],
+)
+def test_device_list_must_cover_the_workers_of_the_node(env, expected):
+    from hpc_metrics import visible_gpu_device
+
+    expect([visible_gpu_device(i, env) for i in range(4)], expected, f"devices for workers 0-3 with {env}")
+    expect(len(set(expected)), 4, "distinct devices in the expectation itself")
+
+
+def test_ignored_device_list_is_reported_once(capsys):
+    import hpc_metrics
+
+    env = {"CUDA_VISIBLE_DEVICES": "3", "GPUS_PER_NODE": "2"}
+    hpc_metrics._SHORT_LIST_REPORTED.discard("3")
+    for ordinal in (0, 1, 0):
+        hpc_metrics.visible_gpu_device(ordinal, env)
+    lines = [line for line in capsys.readouterr().err.splitlines() if "CUDA_VISIBLE_DEVICES=3" in line]
+    expect(len(lines), 1, "warnings for three lookups against the same list")
+    assert "runs 2 workers" in lines[0], lines[0]
+
+
 def test_server_container_is_given_the_inherited_device(server, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
     monkeypatch.setenv("CARLA_HOME_MODE", "bind")
@@ -229,6 +263,97 @@ def test_home_mode_can_be_forced_without_a_check(server, monkeypatch, mode, expe
     with patch.object(server.subprocess, "run", side_effect=run):
         flags, _ = home_args(server)
     expect((flags, calls), (expected, []), f"mount and checks with CARLA_HOME_MODE={mode}")
+
+
+# The check above shows that the runtime honours --home, not that CARLA boots
+# with it. A boot that fails with --home is repeated with the launch that ran
+# before, and that launch keeps all of its attempts.
+@pytest.fixture
+def boots(server, monkeypatch):
+    """Drive ensure() without a simulator: record each launch; `healthy` decides its fate."""
+    launches = []
+    fate = {"healthy": lambda mode: True}
+    monkeypatch.setenv("CARLA_BOOT_ATTEMPTS", "3")
+    monkeypatch.setattr(server, "is_port_open", lambda host, port: False)
+    monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc: True)
+    monkeypatch.setattr(server, "_find_gpucomp", lambda: None)
+
+    def popen(argv, **kwargs):
+        launches.append("--home" if "--home" in argv else "-B")
+        return SimpleNamespace(pid=4000 + len(launches))
+
+    monkeypatch.setattr(server.subprocess, "Popen", popen)
+    monkeypatch.setattr(server, "_wait_healthy", lambda rpc, pid, timeout: fate["healthy"](launches[-1]))
+    _, run = runtime(server)                      # the runtime honours --home
+    monkeypatch.setattr(server.subprocess, "run", run)
+    return launches, fate
+
+
+def boot_events(server):
+    import json
+
+    log = server.STATE_DIR / "metrics" / "servers" / server.NODE_NAME / "carla_pool.jsonl"
+    if not log.exists():
+        return []
+    events = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+    return [(e["home_mode"], e["listening"]) for e in events if e.get("event") == "boot"]
+
+
+def test_boot_with_home_flag_needs_one_launch(server, boots):
+    launches, _ = boots
+    expect(server.ensure(0, 2000, 100, 5000), 0, "ensure")
+    expect(launches, ["--home"], "launches")
+    expect(boot_events(server), [("flag", True)], "boot telemetry")
+
+
+def test_failed_home_boot_is_repeated_with_the_previous_launch(server, boots, capsys):
+    launches, fate = boots
+    fate["healthy"] = lambda mode: mode == "-B"
+    expect(server.ensure(0, 2000, 100, 5000), 0, "ensure where only the previous launch boots")
+    expect(launches, ["--home", "-B"], "launches")
+    expect(boot_events(server), [("flag", False), ("bind", True)], "boot telemetry")
+    assert "repeating it with the shared-HOME launch" in capsys.readouterr().err
+    expect(server._park_path(0).exists(), False, "GPU parked")
+    # Same process: this GPU stays on the launch that booted, another GPU still tries --home.
+    del launches[:]
+    server.ensure(0, 2000, 100, 5000)
+    server.ensure(1, 2000, 100, 5000)
+    expect(launches, ["-B", "--home", "-B"], "later launches of gpu 0, then gpu 1")
+
+
+def test_previous_launch_keeps_all_its_attempts(server, boots):
+    launches, fate = boots
+    fate["healthy"] = lambda mode: False
+    expect(server.ensure(0, 2000, 100, 5000), 3, "ensure where nothing boots")
+    expect(launches, ["--home", "-B", "-B", "-B"], "launches with CARLA_BOOT_ATTEMPTS=3")
+    expect(server._park_path(0).exists(), True, "GPU parked")
+
+
+def test_single_attempt_still_reaches_the_previous_launch(server, boots, monkeypatch):
+    launches, fate = boots
+    monkeypatch.setenv("CARLA_BOOT_ATTEMPTS", "1")
+    fate["healthy"] = lambda mode: mode == "-B"
+    expect(server.ensure(0, 2000, 100, 5000), 0, "ensure with one attempt")
+    expect(launches, ["--home", "-B"], "launches")
+
+
+@pytest.mark.parametrize("mode,flag", [("flag", "--home"), ("bind", "-B")])
+def test_forced_home_mode_is_not_switched(server, boots, monkeypatch, mode, flag):
+    launches, fate = boots
+    monkeypatch.setenv("CARLA_HOME_MODE", mode)
+    fate["healthy"] = lambda mode: False
+    expect(server.ensure(0, 2000, 100, 5000), 3, "ensure where nothing boots")
+    expect(launches, [flag] * 3, f"launches with CARLA_HOME_MODE={mode}")
+
+
+def test_unconfirmed_home_flag_adds_no_launch(server, boots, monkeypatch):
+    launches, fate = boots
+    _, run = runtime(server, rc=255)              # the runtime refuses --home
+    monkeypatch.setattr(server.subprocess, "run", run)
+    fate["healthy"] = lambda mode: False
+    expect(server.ensure(0, 2000, 100, 5000), 3, "ensure where nothing boots")
+    expect(launches, ["-B"] * 3, "launches")
+    expect(boot_events(server), [("bind", False)] * 3, "boot telemetry")
 
 
 # ------------------------------------------------------------- forced restart

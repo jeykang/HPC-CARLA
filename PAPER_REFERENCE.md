@@ -171,12 +171,21 @@ queue writes across nodes.
 
 That lock is a `flock`, and the design depends on the filesystem making it exclusive **between
 nodes**, and on a queue file replaced on one node being what the next lock holder on another node
-reads. Neither has been measured on this cluster's `/scratch` (WekaFS).
+reads. Neither has been measured on this cluster's `/scratch` (WekaFS). The second is the one
+WEKA's documentation gives a reason to doubt: it describes the client's dentry cache as not
+strongly consistent across clients, with a cached entry refreshed after
+`dentry_max_age_positive` milliseconds
+([mount modes](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes),
+[mount options](https://docs.weka.io/weka-filesystems-and-object-stores/mounting-filesystems)),
+and the login node mounts `/scratch` with `dentry_max_age_positive=1000`. Whether a rename made
+on another client can stay hidden for that long has not been established here.
 `tools/fs_lock_selftest.py` measures both from several nodes without a GPU
-(`examples/CLUSTER_SETUP.md` §3). As a check during a run, each lock holder writes its identity to
-`.scheduler.owner` and reads it back before releasing; a different identity there means two
-processes were inside the lock at once. The holder then writes `lock_violation.json`, after which
-workers take no more jobs, the coordinators stop and `start` refuses until the file is removed.
+(`examples/CLUSTER_SETUP.md` §3); if it reports stale reads, `STATE_FS_SETTLE_SEC` makes every
+lock holder wait before it reads the queue. As a check during a run, each lock holder writes its
+identity to `.scheduler.owner` and reads it back before releasing; a different identity there
+means two processes were inside the lock at once. The holder then writes `lock_violation.json`,
+after which workers take no more jobs, the coordinators stop and `start` refuses until the file
+is removed.
 The check cannot see an overlap whose traces do not reach this node, so it does not replace the
 self-test.
 
@@ -1346,8 +1355,12 @@ crash precedes UE4's own logging, so `-stdout` capture shows only the crash hand
   so whatever the engine and the driver write under `$HOME` directly was still shared between the
   servers of a node. The launcher now uses `--home <dir>:/carla_home` after checking with a
   throwaway container that the runtime honours it, and otherwise keeps the previous launch
-  (`CARLA_HOME_MODE=flag|bind` forces either). Not yet run on the cluster, so the results below
-  were all obtained with the shared `HOME`.
+  (`CARLA_HOME_MODE=flag|bind` forces either). A boot that fails with `--home` is repeated with
+  the previous launch, and each boot event in `carla_pool.jsonl` records which one it used
+  (`home_mode`). Not yet run on the cluster, so the results below were all obtained with the
+  shared `HOME`. To measure whether a private `HOME` changes the boot crash rate, force
+  `CARLA_HOME_MODE=flag` for one run and `=bind` for another: in the default mode a crashed
+  `--home` boot switches that server to the shared `HOME`, which mixes the two.
 
 **Result:** servers still crash but recover — 2-GPU smokes: interfuser 8/8, tcp 8/8, and the three
 new (camera-lighter) agents 4/4 each, with 0 GPUs parked and no queue-burn. **LAV** is the
