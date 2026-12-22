@@ -34,6 +34,11 @@ import os
 import sys
 from collections import Counter, defaultdict
 
+try:
+    from .attempt_history import queue_record, stamp, written_before_queue
+except ImportError:  # direct script invocation
+    from attempt_history import queue_record, stamp, written_before_queue
+
 CATEGORIES = ("valid_pass", "valid_fail", "agent_error", "infra_fail", "ran_no_metrics")
 
 # Substrings that mark an agent *code* error (a bug in the agent), vs a driving
@@ -149,7 +154,7 @@ def _agent_of(run_dir, dataset_root):
 
 
 # What the latest discover_run_dirs() call left out, for the callers' reports.
-LAST_SCAN = {"campaign_id": None, "other_campaign": 0}
+LAST_SCAN = {"campaign_id": None, "other_campaign": 0, "first_start": None, "older": 0}
 
 
 def discover_run_dirs(dataset_root, all_campaigns=False):
@@ -159,10 +164,12 @@ def discover_run_dirs(dataset_root, all_campaigns=False):
     the current campaign never wrote: an earlier campaign's runs, a smoke run.
     `reset` stamps a campaign id on the queue and on every manifest written
     after it. When the queue has one, only directories whose manifest carries
-    the same id are returned; `all_campaigns=True` returns everything, as does a
-    queue without an id (built before the id existed, or not found).
+    the same id are returned. A queue built before the id existed is judged by
+    time: directories whose output was written before its first attempt on
+    record are left out (attempt_history.written_before_queue). Everything is
+    returned with `all_campaigns=True`, and when no queue is found.
     """
-    dirs, skipped, manifests = set(), set(), {}
+    dirs, skipped, older, manifests, placed = set(), set(), set(), {}, {}
     queue_path = os.path.join(os.environ.get("STATE_DIR", os.path.join(
         os.environ.get("PROJECT_ROOT", os.getcwd()), "collection_state")), "job_queue.json")
     queue = _read_json(queue_path) or {}
@@ -171,6 +178,7 @@ def discover_run_dirs(dataset_root, all_campaigns=False):
     if isinstance(queue, dict) and not all_campaigns:
         campaign = queue.get("campaign_id") or None
     live = {j.get("attempt_id") for j in jobs if isinstance(j, dict) and j.get("status") == "running"}
+    record = None if all_campaigns or campaign else queue_record(queue_path)
 
     def manifest_of(run_dir):
         if run_dir not in manifests:
@@ -178,30 +186,44 @@ def discover_run_dirs(dataset_root, all_campaigns=False):
             manifests[run_dir] = data if isinstance(data, dict) else {}
         return manifests[run_dir]
 
+    def from_before_the_queue(run_dir):
+        if run_dir not in placed:
+            outputs = [os.path.join(run_dir, name) for name in ("results.json", "run_summary.json")]
+            checkpoint = next((path for path in outputs if os.path.exists(path)), None)
+            placed[run_dir] = written_before_queue(record, manifest_of(run_dir), checkpoint) is not None
+        return placed[run_dir]
+
     for name in ("results.json", "run_summary.json", "manifest.json"):
         for p in glob.glob(os.path.join(dataset_root, "*", "weather_*", "map_*", "*", name)):
             run_dir = os.path.dirname(p)
             if campaign and manifest_of(run_dir).get("campaign_id") != campaign:
                 skipped.add(run_dir)
                 continue
+            if record is not None and from_before_the_queue(run_dir):
+                older.add(run_dir)
+                continue
             if name == "manifest.json" and live:
                 manifest = manifest_of(run_dir)
                 if manifest.get("attempt_id") and manifest["attempt_id"] in live:
                     continue
             dirs.add(run_dir)
-    LAST_SCAN.update(campaign_id=campaign, other_campaign=len(skipped))
+    LAST_SCAN.update(campaign_id=campaign, other_campaign=len(skipped), older=len(older),
+                     first_start=record.first_start if record is not None else None)
     return sorted(dirs)
 
 
 def campaign_note():
     """One line about directories the latest scan left out, or ''."""
-    if not LAST_SCAN["other_campaign"]:
+    count = LAST_SCAN["other_campaign"] or LAST_SCAN["older"]
+    if not count:
         return ""
-    return (f"NOTE: {LAST_SCAN['other_campaign']} run director"
-            f"{'y' if LAST_SCAN['other_campaign'] == 1 else 'ies'} under the dataset root "
-            f"were left out: not written by the current campaign "
-            f"({LAST_SCAN['campaign_id']}, from job_queue.json). "
-            f"Pass --all-campaigns to count everything.")
+    if LAST_SCAN["other_campaign"]:
+        reason = f"not written by the current campaign ({LAST_SCAN['campaign_id']}, from job_queue.json)"
+    else:
+        reason = (f"their output was written before this queue's first attempt on record "
+                  f"({stamp(LAST_SCAN['first_start'])}; job_queue.json has no campaign id, so time decides)")
+    return (f"NOTE: {count} run director{'y' if count == 1 else 'ies'} under the dataset root "
+            f"were left out: {reason}. Pass --all-campaigns to count everything.")
 
 
 def aggregate(dataset_root, all_campaigns=False):

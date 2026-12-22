@@ -894,6 +894,15 @@ worker. `manage_continuous.py reclaim` (run by the coordinator at start-up) reco
 job is a later attempt: it starts the route file from the first route and replaces the job
 directory. `tools/harvest_results.py` labels each job with the status of its latest attempt.
 
+**Output from before the queue.** `reset` restarts job ids at 0 and keeps the dataset tree, so
+a job's path can hold what an earlier queue wrote. A queue now carries a campaign id that every
+manifest repeats, and the result tools match on it. A queue from before that is scoped by time
+(README, *Changes since the paper*): output written before its first attempt on record is left
+out and counted. The §8 harvest of 2026-07-21 was made by a harvester that read whatever
+`results.json` was at a finished job's path, on scheduler code that left an existing
+`results.json` in place when a first attempt died before the evaluator started its route list.
+Whether that harvest contains such files has not been checked.
+
 ### Scheduling priority
 
 `_reserve_next` sorts pending jobs by this key (ascending) and the worker takes the first:

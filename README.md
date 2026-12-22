@@ -219,8 +219,9 @@ the agent failing to drive (see [Changes since the paper](#changes-since-the-pap
 
 The dataset directory outlives a queue `reset`. `harvest_results.py`, `classify_outcomes.py`,
 `verification_report.py` and `paper_artifacts.py` report the current campaign, the one
-`job_queue.json` describes; the last three take `--all-campaigns` to count every run directory
-under the dataset root.
+`job_queue.json` describes, and say how much they left out. `--all-campaigns` makes each of them
+include everything. A queue from before `reset` wrote campaign ids is scoped by time instead:
+see [Results after a queue reset](#changes-since-the-paper).
 
 **Running on a different cluster (L40S)?** See [`examples/CLUSTER_SETUP.md`](examples/CLUSTER_SETUP.md)
 and the one-file launcher [`examples/run_cluster.sh`](examples/run_cluster.sh) — edit one config
@@ -346,10 +347,31 @@ listed in [`tests/README.md`](tests/README.md#what-the-tests-cannot-show).
   attempt. The outcome and report tools scanned the whole dataset directory in any case.
   `reset` now gives the queue a campaign id, which is also written to each job and each run
   manifest. The harvest follows archived attempts only within the campaign, and the outcome and
-  report tools count only the campaign's run directories (`--all-campaigns` for everything). A
-  queue built before this change has no id and is read as before, so this does not correct
-  existing harvests: whether one is affected depends on whether its dataset directory already
-  held results when its queue was reset.
+  report tools count only the campaign's run directories (`--all-campaigns` for everything).
+
+  A queue built before this change has no id, so its output is told from older output by time.
+  What was written before the queue's first attempt on record (the earliest `start_time` in
+  `job_queue.json` and `completed_jobs.json`) is left out, with five minutes allowed for clocks
+  that disagree. For runs made since attempts have ids (2026-11-30) the time is the manifest's
+  `created_at`, and an attempt the queue has on record is never left out. For earlier runs it is
+  the modification time of `results.json`: that code reused an existing job directory on a first
+  attempt and rewrote `manifest.json` at once, but `results.json` only when the evaluator had
+  connected to CARLA and started its route list. A job that died before that kept the file it
+  found, and the harvest read it as the job's result. The final campaign above ran on that code.
+  **Whether its numbers include such files has not been checked.** With that campaign's
+  `collection_state` and dataset directories still in place, this shows it without changing
+  either (`--out-dir` keeps the earlier CSV from being overwritten):
+
+  ```bash
+  python3 tools/harvest_results.py --queue collection_state/job_queue.json --dataset-dir dataset --out-dir harvest_check
+  ```
+
+  The summary gives the first attempt on record and the number of result files and route records
+  written before it; `harvest_check/result_files_in_doubt.csv` lists them. File times do not
+  survive a copy that resets them, so the summary also counts result files that are newer than
+  the attempt on record for them, and result files whose routes add up to more driving time than
+  that attempt lasted. The last count does not depend on file times, and by itself leaves nothing
+  out: a later attempt that left no record produces it as well.
 - **Failed attempts.** Timeouts used to be the only failures that were retried. Simulator crashes,
   runs without a result and killed evaluators are now retried as well, an attempt that never
   started driving is handed back unspent, and a simulator failure replaces the CARLA server. See

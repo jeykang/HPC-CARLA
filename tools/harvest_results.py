@@ -67,10 +67,29 @@ Robust: stdlib-only (pandas/numpy optional, not required); skips
 missing/partial/corrupt ``results.json`` with counters; never crashes on empty
 input.
 
+OUTPUT FROM BEFORE THE QUEUE
+----------------------------
+``reset`` restarts job ids at 0 and keeps the dataset tree, so a path can hold
+what an earlier queue wrote. Only this queue's own output is harvested:
+
+  * a queue with a campaign id (stamped by ``reset`` on the queue and on every
+    manifest) is matched by that id;
+  * a queue without one is judged by time. Output written before the queue's
+    first attempt on record is left out: a manifest's ``created_at`` where each
+    attempt had its own directory (manifests with an ``attempt_id``), otherwise
+    the modification time of ``results.json`` itself, because the code of that
+    period rewrote the manifest of a reused directory before the evaluator
+    replaced the checkpoint.
+
+The summary says how many files and records that was. ``--all-campaigns``
+harvests them too. File times do not survive a copy that resets them: the
+summary counts result files newer than the attempt on record for them.
+
 Usage:
   python3 tools/harvest_results.py [--queue collection_state/job_queue.json]
                                    [--out-dir paper_artifacts]
                                    [--dataset-dir dataset]
+                                   [--all-campaigns]
 """
 import argparse
 import csv
@@ -86,6 +105,7 @@ from pathlib import Path
 # so illumination can be analysed apart from precipitation/fog downstream.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
+from attempt_history import CLOCK_SLACK_SEC, epoch, queue_record, stamp, written_before_queue  # noqa: E402
 from route_geometry import geometry_ids
 
 
@@ -146,6 +166,11 @@ def _load_jobs(path):
     return jobs if isinstance(jobs, list) else []
 
 
+class Jobs(list):
+    """Attempted jobs, with what their queue has on record about its own attempts."""
+    record = None
+
+
 def load_finished_jobs(queue_path):
     """Return attempted jobs and label retries by their latest terminal state.
     First attempts can have saved episodes while still running or reclaimed.
@@ -180,7 +205,9 @@ def load_finished_jobs(queue_path):
                     if value and value not in known:
                         known.append(value)
                 by_id[jid] = dict(job, known_attempts=known)
-    return list(by_id.values()) + without_id
+    jobs = Jobs(list(by_id.values()) + without_id)
+    jobs.record = queue_record(queue_path)
+    return jobs
 
 
 # =============================================================================
@@ -295,11 +322,63 @@ class Counters:
         self.files_empty = 0          # valid but zero records
         self.attempt_mismatches = 0  # job references to another attempt
         self.other_campaign = 0      # archived output left by an earlier campaign
+        # For a queue without a campaign id (see harvest()):
+        self.queue_campaign = None    # the queue's campaign id, when it has one
+        self.queue_first_start = None  # its first attempt on record, seconds since 1970
+        self.older_sources = 0        # result files written before that
+        self.older_records = 0        # route records in them
+        self.older_span = None        # (oldest, newest) time written among them
+        self.after_record = 0         # files written after their attempt on record ended
+        self.outlasting = 0           # files holding more driving than that attempt lasted
+        self.outlasting_records = 0   # route records in them
+        self.outlasting_older = 0     # of those files, how many are also older than the queue
+        self.in_doubt = []            # one row per file counted above (DOUBT_FIELDS)
+        self.all_campaigns = False    # earlier output was kept instead of left out
         self.records_seen = 0         # records before dedupe
         self.dupes_dropped = 0        # records dropped by resume dedupe
 
 
-def harvest(jobs, dataset_dir, routes_dir=None):
+DOUBT_FIELDS = ["result_file", "job_id", "records", "harvested", "why", "file_written",
+                "attempt_started", "attempt_ended", "attempt_sec", "driving_sec"]
+
+
+def _file_time(abspath):
+    try:
+        return os.stat(abspath).st_mtime
+    except OSError:
+        return None
+
+
+def _attempt_seconds(job):
+    """How long the attempt on record for a job lasted, or None."""
+    lasted = job.get("duration")
+    if isinstance(lasted, (int, float)) and not isinstance(lasted, bool) and lasted >= 0:
+        return float(lasted)
+    started, ended = epoch(job.get("start_time")), epoch(job.get("end_time"))
+    return ended - started if started is not None and ended is not None and ended >= started else None
+
+
+def _doubts(job, record, manifest, abspath, driven):
+    """Why a result file may not be the work of its job's attempt on record.
+
+    Returns (when written if that was before the queue began, reasons). Only the
+    first reason leaves a file out; the others are counted and listed.
+    """
+    reasons = []
+    before = written_before_queue(record, manifest, abspath)
+    if before is not None:
+        reasons.append("written before the queue's first attempt")
+    if manifest.get("attempt_id"):
+        return before, reasons      # its own directory: the manifest speaks for the file
+    written, ended, lasted = _file_time(abspath), epoch(job.get("end_time")), _attempt_seconds(job)
+    if before is None and written is not None and ended is not None and written > ended + CLOCK_SLACK_SEC:
+        reasons.append("newer than the attempt on record")
+    if lasted is not None and driven > lasted * 1.05 + 60.0:
+        reasons.append("more driving than the attempt on record lasted")
+    return before, reasons
+
+
+def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
     """Harvest saved route records from active and archived checkpoints.
 
     Dedupe key: (agent, weather, town, route_file, route_id, route_index, repeat). When the
@@ -309,11 +388,24 @@ def harvest(jobs, dataset_dir, routes_dir=None):
     more records. ``repeat`` is None except for repeat-variance jobs, whose
     repeats are distinct evals and must not collapse into one.
 
+    Output that an earlier queue left in the dataset tree is not this queue's
+    result. A queue with a campaign id is matched against each manifest's. One
+    without (built before the id existed) is judged by time: what was written
+    before its first attempt on record is left out, which needs ``jobs`` to come
+    from ``load_finished_jobs``. ``all_campaigns=True`` keeps both kinds, and the
+    counters still say how much there was.
+
     Returns (rows, counters).
     """
     routes_dir = Path(routes_dir or Path(__file__).resolve().parents[1] / "leaderboard/data/training_routes")
     counters = Counters()
     counters.jobs_finished = len(jobs)
+    counters.all_campaigns = all_campaigns
+    record = getattr(jobs, "record", None)
+    if record is not None:
+        counters.queue_campaign = record.campaign_id
+        counters.queue_first_start = record.first_start
+    doubted = {}       # result file -> (when written if before the queue, reasons, records)
 
     # Parse each unique path once (several jobs can map to one condition/path).
     parse_cache = {}   # abs path -> (rows, progress_done, n_records, manifest) | None(corrupt/missing)
@@ -348,7 +440,8 @@ def harvest(jobs, dataset_dir, routes_dir=None):
             # match. (Rows from a queue built before that have none: unchanged.)
             if job.get("campaign_id") and manifest.get("campaign_id") != job["campaign_id"]:
                 counters.other_campaign += 1
-                continue
+                if not all_campaigns:
+                    continue
             predecessor = manifest.get("attempt_id")
             successors.append(predecessor)
             yield prior, {predecessor}
@@ -367,11 +460,27 @@ def harvest(jobs, dataset_dir, routes_dir=None):
         # Re-extract rows with THIS job's status/id (the file content is shared,
         # but job_status/job_id are per-job — matters when a path is referenced
         # by more than one finished job).
-        data_rows, progress_done, n_rec, manifest = parsed
+        data_rows, progress_done, n_rec, manifest, driven = parsed
         attempt = manifest.get("attempt_id")
         if attempt not in allowed_attempts:
             counters.attempt_mismatches += 1
             continue
+        if record is not None and not job.get("campaign_id"):
+            before, reasons = _doubts(job, record, manifest, abspath, driven)
+            left_out = before is not None and not all_campaigns
+            if reasons and abspath not in doubted:
+                doubted[abspath] = (before, reasons, n_rec)
+                if len(reasons) > 1 or reasons[0] != "newer than the attempt on record":
+                    lasted, written = _attempt_seconds(job), _file_time(abspath)
+                    counters.in_doubt.append({
+                        "result_file": abspath, "job_id": job.get("id"), "records": n_rec,
+                        "harvested": "no" if left_out else "yes", "why": "; ".join(reasons),
+                        "file_written": stamp(written) if written is not None else "",
+                        "attempt_started": job.get("start_time") or "", "attempt_ended": job.get("end_time") or "",
+                        "attempt_sec": "" if lasted is None else int(lasted), "driving_sec": int(driven),
+                    })
+            if left_out:
+                continue
         seed = manifest.get("seed", job.get("effective_seed", job.get("seed")))
         geometries = geometry_ids(routes_dir / job["route"])
         for base in data_rows:
@@ -402,6 +511,18 @@ def harvest(jobs, dataset_dir, routes_dir=None):
                 if better:
                     by_key[key] = {"progress": progress_done, "nrec": n_rec, "row": row}
 
+    older = [(before, n_rec) for before, _, n_rec in doubted.values() if before is not None]
+    counters.older_sources = len(older)
+    counters.older_records = sum(n_rec for _, n_rec in older)
+    if older:
+        counters.older_span = (min(older)[0], max(older)[0])
+    outlasting = [(before, n_rec) for before, reasons, n_rec in doubted.values()
+                  if "more driving than the attempt on record lasted" in reasons]
+    counters.outlasting = len(outlasting)
+    counters.outlasting_records = sum(n_rec for _, n_rec in outlasting)
+    counters.outlasting_older = sum(before is not None for before, _ in outlasting)
+    counters.after_record = sum("newer than the attempt on record" in reasons for _, reasons, _ in doubted.values())
+
     rows = [v["row"] for v in by_key.values()]
     # Stable, human-friendly ordering.
     rows.sort(key=lambda r: (str(r["agent"]), str(r["route_file"]),
@@ -421,7 +542,8 @@ def _route_id_sort(rid):
 
 
 def _parse_file(abspath, counters):
-    """Parse one results.json. Returns (rows, progress_done, n_records, manifest) or None."""
+    """Parse one results.json. Returns (rows, progress_done, n_records, manifest, seconds
+    of driving its records add up to) or None."""
     if not os.path.isfile(abspath):
         counters.files_missing += 1
         return None
@@ -438,6 +560,9 @@ def _parse_file(abspath, counters):
     # We build rows from a synthetic empty job here (job fields are re-applied by
     # the caller per referencing job), so pass a stub.
     rows, n_rec = rows_from_checkpoint(data, {})
+    records = data["_checkpoint"].get("records")
+    driven = sum(_num(((rec.get("meta") if isinstance(rec, dict) else None) or {}).get("duration_system")) or 0.0
+                 for rec in (records if isinstance(records, list) else []))
     counters.files_found += 1
     if n_rec == 0:
         counters.files_empty += 1
@@ -455,7 +580,7 @@ def _parse_file(abspath, counters):
             manifest = json.load(f)
     except (OSError, ValueError):
         manifest = {}
-    return rows, progress_done, n_rec, manifest if isinstance(manifest, dict) else {}
+    return rows, progress_done, n_rec, manifest if isinstance(manifest, dict) else {}, driven
 
 
 # =============================================================================
@@ -483,8 +608,59 @@ def _mean(xs):
     return (sum(xs) / len(xs)) if xs else None
 
 
+def write_doubts(counters, out_dir, name="result_files_in_doubt.csv"):
+    """List the result files that may not be their job's own work, or remove a stale list."""
+    path = os.path.join(out_dir, name)
+    if not counters.in_doubt:
+        if os.path.exists(path):
+            os.unlink(path)
+        return None
+    os.makedirs(out_dir, exist_ok=True)
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=DOUBT_FIELDS)
+        writer.writeheader()
+        writer.writerows(sorted(counters.in_doubt, key=lambda row: row["result_file"]))
+    return path
+
+
 def _fmt(v):
     return "  n/a" if v is None else f"{v:6.2f}"
+
+
+def earlier_output_lines(counters):
+    """What a queue without a campaign id can say about output from before it."""
+    if counters.queue_campaign or counters.jobs_finished == 0:
+        return []
+    if counters.queue_first_start is None:
+        lines = ["This queue has no campaign id and no start time on record: output that an "
+                 "earlier queue left at the same paths cannot be told from its own by time."]
+    else:
+        fate = "kept: --all-campaigns" if counters.all_campaigns else "left out"
+        lines = [
+            "This queue has no campaign id: its output is told from older output by time",
+            f"  first attempt on record                   : {stamp(counters.queue_first_start)}",
+            f"  result files written before it            : {counters.older_sources} "
+            f"with {counters.older_records} route records ({fate})",
+        ]
+    if counters.older_span:
+        oldest, newest = stamp(counters.older_span[0]), stamp(counters.older_span[1])
+        lines.append(f"      written {oldest}" if oldest == newest else f"      written between {oldest} and {newest}")
+    if counters.older_sources and not counters.all_campaigns:
+        lines.append("      --all-campaigns harvests them as well, as this tool did before")
+    if counters.after_record:
+        lines.append(
+            f"  result files newer than their attempt on record : {counters.after_record}\n"
+            "      (rewritten by a later attempt that left no record, or copied since:\n"
+            "       for copied files the time says nothing about who wrote them)")
+    if counters.outlasting:
+        lines.append(
+            f"  result files holding more driving than their attempt lasted : {counters.outlasting} "
+            f"with {counters.outlasting_records} route records\n"
+            f"      (the routes' own durations add up to more than the attempt on record took, so\n"
+            f"       another attempt wrote them; {counters.outlasting_older} of these are among the "
+            f"files written before the\n       first attempt. This does not depend on file times, "
+            f"and by itself leaves nothing out)")
+    return lines
 
 
 def print_summary(rows, counters, out_paths):
@@ -502,7 +678,10 @@ def print_summary(rows, counters, out_paths):
     print(f"  corrupt / no _checkpoint                  : {counters.files_corrupt}")
     print(f"  empty (0 records)                         : {counters.files_empty}")
     print(f"Job references to a different attempt       : {counters.attempt_mismatches}")
-    print(f"Archived outputs of an earlier campaign     : {counters.other_campaign} (left out)")
+    fate = "kept: --all-campaigns" if counters.all_campaigns else "left out"
+    print(f"Archived outputs of an earlier campaign     : {counters.other_campaign} ({fate})")
+    for line in earlier_output_lines(counters):
+        print(line)
     print(f"Records seen (pre-dedupe)                   : {counters.records_seen}")
     print(f"Duplicate route-evals dropped (resumes)     : {counters.dupes_dropped}")
     print("-" * 74)
@@ -578,12 +757,19 @@ def main(argv):
     ap.add_argument("--dataset-dir", default=os.environ.get("DATASET_DIR", "dataset"),
                     help="dataset root where results.json live (default: dataset)")
     ap.add_argument("--routes-dir", help="route XML directory for this campaign")
+    ap.add_argument("--all-campaigns", action="store_true",
+                    help="also harvest output that an earlier queue left at the same paths "
+                         "(by default only what this queue's own attempts wrote is harvested)")
     args = ap.parse_args(argv)
 
     jobs = load_finished_jobs(args.queue)
-    rows, counters = harvest(jobs, args.dataset_dir, args.routes_dir)
+    rows, counters = harvest(jobs, args.dataset_dir, args.routes_dir, all_campaigns=args.all_campaigns)
     out_paths = write_outputs(rows, args.out_dir)
     print_summary(rows, counters, out_paths)
+    listing = write_doubts(counters, args.out_dir)
+    if listing:
+        print(f"Wrote {listing} (the result files counted above as older than the queue, "
+              f"or as holding more driving than their attempt lasted)")
     return 0
 
 

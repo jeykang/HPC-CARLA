@@ -336,10 +336,12 @@ def test_selftest_times_only_the_first_stale_reads(tmp_path, monkeypatch, capsys
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
 
+    # A clock in sixteenths of a second, which floats hold exactly: one tick for
+    # each 50 ms poll, none for the random pause that ends a round.
     clock, lookups = [0], []
     monkeypatch.setattr(tool, "time", types.SimpleNamespace(
-        time=lambda: clock[0] / 1000,
-        sleep=lambda seconds: clock.__setitem__(0, clock[0] + int(round(seconds * 1000))),
+        time=lambda: clock[0] / 16,
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + (seconds == 0.05)),
     ))
 
     def never_current(path):
@@ -348,12 +350,12 @@ def test_selftest_times_only_the_first_stale_reads(tmp_path, monkeypatch, capsys
 
     monkeypatch.setattr(tool, "read_counter", never_current)
     monkeypatch.setattr(tool, "TIMED_STALE_READS", 2)
-    monkeypatch.setattr(tool, "STALE_WAIT_SEC", 0.2)
+    monkeypatch.setattr(tool, "STALE_WAIT_SEC", 0.25)
     scratch = tmp_path / "selftest"
     scratch.mkdir()
     expect(tool.worker(str(scratch), 6), 0, "exit status of the task")
     seen = fields(capsys.readouterr().out)
-    expect((seen["rounds"], seen["stale_reads"], seen["longest_stale_ms"]), ("6", "6", "200"), "what the task reported")
+    expect((seen["rounds"], seen["stale_reads"], seen["longest_stale_ms"]), ("6", "6", "250"), "what the task reported")
     expect(len(lookups), 6 + 2 * 4, "lookups: one a round, and four more while each of the first two was followed")
 
 
