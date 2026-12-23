@@ -1,6 +1,7 @@
 """The operator CLI: which campaign it addresses, what `stop` is allowed to signal
 and cancel, and what `start` does with filters on an existing queue."""
 
+import fcntl
 import json
 import os
 import signal
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from audit_support import ROOT, ROUTE, expect, read_jobs, spawn
+from audit_support import ROOT, ROUTE, expect, read_jobs, spawn, wait_until
 
 SLEEPER = "import time; time.sleep(120)"
 
@@ -34,7 +35,7 @@ def cli(tmp_path):
     from continuous_cli import ContinuousCLI
 
     instance = ContinuousCLI(tmp_path)
-    instance.coordinator_script.write_text("sleep 120\n")
+    instance.coordinator_script.write_text("echo '[coordinator] node=here'\nsleep 120\n")
     return instance
 
 
@@ -163,9 +164,7 @@ def test_record_of_a_coordinator_that_is_gone_is_cleared(cli):
 
 
 def test_local_start_records_what_stop_checks(cli):
-    (cli.state_dir / "job_queue.json").write_text('{"jobs": []}')
-    with patch.object(cli, "check_prerequisites", return_value=True), patch.object(cli, "_setup_eval_env"):
-        assert cli.start(use_slurm=False)
+    assert start_locally(cli)
     pid = int((cli.state_dir / "coordinator.pid").read_text())
     try:
         meta = json.loads((cli.state_dir / "coordinator.meta.json").read_text())
@@ -186,6 +185,103 @@ def test_local_start_records_what_stop_checks(cli):
             os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+# ------------------------------------------------- start: did it really start
+
+
+def start_locally(cli):
+    (cli.state_dir / "job_queue.json").write_text('{"jobs": []}')
+    with patch.object(cli, "check_prerequisites", return_value=True), patch.object(cli, "_setup_eval_env"):
+        return cli.start(use_slurm=False)
+
+
+# A coordinator ends at once while another one owns the node. After a second
+# `start` by mistake, `start` said "Started" all the same and recorded the PID of
+# the process that had ended, so that `stop` no longer found the run that went on.
+def test_start_fails_while_another_coordinator_owns_the_node(cli, capsys):
+    running = coordinator(cli)
+    try:
+        record(cli, running)
+        before = {path.name: path.read_text() for path in cli.state_dir.glob("coordinator.*")}
+        cli.coordinator_script.write_text((ROOT / "continuous_collection_persistent.sh").read_text())
+        with open(cli.state_dir / "coordinator_node-A.lock", "w") as node_lock:
+            fcntl.flock(node_lock, fcntl.LOCK_EX)
+            expect(start_locally(cli), False, "result of a start beside a running coordinator")
+        said = capsys.readouterr()
+        assert "Started" not in said.out
+        assert "Not started" in said.err and "A coordinator already owns node-A" in said.err
+        after = {name: (cli.state_dir / name).read_text() for name in before}
+        expect(after, before, "records of the coordinator that is running")
+        expect(cli._coordinator_check(running.pid)[0], "ours", "verdict `stop` would come to")
+    finally:
+        reap(running)
+
+
+# A coordinator that was told to stop still owns the node while it shuts its CARLA
+# servers down, so `stop` followed by `start` left nothing running.
+def test_start_waits_for_a_coordinator_that_is_shutting_down(cli):
+    script = (ROOT / "continuous_collection_persistent.sh").read_text()
+    owned = script.index("\n", script.index('echo "[coordinator] node='))
+    cli.coordinator_script.write_text(script[:owned] + "\nsleep 120\n")
+    lock = cli.state_dir / "coordinator_node-A.lock"
+    ending = subprocess.Popen(["flock", str(lock), "sleep", "1"])
+    try:
+        wait_until(lambda: subprocess.run(["flock", "-n", str(lock), "true"]).returncode != 0)
+        began = time.monotonic()
+        assert start_locally(cli)
+        expect(0.3 < time.monotonic() - began < 8, True, "start returned once the coordinator owned the node")
+        pid = int((cli.state_dir / "coordinator.pid").read_text())
+        expect(cli._coordinator_check(pid)[0], "ours", "verdict on the coordinator that was started")
+        os.killpg(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    finally:
+        ending.wait()
+
+
+# Ctrl-C while `start` waits must not leave a coordinator that starts by itself later.
+def test_interrupted_start_leaves_no_coordinator(cli):
+    launched = []
+    cli.coordinator_script.write_text("sleep 120\n")
+
+    def interrupt(process, *args):
+        launched.append(process)
+        raise KeyboardInterrupt
+
+    with patch.object(cli, "_coordinator_gave_up", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+        start_locally(cli)
+    expect(launched[0].wait(timeout=10), -signal.SIGTERM, "exit status of the coordinator")
+    expect(records(cli), [], "coordinator records")
+
+
+# The example job script looked for the queue in collection_state/ whatever
+# $STATE_DIR said, found none, and built a smoke queue: with the command that
+# follows $STATE_DIR, and so over the queue that was there.
+@pytest.mark.parametrize("state,queue,expected", [
+    ("run1", True, ["start --local"]),
+    ("run1", False, ["reset --smoke", "start --local"]),
+    (None, True, ["start --local"]),
+])
+def test_example_job_script_uses_the_queue_of_the_campaign(tmp_path, monkeypatch, state, queue, expected):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "continuous_cli.py").write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        "state = Path(os.environ.get('STATE_DIR') or 'collection_state')\n"
+        "with open('calls', 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if 'start' in sys.argv: (state / 'coordinator.pid').write_text(str(2 ** 22 + 1))\n")   # ended already
+    directory = tmp_path / state if state else project / "collection_state"
+    directory.mkdir()
+    monkeypatch.delenv("STATE_DIR")
+    if state:
+        monkeypatch.setenv("STATE_DIR", str(directory))
+    if queue:
+        (directory / "job_queue.json").write_text("{}")
+    monkeypatch.setenv("SLURM_SUBMIT_DIR", str(project))
+    result = subprocess.run(["bash", str(ROOT / "examples" / "example_slurm_job.sh")], cwd=project,
+                            capture_output=True, text=True, timeout=20)
+    expect((result.returncode, result.stderr), (0, ""), "exit status and messages")
+    expect((project / "calls").read_text().splitlines(), expected, "commands run by the script")
 
 
 # ------------------------------------------------------- stop: the SLURM jobs

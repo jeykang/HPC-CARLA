@@ -213,7 +213,8 @@ still accepted and has no effect.
   run stops its idle CARLA servers and its metrics daemon when it ends; a server whose evaluation
   is still running is left up, and `stop --force` ends those too. `KEEP_CARLA_SERVERS=1` keeps
   the servers for the next local run. If a new run starts while such an evaluation is still going
-  on, that GPU takes no job until it has ended; `JOB_TIMEOUT_SEC` still applies to it.
+  on, that GPU takes no job until it has ended; `JOB_TIMEOUT_SEC` still applies to it. `start`
+  right after `stop` waits up to a minute for the earlier coordinator to end.
 - **Retrying.** `continuous_cli.py retry` puts every failed job back in the queue, for example after
   an outage that used up the automatic attempts. `--max-attempts N` leaves out jobs that have had N
   or more. A job beyond `JOB_MAX_ATTEMPTS` runs once per `retry`.
@@ -500,6 +501,13 @@ reproductions only; **none of them has run on a cluster yet**.
   once, so that two evaluators changed one simulation. A GPU now waits for such an evaluation. Its
   job was also recorded as completed when sensor writes had failed; it is now `failed` with
   `failure_kind` `storage`.
+- **`start --local` said "Started" when nothing ran.** The coordinator ends at once while another
+  one owns the machine, for example in `stop && start --local`, where the earlier one was still
+  shutting its CARLA servers down. `start` now waits for that, reports a coordinator that did not come
+  up, and no longer overwrites the record that `stop` needs to find the run that goes on.
+- **Example job script.** `examples/example_slurm_job.sh` looked for the queue in
+  `collection_state/` even with `STATE_DIR` set. Finding none, it built a smoke queue over the one in
+  `$STATE_DIR`.
 - **`retry`.** It skipped jobs with three or more attempts, which is what a job has used up when an
   outage fails it. It now takes every failed job unless `--max-attempts` is given.
 

@@ -54,6 +54,10 @@ set -euo pipefail
 export PROJECT_ROOT="${SLURM_SUBMIT_DIR:-$PWD}"
 cd "$PROJECT_ROOT"
 
+# STATE_DIR = where the job queue lives. Every part of the pipeline uses this
+# variable, so export it before `sbatch` to work on another campaign's queue.
+export STATE_DIR="${STATE_DIR:-$PROJECT_ROOT/collection_state}"
+
 # The CARLA Singularity image (built separately; ~6 GB). Override with --sif or
 # the CARLA_SIF env var if it lives elsewhere.
 export CARLA_SIF="${CARLA_SIF:-$PROJECT_ROOT/carla_official.sif}"
@@ -74,8 +78,8 @@ echo "[job] node=$(hostname) gpus=$GPUS_PER_NODE sif=$CARLA_SIF seed=$RUN_SEED t
 # of single-route jobs, ~1h). For a real run use a full `reset` (optionally
 # filtered: --agents tcp lav  --weather 0 1 2 ...). You can also run reset from
 # the login node before submitting.
-if [ ! -f collection_state/job_queue.json ]; then
-  echo "[job] no queue found; building a smoke queue"
+if [ ! -f "$STATE_DIR/job_queue.json" ]; then
+  echo "[job] no queue found in $STATE_DIR; building a smoke queue"
   python3 continuous_cli.py reset --smoke
 fi
 
@@ -85,17 +89,13 @@ fi
 #   spawns one agent worker per GPU, and supervises until the queue drains
 #   (in the background -- see the wait loop below).
 # (Use `start --slurm` instead — from the login node, NOT here — for multi-node.)
-rm -f collection_state/coordinator.pid   # never wait on a pid left by an earlier run
 python3 continuous_cli.py start --local
 
-# `start --local` launches the coordinator in the background and returns at
-# once. Block here until the coordinator exits (queue drained): when this batch
-# script ends, SLURM ends the job and kills everything still running in it.
-if [ ! -f collection_state/coordinator.pid ]; then
-  echo "[job] coordinator did not start (see the messages above)"
-  exit 1
-fi
-coord_pid="$(cat collection_state/coordinator.pid)"
+# `start --local` launches the coordinator in the background and returns as soon
+# as it is up. (If it does not come up, `start` fails and ends this script.)
+# Block here until the coordinator exits (queue drained): when this batch script
+# ends, SLURM ends the job and kills everything still running in it.
+coord_pid="$(cat "$STATE_DIR/coordinator.pid")"
 while kill -0 "$coord_pid" 2>/dev/null; do
   sleep 30
 done

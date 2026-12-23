@@ -18,8 +18,10 @@ NODE_ID=${SLURM_NODEID:-0}
 BASE_RPC_PORT=${BASE_RPC_PORT:-$((2000 + NODE_ID * 1000))}
 
 # Workers from overlapping allocations on the same node would share RPC ports.
+# (`start --local` sets a time to wait for a coordinator that is shutting down.)
 exec 9>"$STATE_DIR/coordinator_${NODE_NAME}.lock"
-flock -n 9 || { echo "A coordinator already owns $NODE_NAME" >&2; exit 1; }
+flock -n 9 || { (( ${COORDINATOR_LOCK_WAIT_SEC:-0} > 0 )) && flock -w "$COORDINATOR_LOCK_WAIT_SEC" 9; } \
+  || { echo "A coordinator already owns $NODE_NAME" >&2; exit 1; }
 echo "[coordinator] node=$NODE_NAME id=$NODE_ID gpus=$GPUS_PER_NODE base_rpc=$BASE_RPC_PORT"
 
 clog="$LOG_DIR/coordinator_${NODE_NAME}.log"

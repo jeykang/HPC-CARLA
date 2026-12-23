@@ -32,6 +32,13 @@ def spawn(argv):
     return child
 
 
+def wait_until(ready, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not ready():
+        assert time.monotonic() < deadline, "timed out waiting for a fixture process"
+        time.sleep(0.02)
+
+
 def read_jobs(path):
     return json.loads(path.read_text())["jobs"]
 

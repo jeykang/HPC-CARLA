@@ -623,31 +623,76 @@ class ContinuousCLI:
             if slurm_config and slurm_config.gpus_per_node:
                 os.environ['GPUS_PER_NODE'] = str(slurm_config.gpus_per_node)
             
+            # A coordinator that was told to stop keeps the node until it has shut
+            # its CARLA servers down, which can take half a minute. Wait for that,
+            # but not for a coordinator that is still on record: it runs on.
+            try:
+                recorded = int((self.state_dir / 'coordinator.pid').read_text().split()[0])
+                patience = 0 if self._coordinator_check(recorded)[0] == 'ours' else 60
+            except (OSError, ValueError, IndexError):
+                patience = 60
             with open(log_file, 'w') as log:
                 process = subprocess.Popen(['bash', str(self.coordinator_script)],
+                                         env=dict(os.environ, COORDINATOR_LOCK_WAIT_SEC=str(patience)),
                                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-                print(f"✓ Started with PID: {process.pid}")
-                print(f"✓ Log file: {log_file}")
-                print("Monitor with: python continuous_cli.py monitor")
-                
-                # Save PID for later. The pid file stays a bare number (scripts
-                # read it); the side file records which process that number
-                # meant, so `stop` never signals an unrelated program that was
-                # later given the same PID, or a process on another host.
-                pid_file = self.state_dir / 'coordinator.pid'
-                pid_file.write_text(str(process.pid))
-                try:
-                    (self.state_dir / 'coordinator.meta.json').write_text(json.dumps({
-                        'pid': process.pid,
-                        'host': os.uname().nodename,
-                        'start_ticks': self._proc_start_ticks(process.pid),
-                        'script': str(self.coordinator_script),
-                        'started_at': datetime.now().isoformat(),
-                    }))
-                except OSError as e:
-                    print(f"[start][WARN] could not record coordinator details: {e}")
+            try:
+                gave_up = self._coordinator_gave_up(process, log_file, patience + 10)
+            except KeyboardInterrupt:
+                # Left alone it would start the run later, with no record for `stop`.
+                os.killpg(process.pid, signal.SIGTERM)
+                raise
+            if gave_up:
+                # The records below stay as they are: they may name the
+                # coordinator that is running, and `stop` needs them.
+                print(f"✗ Not started: the coordinator ended at once (exit status {process.returncode}):",
+                      file=sys.stderr)
+                for line in log_file.read_text(errors='replace').splitlines()[-5:]:
+                    print(f"    {line}", file=sys.stderr)
+                print("  If another run owns this machine, stop it first.", file=sys.stderr)
+                return False
+            print(f"✓ Started with PID: {process.pid}")
+            print(f"✓ Log file: {log_file}")
+            print("Monitor with: python continuous_cli.py monitor")
+            
+            # Save PID for later. The pid file stays a bare number (scripts
+            # read it); the side file records which process that number
+            # meant, so `stop` never signals an unrelated program that was
+            # later given the same PID, or a process on another host.
+            pid_file = self.state_dir / 'coordinator.pid'
+            pid_file.write_text(str(process.pid))
+            try:
+                (self.state_dir / 'coordinator.meta.json').write_text(json.dumps({
+                    'pid': process.pid,
+                    'host': os.uname().nodename,
+                    'start_ticks': self._proc_start_ticks(process.pid),
+                    'script': str(self.coordinator_script),
+                    'started_at': datetime.now().isoformat(),
+                }))
+            except OSError as e:
+                print(f"[start][WARN] could not record coordinator details: {e}")
         
         return True
+
+    @staticmethod
+    def _coordinator_gave_up(process, log_file: Path, patience: float) -> bool:
+        """Whether a coordinator that was just launched has ended without taking this node.
+
+        It ends when another coordinator does not let go of the node's lock, and
+        reports `[coordinator] node=...` in its log as soon as it has the lock
+        itself. One that does neither within `patience` seconds counts as started.
+        """
+        began, told = time.monotonic(), False
+        while True:
+            ended = process.poll() is not None
+            if '[coordinator] node=' in log_file.read_text(errors='replace'):
+                return False
+            waited = time.monotonic() - began
+            if ended or waited > patience:
+                return ended
+            if waited > 2 and not told:
+                print("Waiting for an earlier coordinator on this machine to end...", flush=True)
+                told = True
+            time.sleep(0.05)
 
     def _filters_match_queue(self, agents, weather, routes) -> bool:
         """Refuse a start whose filters the existing queue would silently ignore.

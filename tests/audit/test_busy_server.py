@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timedelta
 
 import pytest
-from audit_support import ROOT, ROUTE, checkpoint, expect, read_jobs, spawn, write_jobs
+from audit_support import ROOT, ROUTE, checkpoint, expect, read_jobs, spawn, wait_until, write_jobs
 
 EVALUATOR = """\
 import os, sys, time
@@ -24,13 +24,6 @@ while not (here / "finish").exists() and time.monotonic() < deadline:
     time.sleep(0.02)
 output.write_text((here / "result.json").read_text())
 """
-
-
-def wait_until(ready, seconds=10):
-    deadline = time.monotonic() + seconds
-    while not ready():
-        assert time.monotonic() < deadline, "timed out waiting for a fixture process"
-        time.sleep(0.02)
 
 
 class Node:
