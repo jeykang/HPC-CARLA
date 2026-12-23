@@ -77,8 +77,13 @@ Each GPU runs one long-lived CARLA server that workers connect to, eliminating t
 startup. On the A100, GL-context creation segfaults intermittently (a host driver/rasteriser issue,
 not a code bug); `carla_server_manager.py` makes this **recoverable**: it kills the stale server,
 health-checks the reboot (port open *and* process still alive), retries, and **parks** a GPU that
-cannot boot (so it stops burning the queue) while periodically re-attempting. Per-GPU `HOME`
-isolation prevents shader-cache contention. See [`PAPER_REFERENCE.md` §9](PAPER_REFERENCE.md).
+cannot boot (so it stops burning the queue) while periodically re-attempting. A restart request
+(`restart-gpu`, the stall watchdog, or a job that ended with a simulator failure) replaces the
+server even when its port still answers, because a server can hang while its port still accepts
+connections.
+Each server is meant to have its own `HOME` (UE4 config, shader cache, lock files); whether it
+does depends on the container runtime, see [Changes since the paper](#changes-since-the-paper).
+See [`PAPER_REFERENCE.md` §9](PAPER_REFERENCE.md).
 
 ### How route evaluations are saved
 A job runs one agent through one route file in one weather preset. The routes run in sequence.
@@ -98,6 +103,31 @@ route again. Each attempt writes a fresh job directory. When the worker finds pr
 it moves the directory intact under `DATASET_DIR/.previous_attempts/` before starting the evaluator.
 A worker holds an exclusive file lock through evaluation, so another allocation can reclaim only
 abandoned attempts. Finish any allocation running the older worker before upgrading a shared queue.
+
+A failed attempt records why it failed in the job's `failure_kind`:
+
+| `failure_kind` | Meaning | What happens next |
+|---|---|---|
+| `timeout` | `JOB_TIMEOUT_SEC` expired | requeued while the job has attempts left (`JOB_MAX_ATTEMPTS`, default 3) |
+| `simulator` | a route is recorded as `Simulation crashed`, or the evaluator took its crash exit | requeued as above; the GPU's CARLA server is replaced first |
+| `no_result` | the evaluator ran but recorded no route (for example a client timeout on a hung server) | requeued as above; the server is replaced first |
+| `killed` | the evaluator died from a signal after recording routes | requeued as above |
+| `launch` | the evaluator exited within `LAUNCH_FAIL_SEC` (default 120 s) without recording a route | handed back without using an attempt, up to `JOB_MAX_LAUNCH_FAILURES` (default 3) times |
+| `agent` | the agent's code or configuration failed | final. If it failed within `LAUNCH_FAIL_SEC` and no route was driven, it is handed back like `launch` |
+| `storage` | sensor writes failed with an I/O error; the route records are intact, the saved sensor data is not | final; fix the storage, then `retry` |
+| `incomplete`, `evaluator`, `interrupted` | anything else | final |
+
+A requeued job starts its route file from the first route. Set `RESTART_SERVER_ON_SIM_FAILURE=0`
+to keep the server after a `simulator` or `no_result` failure.
+
+A worker whose jobs keep failing within seconds (a broken container, checkout or GPU) pauses
+instead of taking the next job: after `FAST_FAIL_LIMIT` (3) failures in a row that each ended
+within `FAST_FAIL_SEC` (120 s) it waits `FAST_FAIL_BACKOFF_SEC` (60 s, doubling up to
+`FAST_FAIL_BACKOFF_MAX_SEC`, 900 s) and then tries one job. After `FAST_FAIL_MAX_BACKOFFS` (6)
+pauses in a row it stops, about 45 minutes with the defaults. When every node of an allocation
+has no worker left and jobs are still pending, the coordinator ends the run with the queue
+intact. The health table shows such a worker as `degraded` while it pauses and `failed` once it
+has stopped.
 
 The harvester reads each attempt's seed from its manifest or queue entry. Older results without a
 recorded seed have a blank CSV field. The CSV also includes `route_geometry_id`, a hash of the town
@@ -162,6 +192,20 @@ The run is **resumable** (rerun `start` to reuse completed work) and self-balanc
 Persistent servers are the only mode. The `--persistent` flag that earlier versions required is
 still accepted and has no effect.
 
+- **Which campaign.** `continuous_cli.py` and `manage_continuous.py` use `STATE_DIR`, `LOG_DIR` and
+  `DATASET_DIR` when they are set, as the workers do. Without them they use `collection_state/`,
+  `logs/` and `dataset/` under the project root. `--project-root` and `--state-dir` name a
+  location explicitly.
+- **Filters.** `--agents`, `--weather` and `--routes` choose jobs when the queue is built
+  (`reset`, or `start --reset`). `start` with filters that do not describe the existing queue
+  stops with a message instead of running the queue as it is.
+- **Stopping.** `continuous_cli.py stop` cancels every SLURM job recorded for the campaign, not only
+  the latest, and exits non-zero if one could not be cancelled. For a run started without SLURM it
+  signals the coordinator only if the recorded PID still is that process on this host. A local
+  run stops its idle CARLA servers and its metrics daemon when it ends; a server whose evaluation
+  is still running is left up, and `stop --force` ends those too. `KEEP_CARLA_SERVERS=1` keeps
+  the servers for the next local run.
+
 **After / during a run — read the results:**
 ```bash
 python3 tools/harvest_results.py        # per-route scores (the real metric) + illumination coverage
@@ -172,6 +216,12 @@ python3 tools/sensitivity_matrix.py     # per-axis × per-agent difficulty sensi
 
 The outcome and failure-model tools treat a simulator crash as an infrastructure failure, not as
 the agent failing to drive (see [Changes since the paper](#changes-since-the-paper)).
+
+The dataset directory outlives a queue `reset`. `harvest_results.py`, `classify_outcomes.py`,
+`verification_report.py` and `paper_artifacts.py` report the current campaign, the one
+`job_queue.json` describes, and say how much they left out. `--all-campaigns` makes each of them
+include everything. A queue from before `reset` wrote campaign ids is scoped by time instead:
+see [Results after a queue reset](#changes-since-the-paper).
 
 **Running on a different cluster (L40S)?** See [`examples/CLUSTER_SETUP.md`](examples/CLUSTER_SETUP.md)
 and the one-file launcher [`examples/run_cluster.sh`](examples/run_cluster.sh) — edit one config
@@ -267,8 +317,19 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
   `completed` and `failed` jobs changes only for jobs that ran more than once.
 - **Sensor shards.** Each route of a job used to restart shard numbering at `shard_00000.tar`, so
   the routes of a multi-route job overwrote one another's sensor frames. This affects sensor data
-  written with sharding enabled, which has been the default since 2026-07-15. Driving scores in
-  `results.json` are not affected.
+  written with sharding enabled, which has been the default since 2026-07-15. The scores recorded
+  in `results.json` are not altered by it, but it kept many routes of the final campaign from
+  being driven (next item).
+- **Jobs ended by the stall watchdog.** The watchdog kills the evaluator when a job's directory has
+  gained no new file for 15 minutes. With the numbering above, a route no longer than an earlier
+  one of its job replaced files instead of adding any, so a job that finished one route after
+  another looked stalled. Numbering has continued from route to route since 2026-11-22, which ends
+  this. According to the exported job times of the final campaign, 1,635 of the 1,799 jobs that
+  failed outside Town06 and Town10 ended on the watchdog's polling clock, and 5 of the 1,785 jobs
+  on route files with more than two routes completed. The recorded scores are the evaluator's own.
+  What is missing are the later routes of each file and whatever was being driven at the kill, so
+  routes that take long are under-represented. See *Stall watchdog* in
+  [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md) (§9).
 - **Interrupted jobs.** With data collection on, `reclaim` used to record an interrupted job as
   completed once one of its routes had finished. It now requeues the job unless the whole route
   file was evaluated.
@@ -284,6 +345,131 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
   the node-local staging path containing the frames. Recover those frames while that node and
   staging volume are available.
 - **Launcher.** The non-persistent ("original") mode and its two scripts were removed.
+
+Fixes made on 2026-12-22, after a code review. They are covered by the tests in `tests/` and
+by local reproductions. **None of them has run on a cluster yet**; what that leaves open is
+listed in [`tests/README.md`](tests/README.md#what-the-tests-cannot-show).
+
+- **Results after a queue reset.** Job ids restart at 0 with every `reset` and the dataset
+  directory is kept. The first attempt of a new campaign archives whatever its job directory
+  already holds, and the harvest follows archived attempts by job id. Where the previous campaign
+  had given the same id to the same condition, the harvest read that campaign's routes as
+  earlier attempts of the new job, and kept them wherever they had got further than the new
+  attempt. The outcome and report tools scanned the whole dataset directory in any case.
+  `reset` now gives the queue a campaign id, which is also written to each job and each run
+  manifest. The harvest follows archived attempts only within the campaign, and the outcome and
+  report tools count only the campaign's run directories (`--all-campaigns` for everything).
+
+  A queue built before this change has no id, so its output is told from older output by time.
+  What was written before the queue's first attempt on record (the earliest `start_time` in
+  `job_queue.json` and `completed_jobs.json`) is left out, with five minutes allowed for clocks
+  that disagree. For runs made since attempts have ids (2026-11-30) the time is the manifest's
+  `created_at`, and an attempt the queue has on record is never left out. For earlier runs it is
+  the modification time of `results.json`: that code reused an existing job directory on a first
+  attempt and rewrote `manifest.json` at once, but `results.json` only when the evaluator had
+  connected to CARLA and started its route list. A job that died before that kept the file it
+  found, and the harvest read it as the job's result. The final campaign above ran on that code,
+  and its dataset directory had not been cleared: the output of the illumination test
+  (`routes_town02_illum.xml` and `routes_town05_illum.xml` in weathers 0, 1 and 14) was still there.
+  **Its exported job times and route results show no result that came from such a file**
+  (*Output from before the queue* in [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md)). That evidence is
+  indirect. With that campaign's `collection_state` and dataset directories still in place, this
+  checks the files themselves without changing either (`--out-dir` keeps the earlier CSV from
+  being overwritten):
+
+  ```bash
+  python3 tools/harvest_results.py --queue collection_state/job_queue.json --dataset-dir dataset --out-dir harvest_check
+  ```
+
+  The summary gives the first attempt on record and the number of result files and route records
+  written before it; `harvest_check/result_files_in_doubt.csv` lists them. File times do not
+  survive a copy that resets them, so the summary also counts result files that are newer than
+  the attempt on record for them, and result files whose routes add up to more driving time than
+  that attempt lasted. The last count does not depend on file times, and by itself leaves nothing
+  out: a later attempt that left no record produces it as well. A job of that campaign that has
+  since been run again is compared with its last attempt of that time, not with the new one, and
+  is in neither count where that attempt left no record (it was still running when its
+  allocation ended).
+
+  **The check needs that campaign's files in the dataset directory: run it before the directory
+  is cleared.** A `reset` does not end the possibility. It used to overwrite `job_queue.json` and
+  `completed_jobs.json`, the only record of when each attempt ran; it now keeps both in
+  `collection_state/previous_queues/<UTC time>/` when a job of the queue was ever started, and
+  says where. Jobs of the next queue move aside what they find at their paths (to
+  `dataset/.previous_attempts/`); the harvest of a kept queue follows those moves, and its summary
+  counts the paths concerned and how many of the queue's own directories it found. For a queue
+  without a campaign id, `status` and `reset` print the command with the paths filled in:
+
+  ```bash
+  python3 tools/harvest_results.py --queue collection_state/previous_queues/<UTC time>/job_queue.json --dataset-dir dataset --out-dir harvest_check
+  ```
+
+  The kept directories are small and nothing reads them by itself; delete them when they are no
+  longer wanted. In a queue of that campaign that is continued instead of replaced, a job that
+  was taken again but could not start (its CARLA server was down) used to lose its earlier
+  routes from the harvest until its next attempt started; they are now read where they are.
+- **Failed attempts.** Timeouts used to be the only failures that were retried. Simulator crashes,
+  runs without a result and killed evaluators are now retried as well, an attempt that never
+  started driving is handed back unspent, and a simulator failure replaces the CARLA server. See
+  the `failure_kind` table above. One consequence: a job that can never start is tried up to three
+  times before it fails.
+- **A worker that cannot run jobs.** One worker with a broken container or GPU used to take a job
+  every few seconds and mark the whole queue failed. It now pauses and then stops (see above).
+- **Restart requests.** A restart request from `restart-gpu` or the watchdog used to be dropped
+  when the server's port still answered, which is the case of a server that hangs without
+  exiting. The worker now replaces the server (`carla_server_manager.py ensure --force`), and a
+  job that ends with a simulator failure makes the same request.
+- **Stall watchdog.** The watchdog tracked progress per job directory. A retry reuses the
+  directory and starts it empty, so when the same GPU ran the job again its file count stayed
+  below the previous attempt's and the healthy retry could be killed as stalled. The watchdog now
+  follows the attempt.
+- **Per-GPU `HOME`.** The per-GPU directory was bound into the container, but `HOME` was requested
+  through `SINGULARITYENV_HOME`, which the runtime refuses: the server logs carry `WARNING:
+  Overriding HOME environment variable with SINGULARITYENV_HOME is not permitted`. The servers
+  therefore shared the host home. Before it launches a server, the launcher now starts a
+  throwaway container with `--home <dir>:/carla_home` and uses `--home` if `HOME` reads
+  `/carla_home` there and a file written to it appears in the per-GPU directory. Otherwise it
+  keeps the previous launch and says so in the log. That check shows what the runtime does, not
+  that CARLA boots with `--home`, so a boot that fails with it is repeated with the previous
+  launch, which keeps all of its `CARLA_BOOT_ATTEMPTS`; the boot telemetry
+  (`metrics/servers/<node>/carla_pool.jsonl`) records which of the two each launch used
+  (`home_mode`). `CARLA_HOME_MODE=flag` or `=bind` skips the check and forces one or the other.
+- **GPU selection and driver library.** A worker's GPU ordinal is now mapped through the
+  `CUDA_VISIBLE_DEVICES` the scheduler handed the job, instead of being used as the device index.
+  A list that names fewer devices than the node runs workers on is ignored, with a message in the
+  log, and the ordinals are used as before.
+  The evaluator's `libnvidia-gpucomp` bind is looked up on the compute node that runs it, not
+  written into the job script on the login node with one driver version. `HPC_CARLA_GPUCOMP_LIB`
+  still overrides it.
+- **Agent memory.** The evaluator builds a new agent, with its own copy of the model, for every
+  route of a route file, and each finished route's agent stayed referenced until the job ended.
+  A GPU memory trace of a 14-route CILRS job on an A100 showed the evaluator growing by about
+  50 MiB per route. The agent now drops its model when the route ends and the evaluator drops the
+  agent.
+- **Pipeline arguments.** A step's YAML `args` must match its constructor. A misspelled name used
+  to build the step with its defaults without any message; it is now an error at agent start-up,
+  and `tools/validate_config.py` reports it before a job is submitted.
+- **Failed sensor writes.** An I/O error while saving sensor data (quota, a full filesystem) used
+  to be recorded as `Agent crashed` for the route. The agent now keeps driving and leaves a note,
+  and the scheduler records the job as failed with `failure_kind` `storage`.
+- **Command line.** See [Usage](#usage) for the directories the tools address, `start` with
+  filters, and what `stop` signals and cancels.
+- **Scheduler lock.** Every node of a run updates the queue under one `flock` in the state
+  directory, which is only safe if the filesystem makes that lock exclusive between nodes.
+  [`tools/fs_lock_selftest.py`](tools/fs_lock_selftest.py) checks this from several nodes
+  without a GPU (see [`examples/CLUSTER_SETUP.md`](examples/CLUSTER_SETUP.md)). During a run, a
+  lock holder that finds another holder's identity on the lock writes
+  `collection_state/lock_violation.json`; workers then take no more jobs and the coordinators
+  stop. `start` refuses while that file exists. The self-test also reports whether a node can
+  still read the queue as it was before another node replaced it (`stale_reads`). For a
+  filesystem where it can, `STATE_FS_SETTLE_SEC=<seconds>` makes every lock holder wait that
+  long before it reads the queue (off by default). A multi-node job runs the same measurement
+  on its own nodes before it starts any worker
+  ([`tools/fs_preflight.py`](tools/fs_preflight.py), `[fs-check]` lines in the job output): if
+  it finds stale reads it stores a pause in `collection_state/fs_settle.json`, which every
+  scheduler process then takes; if it finds the lock failing it warns and goes on, or stops the
+  job with `FS_PREFLIGHT=strict`; `FS_PREFLIGHT=off` skips it. This check has only run against a
+  stand-in for `srun`.
 
 ---
 

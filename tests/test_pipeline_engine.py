@@ -13,7 +13,7 @@ _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "leaderboard"))
 
 from team_code.pipeline_engine import (  # noqa: E402
-    PipelineEngine, FixedControl, dynamic_import, PIPELINE_STOP_KEY,
+    PipelineEngine, FixedControl, dynamic_import, instantiate, PIPELINE_STOP_KEY,
 )
 
 
@@ -125,6 +125,94 @@ def test_args_setattr_fallback():
     eng = PipelineEngine([{"module": "team_code.pipeline_engine", "class": "FixedControl"}])
     eng._modules = [NoArgs()]
     eng.run({})  # no exception
+
+
+# --- a step's YAML args must fit its constructor ------------------------------
+class _Gains:
+    def __init__(self, turn_kp=1.25, max_throttle=0.75):
+        self.turn_kp, self.max_throttle = turn_kp, max_throttle
+
+
+class _NeedsCheckpoint:
+    def __init__(self, checkpoint, device="cuda"):
+        self.checkpoint, self.device = checkpoint, device
+
+
+class _TakesAnything:
+    def __init__(self, **options):
+        self.options = options
+
+
+class _NoConstructor:
+    gain = 1.0
+
+
+class _ChecksItsValues:
+    def __init__(self, gain=1.0):
+        if not isinstance(gain, float):
+            raise TypeError("gain must be a float")
+        self.gain = gain
+
+
+def _rejected(cls, args):
+    try:
+        instantiate(cls, args)
+    except ValueError as exc:
+        return str(exc)
+    raise AssertionError(f"{cls.__name__}({args}) must be rejected")
+
+
+def test_misspelled_argument_is_an_error_not_a_default():
+    # `turn_KP` used to raise TypeError inside the engine, which then built
+    # _Gains() with its defaults and set a stray attribute: the step drove with
+    # turn_kp=1.25 and nothing said so.
+    message = _rejected(_Gains, {"turn_KP": 2.0, "max_throttle": 0.5})
+    assert "'turn_KP'" in message and "accepted: turn_kp, max_throttle" in message, message
+
+
+def test_missing_required_argument_is_named():
+    message = _rejected(_NeedsCheckpoint, {"device": "cpu"})
+    assert "missing required argument 'checkpoint'" in message, message
+
+
+def test_matching_arguments_reach_the_constructor():
+    step = instantiate(_Gains, {"turn_kp": 2.0})
+    assert (step.turn_kp, step.max_throttle) == (2.0, 0.75)
+
+
+def test_constructor_with_kwargs_takes_any_name():
+    assert instantiate(_TakesAnything, {"anything": 1}).options == {"anything": 1}
+
+
+def test_class_without_constructor_is_configured_by_attribute():
+    step = instantiate(_NoConstructor, {"gain": 3.0})
+    assert step.gain == 3.0 and _NoConstructor.gain == 1.0
+
+
+def test_type_error_inside_a_constructor_is_not_swallowed():
+    # Used to be read as "wrong arguments": the step was built with defaults
+    # and the rejected value was then set on it as an attribute.
+    try:
+        instantiate(_ChecksItsValues, {"gain": "high"})
+    except TypeError as exc:
+        assert "must be a float" in str(exc)
+        return
+    raise AssertionError("a TypeError raised by the constructor must propagate")
+
+
+def test_build_names_the_step_and_the_argument():
+    eng = PipelineEngine([
+        {"module": "team_code.pipeline_engine", "class": "FixedControl"},
+        {"module": "team_code.pipeline_engine", "class": "FixedControl",
+         "args": {"steer": 0.2, "throtle": 0.5}},
+    ])
+    try:
+        eng.build()
+    except ValueError as exc:
+        message = str(exc)
+        assert "pipeline step 1" in message and "'throtle'" in message and "throttle" in message, message
+        return
+    raise AssertionError("build() must reject a step with a misspelled argument")
 
 
 def _run_all():

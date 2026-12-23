@@ -7,11 +7,12 @@ Commands:
   start   -- launch a per-GPU server pool
   stop    -- stop anything we launched (best-effort)
   health  -- quick status of known servers (by port reachability)
-  ensure  -- idempotently ensure a server exists for ONE gpu (used by workers)
+  ensure  -- idempotently ensure a server exists for ONE gpu (used by workers);
+             with --force, replace the server even if it still listens
 """
 
 import fcntl
-from hpc_metrics import append_event, iso_now
+from hpc_metrics import append_event, find_gpucomp, iso_now, visible_gpu_device
 import os, sys, json, time, socket, signal, subprocess, argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -207,15 +208,99 @@ def _gpu_home(gpu_id: int) -> Path:
     boot lockups on a multi-GPU node. Give each GPU its own directory instead."""
     return STATE_DIR / "ue4_home" / NODE_NAME / f"gpu{gpu_id}"
 
+HOME_DEST = "/carla_home"
+_HOME_FLAG: Dict[str, bool] = {}   # outcome of the --home check, once per process
+_HOME_LAUNCH: Dict[int, str] = {}  # how each GPU's latest launch mounted its home: "flag" or "bind"
+_HOME_FALLBACK = set()             # GPUs put back on the plain bind after a failed --home boot
+
+
+def _home_mode() -> str:
+    return os.environ.get("CARLA_HOME_MODE", "auto").strip().lower()
+
+
+def _home_flag_usable(gpu_id: int) -> bool:
+    """True when `--home <dir>:/carla_home` really gives the container that HOME.
+
+    Binding the per-GPU directory at /carla_home is not enough: the runtime
+    refuses SINGULARITYENV_HOME ("Overriding HOME environment variable with
+    SINGULARITYENV_HOME is not permitted" in every server log), so HOME stayed
+    the shared host home and all servers kept sharing ~/.config/Epic. `--home`
+    is the supported way to set it. Whether a site permits a custom home is
+    runtime configuration, so check with a throwaway container before relying
+    on it: HOME must read /carla_home inside, and a file written there must
+    appear in the per-GPU directory outside. When the check fails the launch
+    keeps the old bind, which is no worse than before.
+
+    CARLA_HOME_MODE=flag or =bind skips the check and forces one or the other.
+    """
+    mode = _home_mode()
+    if mode in ("flag", "bind"):
+        return mode == "flag"
+    if gpu_id in _HOME_FALLBACK:      # a boot with --home failed (see ensure)
+        return False
+    if "ok" not in _HOME_FLAG:
+        home = _gpu_home(gpu_id)
+        marker = f".home_check_{os.getpid()}"
+        ok, why = False, ""
+        try:
+            home.mkdir(parents=True, exist_ok=True)
+            probe = subprocess.run(
+                ["singularity", "exec", "--home", f"{home}:{HOME_DEST}", SIF_PATH, "sh", "-c",
+                 f'test "$HOME" = {HOME_DEST} && : > "$HOME/{marker}"'],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=int(os.environ.get("CARLA_HOME_CHECK_TIMEOUT_SEC", "120")))
+            ok = probe.returncode == 0 and (home / marker).exists()
+            if not ok:
+                last = (probe.stderr or "").strip().splitlines()[-1:]
+                why = last[0] if last else f"exit code {probe.returncode}"
+        except Exception as exc:   # runtime missing, timeout, unwritable directory, ...
+            why = f"{type(exc).__name__}: {exc}"
+        finally:
+            try:
+                (home / marker).unlink()
+            except OSError:
+                pass
+        _HOME_FLAG["ok"] = ok
+        if ok:
+            print(f"[server_manager] per-GPU HOME: --home {HOME_DEST} verified", flush=True)
+        else:
+            print(f"[server_manager] per-GPU HOME: --home check failed ({why}); servers keep the "
+                  f"shared host HOME (bind only). Set CARLA_HOME_MODE=flag to force --home.",
+                  file=sys.stderr, flush=True)
+    return _HOME_FLAG["ok"]
+
+
+def _fall_back_to_shared_home(gpu_id: int) -> bool:
+    """After a failed boot: put this GPU back on the launch that ran before.
+
+    The throwaway-container check shows that the runtime honours --home, not
+    that CARLA boots with it: nothing here has started a server that way on a
+    cluster. A boot that fails with --home is therefore repeated with the plain
+    bind (HOME shared, as it always was), so the option can cost one boot
+    attempt but cannot be what parks a GPU. Applies to this process only; the
+    next launch tries --home again. Not done when CARLA_HOME_MODE=flag forces
+    the option. Returns True when the GPU was switched.
+    """
+    if _HOME_LAUNCH.get(gpu_id) != "flag" or _home_mode() == "flag":
+        return False
+    _HOME_FALLBACK.add(gpu_id)
+    print(f"[server_manager] gpu{gpu_id}: the boot with --home failed; repeating it with the "
+          f"shared-HOME launch (bind only). Set CARLA_HOME_MODE=bind to skip --home altogether.",
+          file=sys.stderr, flush=True)
+    return True
+
+
 def _container_env_for_gpu(gpu_id: int) -> Dict[str, str]:
     """
     Pass GPU selection and headless SDL into the container.
     NOTE: We do NOT set CARLA_ROOT here — container's %environment handles it.
     """
     env = os.environ.copy()
+    # The worker's ordinal is not always the device index (see visible_gpu_device).
+    device = visible_gpu_device(gpu_id)
     env.update({
-        "SINGULARITYENV_CUDA_VISIBLE_DEVICES": str(gpu_id),
-        "SINGULARITYENV_NVIDIA_VISIBLE_DEVICES": str(gpu_id),
+        "SINGULARITYENV_CUDA_VISIBLE_DEVICES": device,
+        "SINGULARITYENV_NVIDIA_VISIBLE_DEVICES": device,
         "SINGULARITYENV_SDL_VIDEODRIVER": "offscreen",
         "SINGULARITYENV_SDL_AUDIODRIVER": "dummy",
         "SINGULARITYENV_DISABLE_PYTHON": "1",   # CARLA binary only
@@ -231,53 +316,27 @@ def _container_env_for_gpu(gpu_id: int) -> Dict[str, str]:
         # Mirror for Apptainer
         "APPTAINERENV___EGL_VENDOR_LIBRARY_FILENAMES": "/workspace/nvidia_egl_vendor.json",
         "APPTAINERENV_VK_ICD_FILENAMES": "/workspace/nvidia_icd.json",
-        # Isolated per-GPU HOME/tmp/shader-cache (bound at /carla_home in
+        # Isolated per-GPU tmp/shader-cache (mounted at /carla_home in
         # _build_run_args) so 8 UE4 instances don't collide on shared
-        # ~/.config/Epic, ~/.cache and lock files -> correlated boot lockups.
-        "SINGULARITYENV_HOME": "/carla_home",
-        "SINGULARITYENV_TMPDIR": "/carla_home/tmp",
-        "SINGULARITYENV_XDG_CACHE_HOME": "/carla_home/.cache",
-        "APPTAINERENV_HOME": "/carla_home",
-        "APPTAINERENV_TMPDIR": "/carla_home/tmp",
-        "APPTAINERENV_XDG_CACHE_HOME": "/carla_home/.cache",
+        # ~/.cache and lock files -> correlated boot lockups.
+        "SINGULARITYENV_TMPDIR": f"{HOME_DEST}/tmp",
+        "SINGULARITYENV_XDG_CACHE_HOME": f"{HOME_DEST}/.cache",
+        "APPTAINERENV_TMPDIR": f"{HOME_DEST}/tmp",
+        "APPTAINERENV_XDG_CACHE_HOME": f"{HOME_DEST}/.cache",
     })
+    if not _home_flag_usable(gpu_id):
+        # Legacy launch, unchanged: the runtime ignores these two (HOME cannot be
+        # overridden through the environment), they are kept only so that this
+        # path stays exactly what ran before.
+        env["SINGULARITYENV_HOME"] = HOME_DEST
+        env["APPTAINERENV_HOME"] = HOME_DEST
     # Prevent core dumps inside container
     env["SINGULARITYENV_ULIMIT_CORE"] = "0"
     return env
 
 def _find_gpucomp() -> Optional[str]:
-    """Locate libnvidia-gpucomp.so.<driver> for the current node's NVIDIA driver.
-
-    The filename embeds the driver version and the directory varies by node type
-    (e.g. 575.57.08 under /usr/lib/x86_64-linux-gnu on L40S nodes, 580.82.07 under
-    /cm/local/apps/cuda/libs/current/lib64 on H100 nodes), so we search the loader
-    cache and known locations rather than hardcode a single path. Returns the
-    absolute path, or None if not found.
-    """
-    import glob
-    import subprocess
-    # 1) ldconfig cache - most reliable; respects the node's configured lib paths.
-    try:
-        out = subprocess.run(
-            ["ldconfig", "-p"], capture_output=True, text=True, timeout=10
-        ).stdout
-        for line in out.splitlines():
-            if "libnvidia-gpucomp.so" in line and "=>" in line:
-                path = line.split("=>")[-1].strip()
-                if os.path.exists(path):
-                    return path
-    except Exception:
-        pass
-    # 2) Fallback: glob known locations (L40S, H100/Bright-cluster, RHEL).
-    for pattern in (
-        "/usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.*",
-        "/cm/local/apps/cuda/libs/current/lib64/libnvidia-gpucomp.so.*",
-        "/usr/lib64/libnvidia-gpucomp.so.*",
-    ):
-        hits = sorted(glob.glob(pattern))
-        if hits:
-            return hits[0]
-    return None
+    """libnvidia-gpucomp.so.<driver> on this node, or None (see hpc_metrics.find_gpucomp)."""
+    return find_gpucomp()
 
 
 def _build_run_args(gpu_id: int, rpc: int, tm: int) -> List[str]:
@@ -288,8 +347,15 @@ def _build_run_args(gpu_id: int, rpc: int, tm: int) -> List[str]:
     args = [
         "singularity", "run", "--nv",
         "-B", f"{str(PROJECT_ROOT)}:/workspace",  # project tree at /workspace for sidecars
-        "-B", f"{_gpu_home(gpu_id)}:/carla_home", # isolated per-GPU HOME (shader cache, locks)
     ]
+    # Isolated per-GPU HOME (UE4 config, shader cache, locks). --home both mounts
+    # the directory and makes it HOME; the plain bind only mounts it.
+    if _home_flag_usable(gpu_id):
+        args += ["--home", f"{_gpu_home(gpu_id)}:{HOME_DEST}"]
+        _HOME_LAUNCH[gpu_id] = "flag"
+    else:
+        args += ["-B", f"{_gpu_home(gpu_id)}:{HOME_DEST}"]
+        _HOME_LAUNCH[gpu_id] = "bind"
     # The NVIDIA driver requires libnvidia-gpucomp.so but the cluster's --nv
     # (legacy nvliblist.conf) doesn't auto-bind it. Without this, UE4's GL/Vulkan
     # RHI dlopens libGLX_nvidia which then can't resolve gpucomp, and CARLA
@@ -383,14 +449,76 @@ def start_pool(gpus: List[int], base: int, spacing: int, tm_off: int) -> Dict[st
             started[str(gid)] = {"rpc_port": rpc, "tm_port": tm, "pid": rec.get("pid"), "listening": rc == 0}
     return started
 
-def stop_pool() -> None:
+def _evaluator_pids_on_port(rpc: int) -> List[int]:
+    """PIDs of leaderboard evaluators that were started against this RPC port.
+
+    Matched on argv: a token naming leaderboard_evaluator plus `--port <rpc>`
+    as separate tokens (or `--port=<rpc>`). The shell wrappers around the
+    evaluator carry the whole command as ONE token, so only the evaluator
+    process itself matches.
+    """
+    want = str(rpc).encode()
+    me = os.getpid()
+    pids = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return pids
+    for name in names:
+        if not name.isdigit() or int(name) == me:
+            continue
+        try:
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if not any(b"leaderboard_evaluator" in arg for arg in argv):
+            continue
+        for i, arg in enumerate(argv):
+            if arg == b"--port=" + want or (arg == b"--port" and argv[i + 1:i + 2] == [want]):
+                pids.append(int(name))
+                break
+    return pids
+
+
+def _kill_evaluators(pids: List[int]) -> None:
+    """SIGKILL each evaluator's process group (the scheduler starts every
+    evaluator in a session of its own), never the caller's own group."""
+    for pid in pids:
+        try:
+            group = os.getpgid(pid)
+            if group != os.getpgrp():
+                os.killpg(group, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> None:
+    """Stop this node's servers.
+
+    idle_only:    leave a server whose evaluator is still running (an in-flight
+                  job may finish; the caller is told which servers stayed up).
+    kill_clients: end those evaluators first, then stop every server.
+    """
     state = _read_state()
     for rec in (state.get("servers") or {}).values():
         # Signalling only the recorded pid (the `singularity run` session leader)
         # leaves the CarlaUE4 child running, and that pid may be stale. Reuse the
         # port-matched group kill the relaunch path uses instead.
         try:
-            _kill_gpu_server(int(rec["gpu"]), int(rec["rpc_port"]))
+            gpu, rpc = int(rec["gpu"]), int(rec["rpc_port"])
+            clients = _evaluator_pids_on_port(rpc) if (idle_only or kill_clients) else []
+            if clients and kill_clients:
+                print(f"[server_manager] gpu{gpu}: ending evaluator pid(s) {clients} on rpc {rpc}", flush=True)
+                _kill_evaluators(clients)
+                clients = []
+            if clients:
+                print(f"[server_manager] gpu{gpu}: evaluator pid(s) {clients} still running on rpc {rpc}; "
+                      f"server left up", flush=True)
+                continue
+            _kill_gpu_server(gpu, rpc)
         except Exception:
             pass
     # State file left in place for health checks
@@ -404,13 +532,21 @@ def health() -> int:
         print(f"gpu{k}: rpc={rpc} tm={rec.get('tm_port')} pid={rec.get('pid')} {'OK' if ok else 'DOWN'}")
     return 0
 
-def ensure(gpu_id: int, base: int, spacing: int, tm_off: int) -> int:
+def ensure(gpu_id: int, base: int, spacing: int, tm_off: int, force: bool = False) -> int:
     rpc, tm = _derive_ports(gpu_id, base, spacing, tm_off)
     # Trust an existing listener -- UNLESS the process behind it is wedged
     # (uninterruptible D-state / zombie). An open socket does not mean the GPU is
     # alive: a wedged server keeps its port open while the next job hangs on it, and
     # reusing it is exactly what accumulates into a "Kill task failed" node drain.
-    if is_port_open("127.0.0.1", rpc):
+    #
+    # force=True is an explicit restart request (operator `restart-gpu`, or a
+    # job that ended with a simulator failure): a server can hang while its
+    # socket still accepts connections and its process is not in D/Z state, so
+    # the listener is not trusted and the boot loop below replaces it.
+    if force:
+        print(f"[server_manager] gpu{gpu_id}: restart requested; replacing the server on rpc {rpc}",
+              flush=True)
+    elif is_port_open("127.0.0.1", rpc):
         wedged = _wedged_pid_on_port(rpc)
         if wedged is None:
             _clear_park(gpu_id)
@@ -422,18 +558,23 @@ def ensure(gpu_id: int, base: int, spacing: int, tm_off: int) -> int:
             return 3                        # wedged + unkillable -> parked; stop here
     attempts = int(os.environ.get("CARLA_BOOT_ATTEMPTS", "3"))
     timeout  = int(os.environ.get("CARLA_BOOT_TIMEOUT_SEC", "120"))
-    for attempt in range(1, attempts + 1):
+    attempt = 0
+    while attempt < attempts:
+        attempt += 1
         if _kill_gpu_server(gpu_id, rpc) is False or is_port_open("127.0.0.1", tm):
             _park_gpu(gpu_id, f"port pair {rpc}/{tm} unavailable")
             return 3
         begin = time.monotonic()
         print(f"[server_manager] gpu{gpu_id}: launch attempt {attempt}/{attempts} on rpc {rpc}")
+        _HOME_LAUNCH.pop(gpu_id, None)
         pid = start_one(gpu_id, rpc, tm)
         healthy = bool(pid and _wait_healthy(rpc, pid, timeout))
         try:
             append_event(STATE_DIR / "metrics" / "servers" / NODE_NAME / "carla_pool.jsonl", {
                 "event": "boot", "ts": iso_now(), "node": NODE_NAME, "gpu_id": gpu_id,
                 "rpc_port": rpc, "listening": healthy, "ready_seconds": time.monotonic() - begin,
+                # "flag": launched with --home; "bind": the shared-HOME launch.
+                "home_mode": _HOME_LAUNCH.get(gpu_id),
                 "slurm_job_id": os.environ.get("SLURM_JOB_ID")})
         except OSError as exc:
             print(f"[server_manager] could not record boot telemetry: {exc}", file=sys.stderr)
@@ -443,6 +584,10 @@ def ensure(gpu_id: int, base: int, spacing: int, tm_off: int) -> int:
             return 0
         print(f"[server_manager] gpu{gpu_id}: boot attempt {attempt} failed", file=sys.stderr)
         _kill_gpu_server(gpu_id, rpc)   # tidy the failed attempt before retrying
+        if _fall_back_to_shared_home(gpu_id):
+            # The launch that ran before keeps all of its attempts: the failed
+            # one tried an option that this site may not be able to boot with.
+            attempt -= 1
     # Every attempt segfaulted on boot -> park the GPU so workers stop throwing
     # jobs at it (which would just fast-fail and burn the queue). The worker
     # periodically re-runs ensure(); a later success clears the park.
@@ -460,7 +605,11 @@ def parse_args():
     sp.add_argument("--port-spacing", type=int, default=DEFAULT_SPACING)
     sp.add_argument("--tm-offset", type=int, default=DEFAULT_TM_OFFSET)
 
-    sub.add_parser("stop", help="stop persistent server pool")
+    st = sub.add_parser("stop", help="stop persistent server pool")
+    st.add_argument("--idle-only", action="store_true",
+                    help="leave servers whose evaluator is still running")
+    st.add_argument("--kill-clients", action="store_true",
+                    help="end the evaluators attached to the servers first")
     sub.add_parser("health", help="check pool health")
 
     se = sub.add_parser("ensure", help="ensure a server exists for ONE gpu")
@@ -468,6 +617,8 @@ def parse_args():
     se.add_argument("--base-rpc-port", type=int, default=DEFAULT_BASE)
     se.add_argument("--port-spacing", type=int, default=DEFAULT_SPACING)
     se.add_argument("--tm-offset", type=int, default=DEFAULT_TM_OFFSET)
+    se.add_argument("--force", action="store_true",
+                    help="replace the server even if its RPC port still accepts connections")
 
     return p.parse_args()
 
@@ -479,11 +630,12 @@ def main():
         print(json.dumps({"started": info}, indent=2))
         return 0
     if args.cmd == "stop":
-        stop_pool(); print("STOPPED"); return 0
+        stop_pool(idle_only=args.idle_only, kill_clients=args.kill_clients); print("STOPPED"); return 0
     if args.cmd == "health":
         return health()
     if args.cmd == "ensure":
-        return ensure(args.gpu, args.base_rpc_port, args.port_spacing, args.tm_offset)
+        return ensure(args.gpu, args.base_rpc_port, args.port_spacing, args.tm_offset,
+                      force=args.force)
     return 0
 
 if __name__ == "__main__":

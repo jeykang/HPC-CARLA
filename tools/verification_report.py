@@ -52,10 +52,13 @@ def _weather_bucket(weather):
         return "?"
 
 
-def collect_rows(dataset_root):
-    """One row per run dir: dims + classified outcomes + valid-route scores."""
+def collect_rows(dataset_root, all_campaigns=False):
+    """One row per run dir: dims + classified outcomes + valid-route scores.
+
+    Only the current campaign's directories unless all_campaigns is set (see
+    classify_outcomes.discover_run_dirs)."""
     rows = []
-    for run_dir in co.discover_run_dirs(dataset_root):
+    for run_dir in co.discover_run_dirs(dataset_root, all_campaigns=all_campaigns):
         agent, town, weather, rtype, stem = _dims_from_path(run_dir, dataset_root)
         info = co.classify_run_dir(run_dir)
         rows.append({
@@ -181,9 +184,13 @@ def main(argv):
     ap.add_argument("--dataset", default=os.environ.get("DATASET_DIR", "dataset"))
     ap.add_argument("--outdir", default="report")
     ap.add_argument("--ts", default=None, help="timestamp tag for filenames")
+    ap.add_argument("--all-campaigns", action="store_true",
+                    help="include run directories that the current campaign did not write")
     args = ap.parse_args(argv)
 
-    rows = collect_rows(args.dataset)
+    rows = collect_rows(args.dataset, all_campaigns=args.all_campaigns)
+    if co.campaign_note():
+        print(co.campaign_note(), file=sys.stderr)
     if not rows:
         print(f"No run output found under {args.dataset}")
         return 1

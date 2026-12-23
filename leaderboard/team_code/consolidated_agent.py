@@ -27,6 +27,7 @@ The intent is to keep the wrapper maximally agent-agnostic while
 preserving near-original behaviour for InterFuser, LAV, TCP, etc.
 """
 
+import gc
 import os
 import json
 import time
@@ -48,24 +49,31 @@ from leaderboard.autoagents.autonomous_agent import AutonomousAgent, Track
 # Pipeline support (used only when config contains `pipeline:`).
 # Keep this import resilient across environments and Python versions.
 PipelineEngine = None  # type: ignore
+_instantiate_configured = None  # type: ignore
 try:
     # Preferred when imported as team_code.consolidated_agent
     from .pipeline_engine import PipelineEngine  # type: ignore
+    from .pipeline_engine import instantiate as _instantiate_configured  # type: ignore
 except Exception:  # pragma: no cover
     try:
         # Fallback when team_code is directly on PYTHONPATH
         from team_code.pipeline_engine import PipelineEngine  # type: ignore
+        from team_code.pipeline_engine import instantiate as _instantiate_configured  # type: ignore
     except Exception:
         PipelineEngine = None  # type: ignore
+        _instantiate_configured = None  # type: ignore
 
+STORAGE_ERRORS_FILE = "storage_errors.json"
+storage_error_note = None  # type: ignore
 try:
-    from .sensor_stager import SensorStager  # type: ignore
+    from .sensor_stager import SensorStager, STORAGE_ERRORS_FILE, storage_error_note  # type: ignore
 except Exception:  # pragma: no cover
     try:
-        from sensor_stager import SensorStager  # type: ignore
+        from sensor_stager import SensorStager, STORAGE_ERRORS_FILE, storage_error_note  # type: ignore
     except Exception:
         try:
-            from team_code.sensor_stager import SensorStager  # type: ignore
+            from team_code.sensor_stager import (  # type: ignore
+                SensorStager, STORAGE_ERRORS_FILE, storage_error_note)
         except Exception:
             SensorStager = None  # type: ignore
 
@@ -211,6 +219,12 @@ class ConsolidatedAgent(AutonomousAgent):
         # WekaFS-friendly sensor writer (node-local staging + tar shards).
         # Created in _initialize_data_collection once save_path is known.
         self._stager = None
+
+        # Dataset writes that failed with an I/O error (see _note_storage_error).
+        self._storage_errors: int = 0
+        self._storage_errors_before: Optional[int] = None
+        self._storage_first_error: Optional[Dict[str, Any]] = None
+        self._storage_last_error: Optional[str] = None
 
         # Cached sensor list built in Stage 1
         self._sensor_list: Optional[List[Dict[str, Any]]] = None
@@ -376,7 +390,12 @@ class ConsolidatedAgent(AutonomousAgent):
         for sensor in sensors:
             sensor_id = sensor["id"]
             folder_name = self._get_sensor_folder_name(sensor["type"], sensor_id)
-            self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
+            try:
+                self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
+            except OSError as exc:
+                # Not a reason to reject the agent's sensors; the directory is
+                # created again on the first frame (see _save_sensor_data).
+                self._note_storage_error("creating the %s directory" % folder_name, exc)
 
     def _sensor_dir(self, folder_name: str) -> str:
         """Directory a per-frame sensor file is written to.
@@ -432,9 +451,14 @@ class ConsolidatedAgent(AutonomousAgent):
         self._ensure_pipeline_or_inner_loaded()
         self._initialize_data_collection()
 
-        # Stage 2: standardized dataset output
+        # Stage 2: standardized dataset output. A failed write is a storage
+        # problem, not the agent's: raised from here it would be recorded as
+        # "Agent crashed". It is noted for the scheduler and driving goes on.
         if self.collect_data:
-            self._save_sensor_data(input_data, timestamp)
+            try:
+                self._save_sensor_data(input_data, timestamp)
+            except OSError as exc:
+                self._note_storage_error("saving sensor data", exc)
 
         # Optional: allow extensions to transform the input before inference.
         input_data = self._call_extension_hook_chain("on_before_run_step", input_data, timestamp) or input_data
@@ -508,13 +532,21 @@ class ConsolidatedAgent(AutonomousAgent):
                 pass
 
     def destroy(self) -> None:
-        """Write a small run summary (best-effort) and forward destroy()."""
+        """Write a small run summary (best-effort), forward destroy() and let
+        go of the models (see _release_models)."""
         try:
             # Flush the final partial shard + write the shard manifest to /scratch
             # before anything else, so staged sensor data is persisted even if the
             # inner agent's destroy() raises.
             if self._stager is not None:
-                self._stager.finalize()
+                try:
+                    self._stager.finalize()
+                except OSError as exc:
+                    # Noted for the scheduler, then raised as before: the
+                    # evaluator ends the job here, which also keeps later
+                    # routes from stranding their frames in node-local memory.
+                    self._note_storage_error("final sensor flush", exc)
+                    raise
 
             # Best-effort run summary for plotting / joining dataset to job logs.
             if self.collect_data and self.save_path is not None:
@@ -527,19 +559,124 @@ class ConsolidatedAgent(AutonomousAgent):
                         "gpu_id": os.environ.get("GPU_ID"),
                         "global_steps": int(self._global_step),
                         "frames_saved_by_sensor": dict(self._frames_saved_by_sensor),
+                        "storage_errors": int(getattr(self, "_storage_errors", 0) or 0),
                         "data_collection_started_at": self._data_collection_started_at,
                         "data_collection_ended_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     }
                     out_path = os.path.join(self.save_path, "run_summary.json")
                     with open(out_path, "w") as f:
                         json.dump(summary, f, indent=2)
+                except OSError as exc:
+                    self._note_storage_error("writing run_summary.json", exc)
                 except Exception:
                     pass
 
         finally:
-            self._call_extension_hook("on_destroy")
-            if self._inner_agent is not None and hasattr(self._inner_agent, "destroy"):
-                self._inner_agent.destroy()
+            try:
+                self._call_extension_hook("on_destroy")
+                if self._inner_agent is not None and hasattr(self._inner_agent, "destroy"):
+                    self._inner_agent.destroy()
+            finally:
+                self._write_storage_note()
+                self._release_models()
+
+    def _release_models(self) -> None:
+        """Let go of this route's pipeline / wrapped agent and their networks.
+
+        The leaderboard builds a new agent for every route of a route file, in
+        one process, and each agent loads its own copy of the model. Anything a
+        destroyed agent still references stays allocated for as long as the
+        agent object itself is reachable, which can be the whole job (the
+        route's configuration object keeps a reference to it). Dropping the
+        references here makes the memory reclaimable as soon as the route ends,
+        whoever still holds the agent object.
+        """
+        self._pipeline = None
+        self._pipeline_last_control = None
+        self._inner_agent = None
+        try:
+            gc.collect()  # the pipeline context refers back to this agent
+            import sys
+            torch = sys.modules.get("torch")  # only if the agent loaded it
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Storage failures while writing the dataset
+    # ------------------------------------------------------------------
+
+    def _note_storage_error(self, where: str, exc: BaseException) -> None:
+        """Record a failed dataset write instead of failing the drive.
+
+        An I/O error while saving (quota, a full filesystem, a full node-local
+        stage) says nothing about the driving agent. The error is counted,
+        reported once in the log and written to a small note; the scheduler
+        reads the note when the job ends and records the job as failed for
+        storage, while the route records stay records of the driving.
+        """
+        count = int(getattr(self, "_storage_errors", 0) or 0) + 1
+        self._storage_errors = count
+        message = "%s: %s" % (where, exc)
+        if getattr(self, "_storage_first_error", None) is None:
+            self._storage_first_error = {
+                "message": message,
+                "global_step": int(getattr(self, "_global_step", -1)),
+            }
+        self._storage_last_error = message
+        if count == 1 or count % 1000 == 0:
+            print("[consolidated_agent] STORAGE ERROR #%d (%s). The sensor data of this job is "
+                  "incomplete; driving continues and the job will be recorded as a storage failure."
+                  % (count, message), flush=True)
+        if count == 1:
+            self._write_storage_note()
+
+    def _write_storage_note(self) -> None:
+        """Write the storage-error note (best-effort); nothing when there were none.
+
+        Two copies: next to the data, as the record, and on node-local storage
+        (beside the sensor stage, which the scheduler on this node can read),
+        because a note written to the failing filesystem may not land either.
+        """
+        count = int(getattr(self, "_storage_errors", 0) or 0)
+        save_path = getattr(self, "save_path", None)
+        if not count or not save_path:
+            return
+        paths = [os.path.join(save_path, STORAGE_ERRORS_FILE)]
+        if storage_error_note is not None:
+            try:
+                paths.append(storage_error_note(save_path))
+            except Exception:
+                pass
+        # One job directory serves every route of the job (one agent each):
+        # continue the count an earlier route left.
+        if getattr(self, "_storage_errors_before", None) is None:
+            before = 0
+            for path in paths:
+                try:
+                    with open(path) as f:
+                        before = max(before, int((json.load(f) or {}).get("errors") or 0))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
+            self._storage_errors_before = before
+        note = {
+            "errors": self._storage_errors_before + count,
+            "first_error": getattr(self, "_storage_first_error", None),
+            "last_error": getattr(self, "_storage_last_error", None),
+            "node": os.environ.get("SLURMD_NODENAME") or os.uname().nodename,
+            "gpu_id": os.environ.get("GPU_ID"),
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        for path in paths:
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = "%s.%d.tmp" % (path, os.getpid())
+                with open(tmp, "w") as f:
+                    json.dump(note, f, indent=2)
+                os.replace(tmp, path)
+            except OSError:
+                pass
 
     def _coerce_control(self, control) -> carla.VehicleControl:
         """Coerce pipeline/agent output into carla.VehicleControl.
@@ -710,7 +847,14 @@ class ConsolidatedAgent(AutonomousAgent):
         else:
             run_tag = os.environ.get("HPC_CARLA_RUN_TAG") or _now_string()
             self.save_path = os.path.join(self.save_root, agent_name, weather, f"{route_stem}_{run_tag}")
-        os.makedirs(self.save_path, exist_ok=True)
+        try:
+            os.makedirs(self.save_path, exist_ok=True)
+        except OSError as exc:
+            # The dataset directory is unusable. That is not the agent failing
+            # to set up: drive the route without saving, and leave the note.
+            self._note_storage_error("creating the dataset directory", exc)
+            self.collect_data = False
+            return
 
         # Initialize metadata file
         meta = {
@@ -727,8 +871,11 @@ class ConsolidatedAgent(AutonomousAgent):
             "gpu_id": os.environ.get("GPU_ID"),
         }
         meta_path = os.path.join(self.save_path, "metadata.json")
-        with open(meta_path, "w") as f:
-            json.dump(meta, f, indent=2)
+        try:
+            with open(meta_path, "w") as f:
+                json.dump(meta, f, indent=2)
+        except OSError as exc:
+            self._note_storage_error("writing metadata.json", exc)
 
         # WekaFS-friendly sensor writer: stage per-frame files node-locally and
         # roll them into tar shards on /scratch, instead of writing tens of
@@ -952,13 +1099,13 @@ class ConsolidatedAgent(AutonomousAgent):
                 raise ValueError(f"Extension args must be a dict: {spec!r}")
 
             ExtClass = _dynamic_import(module_path, class_name)
-            try:
+            # Arguments must fit the constructor (a misspelled name used to
+            # build the extension with defaults); an extension without a
+            # constructor of its own is still configured by attribute.
+            if _instantiate_configured is not None:
+                ext = _instantiate_configured(ExtClass, args, what="extension")
+            else:
                 ext = ExtClass(**args)
-            except TypeError:
-                # Allow extensions with a no-arg constructor.
-                ext = ExtClass()
-                for k, v in args.items():
-                    setattr(ext, k, v)
             loaded.append(ext)
 
         self._extensions = loaded

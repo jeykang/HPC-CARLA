@@ -15,6 +15,7 @@ import shlex
 import shutil
 import time
 import argparse
+import re
 import tempfile
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -336,21 +337,29 @@ class ContinuousCLI:
             'SERVER_STAGGER_SEC',
             # WekaFS-friendly sensor sharding (node-local staging + tar shards).
             'HPC_CARLA_SHARD_SENSORS', 'HPC_CARLA_SHARD_SIZE', 'HPC_CARLA_STAGE_ROOT',
+            # Failure handling: launch-failure budget, fast-failure back-off,
+            # server restart after a simulator failure, per-GPU HOME mode.
+            'JOB_MAX_LAUNCH_FAILURES', 'LAUNCH_FAIL_SEC', 'RESTART_SERVER_ON_SIM_FAILURE',
+            'FAST_FAIL_LIMIT', 'FAST_FAIL_SEC', 'FAST_FAIL_BACKOFF_SEC', 'FAST_FAIL_BACKOFF_MAX_SEC',
+            'FAST_FAIL_MAX_BACKOFFS', 'CARLA_HOME_MODE', 'CARLA_HOME_CHECK_TIMEOUT_SEC',
+            'COORDINATOR_POLL_SEC', 'KEEP_CARLA_SERVERS',
+            # Pause after taking the scheduler lock, for filesystems whose
+            # clients see a replaced file late (see tools/fs_lock_selftest.py),
+            # and the check that measures it at the start of a multi-node job.
+            'STATE_FS_SETTLE_SEC', 'FS_PREFLIGHT',
         ]
         _fwd = [f"export {k}={shlex.quote(os.environ[k])}" for k in _passthrough if os.environ.get(k)]
+        # An empty value is meaningful for this one ("do not bind the library").
+        if 'HPC_CARLA_GPUCOMP_LIB' in os.environ:
+            _fwd.append(f"export HPC_CARLA_GPUCOMP_LIB={shlex.quote(os.environ['HPC_CARLA_GPUCOMP_LIB'])}")
         if _fwd:
             script_parts.append("# Forwarded runtime knobs (from launcher env)")
             script_parts.extend(_fwd)
             script_parts.append("")
 
-        # Add agent/weather/route configuration if specified
-        if agents:
-            script_parts.append(f"export AGENTS=\"{' '.join(agents)}\"")
-        if weather:
-            script_parts.append(f"export WEATHER_INDICES=\"{' '.join(map(str, weather))}\"")
-        if routes:
-            script_parts.append(f"export ROUTE_FILES=\"{' '.join(routes)}\"")
-        
+        # agents/weather/routes are not exported: nothing on the compute node
+        # reads them. The filters select jobs when the queue is built (reset);
+        # the workers then run whatever the queue holds.
         script_parts.append("")
         
         # Add node information logging
@@ -399,6 +408,27 @@ class ContinuousCLI:
         # If multi-node, launch one coordinator per node via srun; else inline
         if num_nodes > 1 or (slurm_config.nodes and '-' in str(slurm_config.nodes)):
             script_parts.extend([
+                '# The nodes share the state directory. Before any worker starts, measure',
+                '# from all of them whether its filesystem keeps them apart: a lock held on',
+                '# one node must exclude the others, and a file replaced on one node must be',
+                '# what the next lock holder reads (tools/fs_preflight.py). A fault in the',
+                '# check never stops the job; only FS_PREFLIGHT=strict lets a failed check',
+                '# stop it. FS_PREFLIGHT=off skips the check.',
+                'fs_mode=$(printf "%s" "${FS_PREFLIGHT:-on}" | tr "[:upper:]" "[:lower:]")',
+                'case "$fs_mode" in',
+                '  off|no|false|0) echo "Shared-filesystem check skipped (FS_PREFLIGHT=$FS_PREFLIGHT)." ;;',
+                '  *)',
+                '    fs_check=0',
+                '    python3 "$PROJECT_ROOT/tools/fs_preflight.py" --state-dir "$STATE_DIR" \\',
+                '        --nodes "$NUM_NODES" --mode "$fs_mode" || fs_check=$?',
+                '    if [ "$fs_check" -eq 78 ]; then',
+                '        echo "FS_PREFLIGHT=strict and the shared-filesystem check failed: not starting the coordinators."',
+                '        rm -f "$STATE_DIR/slurm_jobs/${SLURM_JOB_ID:-none}.submitted"',
+                '        exit 78',
+                '    fi',
+                '    ;;',
+                'esac',
+                '',
                 f"export COORDINATOR_SCRIPT={shlex.quote(str(self.coordinator_script))}",
                 'echo "Launching per-node coordinators with srun..."',
                 'srun --nodes=$NUM_NODES --ntasks-per-node=1 bash -c \'',
@@ -436,8 +466,9 @@ class ContinuousCLI:
     def _setup_eval_env(self):
         """Set up the container env the evaluator needs (formerly start_job.sh).
 
-        Exports the Singularity/Apptainer binds (project tree -> /workspace plus
-        the libnvidia-gpucomp workaround), context vars, and EVAL_CMD_TEMPLATE.
+        Exports the Singularity/Apptainer binds (project tree -> /workspace),
+        context vars, and EVAL_CMD_TEMPLATE. The libnvidia-gpucomp workaround is
+        added per job on the compute node (see below).
         These propagate to the SLURM job via sbatch --export=ALL and on to the
         per-GPU workers, so `manage_continuous.py run` launches the leaderboard
         evaluator inside the container with /workspace bound and the GL stack
@@ -461,17 +492,15 @@ class ContinuousCLI:
         if _purged:
             print(f"[start] purged {_purged} stale __pycache__ dir(s)")
 
-        # libnvidia-gpucomp carries the driver version in its name, and the
-        # compute nodes' driver is not visible from the login node, so this
-        # cannot be detected here the way carla_server_manager._find_gpucomp does
-        # at launch. The default matches our nodes; set HPC_CARLA_GPUCOMP_LIB to
-        # the compute nodes' path on another cluster, or to "" to skip the bind.
-        gpucomp = os.environ.get(
-            'HPC_CARLA_GPUCOMP_LIB',
-            "/usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.575.57.08").strip()
+        # libnvidia-gpucomp carries the driver version in its name and its
+        # directory differs between node types, and neither is visible from the
+        # login node. It is therefore not bound here: manage_continuous.py looks
+        # it up on the compute node for every evaluator launch (the same lookup
+        # the CARLA server launch uses) and fills {GPUCOMP_BIND} below. A path
+        # fixed here would stop the container from starting on any node whose
+        # driver differs. HPC_CARLA_GPUCOMP_LIB still names the file explicitly,
+        # and HPC_CARLA_GPUCOMP_LIB="" still disables the bind.
         binds = [f"{self.project_root}:/workspace"]
-        if gpucomp:
-            binds.append(f"{gpucomp}:{gpucomp}")
         for var in ('SINGULARITY_BINDPATH', 'APPTAINER_BINDPATH'):
             cur = [b for b in os.environ.get(var, '').split(',') if b]
             for b in binds:
@@ -492,8 +521,7 @@ class ContinuousCLI:
         # str.format placeholders filled per-job by manage_continuous.run_next_job
         # (which supplies CHECKPOINT so each job writes its own results.json).
         os.environ['EVAL_CMD_TEMPLATE'] = (
-            'singularity exec --nv --pwd /workspace \\\n'
-            + (f'  -B {gpucomp}:{gpucomp} \\\n' if gpucomp else '') +
+            'singularity exec --nv --pwd /workspace {GPUCOMP_BIND} \\\n'
             '  "${{CARLA_SIF}}" bash -lc \'\n'
             '  set -euo pipefail\n'
             '  export PYTHONPATH="/workspace:/workspace/leaderboard:/workspace/scenario_runner:${{PYTHONPATH:-}}"\n'
@@ -524,6 +552,18 @@ class ContinuousCLI:
             return False
         if use_slurm is None:
             use_slurm = sbatch is not None
+
+        # The scheduler stops a run when it finds its lock held by two
+        # processes at once, and no node takes a job while that record exists.
+        # Say so here instead of submitting a job that would end at once.
+        violation = self.state_dir / 'lock_violation.json'
+        if violation.exists():
+            print(f"Cannot start: {violation} records that file locks in {self.state_dir} were not "
+                  f"exclusive between the processes sharing it, so the job queue cannot be updated "
+                  f"safely.\nCheck the filesystem with tools/fs_lock_selftest.py (see "
+                  f"examples/CLUSTER_SETUP.md), then remove that file to start again.",
+                  file=sys.stderr)
+            return False
         self._setup_eval_env()
 
         # Initialize queue if needed
@@ -531,6 +571,8 @@ class ContinuousCLI:
             print("Initializing job queue...")
             if not self.reset(agents, weather, routes, smoke=smoke, limit=limit):
                 return False
+        elif not self._filters_match_queue(agents, weather, routes):
+            return False
         
         if use_slurm:
             print("Starting collection with SLURM...")
@@ -556,9 +598,17 @@ class ContinuousCLI:
                 print(f"✓ Job submitted: {job_id}")
                 print("Monitor with: python continuous_cli.py monitor")
                 
-                # Save job ID for tracking
+                # Save job ID for tracking. current_slurm_job.txt names the
+                # latest submission (monitoring reads it); the marker lets
+                # `stop` find this job as well as any earlier one still running.
                 job_file = self.state_dir / 'current_slurm_job.txt'
                 job_file.write_text(job_id)
+                try:
+                    markers = self.state_dir / 'slurm_jobs'
+                    markers.mkdir(parents=True, exist_ok=True)
+                    (markers / f'{job_id}.submitted').write_text(datetime.now().isoformat())
+                except OSError as e:
+                    print(f"[start][WARN] could not record the job marker: {e}")
                 
                 return True
             else:
@@ -580,49 +630,274 @@ class ContinuousCLI:
                 print(f"✓ Log file: {log_file}")
                 print("Monitor with: python continuous_cli.py monitor")
                 
-                # Save PID for later
+                # Save PID for later. The pid file stays a bare number (scripts
+                # read it); the side file records which process that number
+                # meant, so `stop` never signals an unrelated program that was
+                # later given the same PID, or a process on another host.
                 pid_file = self.state_dir / 'coordinator.pid'
                 pid_file.write_text(str(process.pid))
+                try:
+                    (self.state_dir / 'coordinator.meta.json').write_text(json.dumps({
+                        'pid': process.pid,
+                        'host': os.uname().nodename,
+                        'start_ticks': self._proc_start_ticks(process.pid),
+                        'script': str(self.coordinator_script),
+                        'started_at': datetime.now().isoformat(),
+                    }))
+                except OSError as e:
+                    print(f"[start][WARN] could not record coordinator details: {e}")
         
         return True
+
+    def _filters_match_queue(self, agents, weather, routes) -> bool:
+        """Refuse a start whose filters the existing queue would silently ignore.
+
+        --agents/--weather/--routes choose jobs when the queue is BUILT. Starting
+        on an existing queue runs that queue as it is, so a filter that does not
+        describe it would be dropped without a word (e.g. `start --agents tcp`
+        running every agent already queued).
+        """
+        requested = {'--agents': agents, '--weather': weather, '--routes': routes}
+        if not any(requested.values()):
+            return True
+        try:
+            jobs = json.loads((self.state_dir / 'job_queue.json').read_text())['jobs']
+            present = {'--agents': {str(j['agent']) for j in jobs},
+                       '--weather': {str(j['weather']) for j in jobs},
+                       '--routes': {str(j['route']) for j in jobs}}
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"[start][WARN] could not compare the filters with the existing queue: {e}")
+            return True
+        mismatched = [(flag, sorted(present[flag]), sorted({str(v) for v in values}))
+                      for flag, values in requested.items()
+                      if values and {str(v) for v in values} != present[flag]]
+        if not mismatched:
+            return True
+        print("✗ A job queue already exists and does not match the filters given:", file=sys.stderr)
+        for flag, have, want in mismatched:
+            print(f"    {flag}: queue has {' '.join(have) or '(nothing)'}; requested {' '.join(want)}",
+                  file=sys.stderr)
+        print("  Filters only apply when the queue is built. Add --reset to rebuild the queue with\n"
+              "  them (the current queue and its recorded progress are replaced), or start without\n"
+              "  filters to continue the existing queue.", file=sys.stderr)
+        return False
+
+    # -- process identity (Linux /proc) -------------------------------------------
+    @staticmethod
+    def _proc_cmdline(pid: int) -> Optional[str]:
+        """Command line of a process; None when it does not exist."""
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                return f.read().replace(b'\0', b' ').decode(errors='replace').strip()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return ''
+
+    @staticmethod
+    def _proc_start_ticks(pid: int) -> Optional[int]:
+        """Start time of a process in clock ticks since boot (stat field 22)."""
+        try:
+            with open(f'/proc/{pid}/stat') as f:
+                data = f.read()
+            return int(data[data.rfind(')') + 2:].split()[19])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _coordinator_check(self, pid: int):
+        """Whether `pid` is still the coordinator this campaign recorded.
+
+        Returns (verdict, detail) with verdict one of:
+          'ours'      - safe to signal
+          'gone'      - no such process
+          'elsewhere' - it was started on another host (detail = that host)
+          'other'     - the PID now belongs to a different program
+        """
+        meta = {}
+        try:
+            meta = json.loads((self.state_dir / 'coordinator.meta.json').read_text())
+        except (OSError, ValueError):
+            pass
+        if not isinstance(meta, dict) or meta.get('pid') != pid:
+            meta = {}
+        if meta.get('host') and meta['host'] != os.uname().nodename:
+            return 'elsewhere', str(meta['host'])
+        if not os.path.isdir('/proc/self'):
+            return 'ours', 'not verified: no /proc on this system'
+        cmdline = self._proc_cmdline(pid)
+        if cmdline is None:
+            return 'gone', ''
+        started = self._proc_start_ticks(pid)
+        if meta.get('start_ticks') is not None and started is not None:
+            # Same PID and same start time: the very process `start` recorded.
+            # (Its command line is not consulted: it reads empty for an instant
+            # while a program is being loaded.)
+            return ('ours', '') if started == meta['start_ticks'] else ('other', cmdline[:80])
+        if self.coordinator_script.name not in cmdline:
+            return 'other', cmdline[:80]
+        return 'ours', ''
+
+    def _recorded_slurm_jobs(self) -> List[str]:
+        """Every SLURM job recorded for this campaign (latest submission first)."""
+        ids = []
+        try:
+            ids.append((self.state_dir / 'current_slurm_job.txt').read_text().strip())
+        except OSError:
+            pass
+        markers = self.state_dir / 'slurm_jobs'
+        if markers.is_dir():
+            ids.extend(sorted(m.name.split('.', 1)[0] for m in markers.iterdir() if m.is_file()))
+        seen, out = set(), []
+        for job_id in ids:
+            if re.fullmatch(r'\d+(_\d+)?', job_id) and job_id not in seen:
+                seen.add(job_id)
+                out.append(job_id)
+        return out
+
+    def _forget_slurm_job(self, job_id: str) -> None:
+        job_file = self.state_dir / 'current_slurm_job.txt'
+        try:
+            if job_file.read_text().strip() == job_id:
+                job_file.unlink()
+        except OSError:
+            pass
+        markers = self.state_dir / 'slurm_jobs'
+        if markers.is_dir():
+            for marker in markers.glob(f'{job_id}.*'):
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
     
     def stop(self, force: bool = False):
-        """Stop continuous collection"""
+        """Stop continuous collection.
+
+        Signals the local coordinator this campaign recorded (after checking the
+        PID still is that coordinator) and cancels every SLURM job recorded for
+        it. A problem with one of them is reported and the rest still runs; the
+        result is False if anything could not be stopped.
+
+        Without --force a local coordinator stops taking jobs, stops the idle
+        CARLA servers and the metrics daemon, and leaves evaluations that are
+        already running (and their servers) to finish. --force ends those too.
+        """
+        ok = True
+        found = False
+        elsewhere = None
+        cancelled = 0
         pid_file = self.state_dir / 'coordinator.pid'
-        job_file = self.state_dir / 'current_slurm_job.txt'
-        
-        # Try local PID file first
+        meta_file = self.state_dir / 'coordinator.meta.json'
+
+        def forget_pid():
+            for path in (pid_file, meta_file):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+        # Local coordinator first
         if pid_file.exists():
+            found = True
             try:
-                pid = int(pid_file.read_text())
-                send = os.killpg if os.getpgid(pid) == pid else os.kill
-                send(pid, signal.SIGKILL if force else signal.SIGTERM)
-                print(f"Sent stop signal to coordinator {pid}")
-                pid_file.unlink()
-            except ProcessLookupError:
-                print("Process not running")
-                pid_file.unlink()
+                pid = int(pid_file.read_text().split()[0])
+            except (OSError, ValueError, IndexError):
+                pid = None
+                print(f"Ignoring unreadable {pid_file}")
+                forget_pid()
+            if pid is not None:
+                verdict, detail = self._coordinator_check(pid)
+                if verdict == 'ours':
+                    try:
+                        send = os.killpg if os.getpgid(pid) == pid else os.kill
+                        send(pid, signal.SIGKILL if force else signal.SIGTERM)
+                        print(f"Sent stop signal to coordinator {pid}")
+                        if not force:
+                            print("  Evaluations already running are left to finish, with their CARLA "
+                                  "servers; use `stop --force` to end them now.")
+                        forget_pid()
+                    except ProcessLookupError:
+                        print("Process not running")
+                        forget_pid()
+                    except Exception as e:
+                        print(f"Error stopping process: {e}")
+                        ok = False
+                elif verdict == 'gone':
+                    print(f"Coordinator {pid} is not running")
+                    forget_pid()
+                elif verdict == 'other':
+                    print(f"PID {pid} no longer belongs to the coordinator (now: {detail or 'unknown'}); "
+                          f"not signalling it. Removing the stale pid file.")
+                    forget_pid()
+                else:
+                    elsewhere = detail
+                    print(f"Coordinator {pid} was started on {detail}; it cannot be signalled from "
+                          f"{os.uname().nodename}.")
+
+        # Every SLURM job recorded for this campaign
+        for job_id in self._recorded_slurm_jobs():
+            found = True
+            try:
+                result = subprocess.run(['scancel', job_id], capture_output=True, text=True)
             except Exception as e:
-                print(f"Error stopping process: {e}")
-                return False
-        
-        # Try saved SLURM job ID
-        if job_file.exists():
-            try:
-                job_id = job_file.read_text().strip()
-                subprocess.run(['scancel', job_id], check=True)
+                print(f"Error cancelling SLURM job {job_id}: {e}")
+                ok = False
+                continue
+            err = (getattr(result, 'stderr', '') or '').strip()
+            if result.returncode == 0:
                 print(f"✓ Cancelled SLURM job {job_id}")
-                job_file.unlink()
-            except Exception as e:
-                print(f"Error cancelling SLURM job: {e}")
-                return False
-        
-        # On a forced stop, also clear the per-GPU health state
+                cancelled += 1
+                self._forget_slurm_job(job_id)
+            elif 'invalid job id' in err.lower() or 'already completing or completed' in err.lower():
+                print(f"SLURM job {job_id} has already ended")
+                self._forget_slurm_job(job_id)
+            else:
+                print(f"Error cancelling SLURM job {job_id}: {err or 'scancel exited %s' % result.returncode}")
+                ok = False
+
+        if elsewhere and not cancelled:
+            print(f"  Run `continuous_cli.py stop` on {elsewhere} to stop it.")
+            ok = False
+        if not found:
+            print(f"Nothing to stop: no coordinator or SLURM job is recorded in {self.state_dir}")
+
+        # On a forced stop, also end what is left on this host and clear the
+        # per-GPU health state
         if force:
+            self._stop_local_processes()
             print("Cleaning up persistent CARLA instances...")
             self.cleanup_carla()
         
-        return True
+        return ok
+
+    def _stop_local_processes(self):
+        """Forced stop, this host only: evaluators, CARLA servers, metrics daemon.
+
+        Uses what the campaign recorded for THIS host (the server state file and
+        the metrics pid file are per node). On the login node of a SLURM run
+        there is nothing recorded and nothing is done: cancelling the job ended
+        those processes.
+        """
+        node = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
+        if (self.state_dir / f'carla_servers_{node}.json').exists():
+            print(f"Stopping evaluators and CARLA servers on {node}...")
+            try:
+                subprocess.run(['python3', str(self.project_root / 'carla_server_manager.py'),
+                                'stop', '--kill-clients'], timeout=600)
+            except Exception as e:
+                print(f"Could not stop the CARLA servers on {node}: {e}")
+        metrics_pid = self.state_dir / f'metrics_daemon_{node}.pid'
+        if metrics_pid.exists():
+            try:
+                pid = int(metrics_pid.read_text().split()[0])
+                if 'metrics_daemon.py' in (self._proc_cmdline(pid) or ''):
+                    os.kill(pid, signal.SIGTERM)
+                    print(f"✓ Stopped metrics daemon {pid}")
+            except (OSError, ValueError, IndexError):
+                pass
+            try:
+                metrics_pid.unlink()
+            except OSError:
+                pass
     
     def cleanup_carla(self):
         """Clean up the per-GPU health state of the persistent CARLA instances"""
@@ -1035,9 +1310,14 @@ Examples:
     )
     
     # Global options
-    default_project_root = os.environ.get('PROJECT_ROOT', os.getcwd())
-    parser.add_argument('--project-root', default=default_project_root,
-                       help='Project root directory')
+    # No default: without the flag the campaign follows $PROJECT_ROOT (else the
+    # current directory) and $STATE_DIR / $LOG_DIR / $DATASET_DIR, like the
+    # workers and the result tools. Giving the flag selects that root's own
+    # collection_state/, logs/ and dataset/ instead.
+    parser.add_argument('--project-root', default=None,
+                       help='Project root directory. Default: $PROJECT_ROOT or the current directory, '
+                            'with $STATE_DIR, $LOG_DIR and $DATASET_DIR honoured; when given, '
+                            'those three are taken from inside this root')
     # Persistent CARLA (one server per GPU) is the only mode. The flag that used
     # to select it is still accepted, before or after the subcommand, so existing
     # commands and scripts keep working; it has no effect.
@@ -1069,7 +1349,8 @@ Examples:
     
     # Stop command
     stop_parser = subparsers.add_parser('stop', help='Stop collection')
-    stop_parser.add_argument('--force', action='store_true', help='Force stop')
+    stop_parser.add_argument('--force', action='store_true',
+                             help='Also end running evaluations, CARLA servers and the metrics daemon on this host')
     
     # Monitor command
     monitor_parser = subparsers.add_parser('monitor', help='Monitor progress')
@@ -1202,7 +1483,7 @@ Examples:
         sys.exit(0 if started else 1)
     
     elif args.command == 'stop':
-        cli.stop(args.force)
+        sys.exit(0 if cli.stop(args.force) else 1)
     
     elif args.command == 'monitor':
         cli.monitor(args.once)

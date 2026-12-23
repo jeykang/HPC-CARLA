@@ -15,15 +15,21 @@ import signal
 import socket
 from typing import Optional
 import argparse
+import errno
 import fcntl
 import re
+import shlex
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Tuple
 
-from hpc_metrics import append_event
+from hpc_metrics import append_event, find_gpucomp, visible_gpu_device
 from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
+
+
+class SchedulerLockError(RuntimeError):
+    """The scheduler lock was found held by two processes at once."""
 
 
 class ContinuousManager:
@@ -40,6 +46,10 @@ class ContinuousManager:
         self.completed_file = self.state_dir / 'completed_jobs.json'
         self.journal = self.state_dir / '.terminal-commit.json'
         self.lock_file = self.state_dir / '.scheduler.lock'
+        # Who holds the scheduler lock right now, and the record written when
+        # two holders are seen at once (see _with_lock).
+        self.lock_owner_file = self.state_dir / '.scheduler.owner'
+        self.lock_violation_file = self.state_dir / 'lock_violation.json'
 
         self.node_name = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
         # Prefer per-node GPU count; fall back to total or 8
@@ -73,17 +83,106 @@ class ContinuousManager:
         """
         return {"schema": 2, "nodes": {}}
 
+    def _read_queue(self, retries: int = 5, delay: float = 0.5) -> Dict[str, Any]:
+        """Load the queue for the run path, tolerating a short-lived bad read.
+
+        Writers replace the file atomically under the scheduler lock, so a
+        reader that holds the lock should never see a partial file. On a shared
+        filesystem a stale or incomplete view is still possible for a moment;
+        re-reading costs nothing, whereas acting on it would crash the worker's
+        run (or worse, publish a queue rebuilt from a truncated job list).
+        """
+        error = None
+        for attempt in range(max(1, retries)):
+            if attempt:
+                time.sleep(delay)
+            try:
+                with open(self.queue_file, 'r') as f:
+                    queue = json.load(f)
+            except FileNotFoundError:
+                raise
+            except (OSError, ValueError) as exc:
+                error = exc
+                continue
+            if isinstance(queue, dict) and isinstance(queue.get('jobs'), list):
+                return queue
+            error = ValueError("no job list")
+        raise RuntimeError(f"{self.queue_file} is unreadable after {retries} reads: {error}")
+
     def _with_lock(self, func):
-        """Execute function with file lock"""
+        """Execute function with file lock.
+
+        Every node of a run takes this lock on the shared state directory, so
+        the whole design rests on the filesystem making `flock` exclusive
+        ACROSS nodes. Some mounts only enforce it within one node (or not at
+        all), and then two workers update the queue at once without any error.
+        To notice that, the holder writes its identity next to the lock and
+        checks it again before releasing: finding another identity there means
+        a second process was inside the lock at the same time. That is recorded
+        in lock_violation.json and raised; the coordinators stop on the record.
+        Only a real overlap can trip this (each identity is fsynced before its
+        holder goes on), but an overlap whose traces this node cannot see is
+        missed: tools/fs_lock_selftest.py is the check to run before a campaign.
+        """
         self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+        intruder = None
         with open(self.lock_file, 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            _settle_after_lock(self.state_dir)
+            token = self._sign_lock()
             try:
                 if self.journal.exists():
                     self._publish_terminal(json.loads(self.journal.read_text()))
-                return func()
+                result = func()
             finally:
+                intruder = self._lock_intruder(token)
                 fcntl.flock(lock, fcntl.LOCK_UN)
+                if intruder:
+                    self._record_lock_violation(token, intruder)
+        if intruder:
+            raise SchedulerLockError(
+                f"the scheduler lock in {self.state_dir} was held by two processes at once "
+                f"(this one: {token}; the other: {intruder})")
+        return result
+
+    def _sign_lock(self):
+        """Write this holder's identity; None when it could not be written."""
+        token = f"{self.node_name}:{os.getpid()}:{uuid.uuid4().hex}"
+        try:
+            with open(self.lock_owner_file, 'w') as f:
+                f.write(token)
+                _flush_to_storage(f)
+            return token
+        except OSError:
+            return None
+
+    def _lock_intruder(self, token):
+        """Identity of another holder seen during this hold, else None."""
+        if token is None:
+            return None
+        try:
+            current = self.lock_owner_file.read_text().strip()
+        except (OSError, ValueError):
+            return None
+        return current if current and current != token else None
+
+    def _record_lock_violation(self, token, intruder) -> None:
+        message = (f"[lock] FATAL: the scheduler lock was held by two processes at once "
+                   f"(this one: {token}; the other: {intruder}). File locks on {self.state_dir} "
+                   f"are not exclusive between the processes that share it, so queue updates can "
+                   f"be lost and jobs can run twice. The run is being stopped. Check the "
+                   f"filesystem with tools/fs_lock_selftest.py before starting again.")
+        print(message, file=sys.stderr, flush=True)
+        try:
+            if not self.lock_violation_file.exists():   # keep the first record
+                _atomic_write_json(self.lock_violation_file, {
+                    'detected_at': datetime.utcnow().isoformat() + 'Z',
+                    'detected_by': token,
+                    'other_holder': intruder,
+                    'state_dir': str(self.state_dir),
+                })
+        except OSError:
+            pass
     
     def _commit_terminal(self, queue, changed, entries):
         """Persist intent before either view changes. Caller holds the scheduler lock."""
@@ -344,6 +443,9 @@ class ContinuousManager:
             'node': self.node_name,
             'gpu': gpu,
             'job_id': job.get('id'),
+            # Job ids restart at 0 on every reset; the campaign id is what tells
+            # this run apart from an earlier campaign's job with the same id.
+            'campaign_id': job.get('campaign_id'),
             'attempt': job.get('attempts'),
             'attempt_id': job.get('attempt_id'),
             'allocation_id': job.get('allocation_id'),
@@ -379,6 +481,21 @@ class ContinuousManager:
             discard_partial_stage(os.path.join(root, name))
         except Exception:
             pass
+
+    def _request_server_restart(self, gpu_id: int, reason: str) -> None:
+        """Ask this GPU's worker to replace its CARLA server before the next job.
+
+        The worker reads the flag at the top of its loop and runs
+        `carla_server_manager.py ensure --force`, which replaces the server even
+        when its RPC port still accepts connections.
+        """
+        try:
+            restart_dir = self.state_dir / 'restart'
+            restart_dir.mkdir(parents=True, exist_ok=True)
+            (restart_dir / f"{self.node_name}_gpu{gpu_id}.restart").write_text(
+                datetime.utcnow().isoformat() + 'Z ' + reason + '\n')
+        except Exception as exc:
+            print(f"[run] could not request a server restart for gpu {gpu_id}: {exc}", file=sys.stderr)
 
     def _health_path(self, gpu_id: int) -> Path:
         return self.state_dir / 'health' / f"{self.node_name}_gpu{gpu_id}.json"
@@ -440,9 +557,11 @@ class ContinuousManager:
         route_scores = self._route_scores(j['route'] for j in combinations)
 
         def _reset(combinations):
+            previous = None
             if self.queue_file.exists():
                 with self.queue_file.open() as f:
-                    existing = json.load(f)['jobs']
+                    previous = json.load(f)
+                existing = previous['jobs']
                 if any(j.get('status') == 'running' and self._attempt_is_live(j) for j in existing):
                     raise RuntimeError("Cannot reset while workers own running jobs")
             # Cap total jobs, interleaving by agent so a small limit stays balanced.
@@ -462,11 +581,16 @@ class ContinuousManager:
                 print(f"[limit] capping {len(combinations)} -> {len(interleaved)} jobs")
                 combinations = interleaved
             
-            # Generate jobs
+            # Generate jobs. Ids restart at 0 here while DATASET_DIR keeps the
+            # previous campaign's output, so every job (and, through the
+            # manifest, every run directory) carries the id of the campaign that
+            # created it. The result tools use it to leave older output out.
+            campaign_id = uuid.uuid4().hex
             jobs = []
             for job_id, combo in enumerate(combinations):
                 jobs.append({
                     'id': job_id,
+                    'campaign_id': campaign_id,
                     'agent': combo['agent'],
                     'weather': combo['weather'],
                     'route': combo['route'],
@@ -479,7 +603,14 @@ class ContinuousManager:
                     'duration': None
                 })
             
+            # The queue and the history are the only record of when each attempt
+            # of the campaign that ends here ran. Keep them: nothing else tells
+            # that campaign's output from older output in the same dataset tree.
+            kept = self._keep_previous_queue()
+
             _atomic_write_json(self.queue_file, {'jobs': jobs, 'total': len(jobs), 'completed': 0,
+                                                 'campaign_id': campaign_id,
+                                                 'created_at': datetime.utcnow().isoformat() + 'Z',
                                                  'route_difficulty': route_scores})
             
             # IMPORTANT: write an EMPTY gpu status skeleton (no fake login-node rows)
@@ -508,9 +639,75 @@ class ContinuousManager:
             print("\nJobs per town:")
             for town in sorted(jobs_by_town.keys()):
                 print(f"  Town {town}: {jobs_by_town[town]} jobs")
+            if kept is not None:
+                kept = Path(os.path.abspath(str(kept)))
+                print(f"\nThe queue that this reset replaced and its attempt records are kept in {kept}")
+                for line in _queue_notes(kept / 'job_queue.json', self.project_root, replaced=True):
+                    print(line)
             return len(jobs)
         
         return self._with_lock(lambda: _reset(combinations))
+
+    def _keep_previous_queue(self):
+        """Copy the queue and its attempt history aside before `reset` replaces them.
+
+        Returns the directory (<state>/previous_queues/<UTC time>), or None when
+        no job of the queue was ever started: then there is no record to lose.
+        A file that cannot be read is kept as it is rather than judged. Called
+        with the scheduler lock held. If the copy fails, so does the reset, and
+        nothing has been replaced.
+        """
+        started = False
+        present = []
+        for path in (self.queue_file, self.completed_file):
+            try:
+                text = path.read_text()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                present.append(path)
+                started = True
+                continue
+            present.append(path)
+            try:
+                jobs = json.loads(text)['jobs']
+                if path == self.completed_file:
+                    started = started or bool(jobs)
+                else:
+                    started = started or any(int(job.get('attempts') or 0) > 0
+                                             or job.get('status') not in (None, 'pending', 'cancelled')
+                                             for job in jobs)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                started = True
+        if not started:
+            return None
+        base = self.state_dir / 'previous_queues' / datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+        target, number, made = base, 1, False
+        try:
+            while True:
+                try:
+                    target.mkdir(parents=True)
+                    made = True
+                    break
+                except FileExistsError:      # a second reset within the same second
+                    number += 1
+                    target = base.with_name(f"{base.name}-{number}")
+            for path in present:
+                _copy_to_storage(path, target / path.name)
+        except OSError as exc:
+            if made:                         # leave no half-written copy that reads as a kept queue
+                for path in present:
+                    try:
+                        (target / path.name).unlink()
+                    except OSError:
+                        pass
+                try:
+                    target.rmdir()
+                except OSError:
+                    pass
+            raise RuntimeError(f"Cannot keep the records of the queue that this reset would replace "
+                               f"({exc}). Nothing was changed.")
+        return target
     
     def reclaim_stale(self, stale_hours: float = 6.0):
         """Recover jobs stuck in 'running' state whose workers are no longer alive.
@@ -620,6 +817,7 @@ class ContinuousManager:
             for job in queue_data['jobs']:
                 if job['status'] == 'failed' and job['attempts'] < max_attempts:
                     job['status'] = 'pending'
+                    job.pop('launch_failures', None)   # an operator retry starts a fresh launch budget
                     retry_count += 1
             _atomic_write_json(self.queue_file, queue_data)
             print(f"Reset {retry_count} failed jobs for retry")
@@ -637,11 +835,13 @@ class ContinuousManager:
                 queue_data = json.load(f)
             max_id = max((j['id'] for j in queue_data['jobs']), default=-1)
             job_id = max_id + 1
+            campaign_id = queue_data.get('campaign_id')   # None for a pre-campaign-id queue
             
             new_jobs = []
             for combo in combinations:
                 new_jobs.append({
                     'id': job_id,
+                    **({'campaign_id': campaign_id} if campaign_id else {}),
                     'agent': combo['agent'],
                     'weather': combo['weather'],
                     'route': combo['route'],
@@ -975,8 +1175,17 @@ class ContinuousManager:
     def run_next_job(self, host: str = "127.0.0.1", port: int = 2000, tm_port: int = 5000, extra_args: list = None) -> int:
         """
         Pop the next pending job from the queue and execute it via the CARLA leaderboard evaluator.
-        Returns process return code (0 on success), or 2 if no pending jobs.
+        Returns process return code (0 on success), 2 if no pending jobs, 3 if
+        the CARLA server is unreachable, 4 if the scheduler is halted.
         """
+        # A lock acquisition found two holders at once (see _with_lock): the
+        # queue cannot be trusted to have a single writer. Take no job.
+        if self.lock_violation_file.exists():
+            print(f"[run] not taking a job: {self.lock_violation_file} records that file locks in "
+                  f"{self.state_dir} were not exclusive. Check the filesystem with "
+                  f"tools/fs_lock_selftest.py, then remove that file to run again.",
+                  file=sys.stderr)
+            return 4
         with ExitStack() as leases:
             return self._run_with_lease(leases, host, port, tm_port)
 
@@ -1010,8 +1219,7 @@ class ContinuousManager:
         recovered_scores = {}
 
         def _reserve_next():
-            with open(self.queue_file, 'r') as f:
-                q = json.load(f)
+            q = self._read_queue()
 
             # Balance retries and illumination coverage, then drain each tied
             # condition across agents before moving to the next condition.
@@ -1053,7 +1261,10 @@ class ContinuousManager:
                 c = _cov.get((j.get('agent', ''), _illum_bin(j)), 0)
                 under = _quota > 0 and c < _quota
                 return (
-                    j.get('attempts', 0),      # fewest attempts first (fair retries)
+                    # fewest attempts first (fair retries). A launch that never
+                    # started does not spend an attempt, but it does send the job
+                    # to the back so the same worker is not handed it straight away.
+                    j.get('attempts', 0) + int(j.get('launch_failures') or 0),
                     0 if under else 1,         # coverage-deficit bins first (until quota)
                     c if under else 0,         # within coverage: least-covered bin first
                     -(route_scores[j['route']] + DifficultyModel.weather_difficulty(j['weather'])),       # hardest first (primary once quotas met)
@@ -1070,7 +1281,8 @@ class ContinuousManager:
             job['allocation_id'] = os.environ.get('SLURM_JOB_ID')
             seed = job.get('seed')
             job['effective_seed'] = int(os.environ.get('RUN_SEED', '2000') if seed is None else seed)
-            for key in ('end_time', 'duration', 'score_route', 'score_composed', 'score_n_routes', 'route_statuses', 'exit_code'):
+            for key in ('end_time', 'duration', 'score_route', 'score_composed', 'score_n_routes', 'route_statuses',
+                        'exit_code', 'failure_kind', 'storage_errors'):
                 job.pop(key, None)
             job['status'] = 'running'
             job['attempts'] = int(job.get('attempts', 0)) + 1
@@ -1226,7 +1438,21 @@ class ContinuousManager:
                 agent_gpu = (int(carla_gpu) + offset) % local_gpus
         except Exception:
             agent_gpu = int(carla_gpu)
-        env['CUDA_VISIBLE_DEVICES'] = str(agent_gpu)
+        # agent_gpu is this node's ordinal (0..N-1). It is the device index only
+        # when the allocation's devices are numbered from zero; otherwise select
+        # the matching entry of the inherited device list (see visible_gpu_device).
+        env['CUDA_VISIBLE_DEVICES'] = visible_gpu_device(agent_gpu)
+
+        # Driver-library bind for the evaluator container, resolved on THIS node:
+        # the launcher runs on the login node and cannot see the compute nodes'
+        # driver version or library directory.
+        gpucomp = _evaluator_gpucomp()
+        if gpucomp:
+            for var in ('SINGULARITY_BINDPATH', 'APPTAINER_BINDPATH'):
+                binds = [b for b in env.get(var, '').split(',') if b]
+                if f"{gpucomp}:{gpucomp}" not in binds:
+                    binds.append(f"{gpucomp}:{gpucomp}")
+                env[var] = ','.join(binds)
 
         # Hard forward into container env
         def _mirror(keys):
@@ -1254,7 +1480,8 @@ class ContinuousManager:
                 SCENARIOS_FILE=str(scenarios_file),
                 CHECKPOINT=os.path.join(save_path, 'results.json'),
                 HOST=host, PORT=port, TM_PORT=tm_port, WEATHER=weather_idx,
-                TM_SEED=seed, PROVIDER_SEED=seed
+                TM_SEED=seed, PROVIDER_SEED=seed,
+                GPUCOMP_BIND=(f"-B {shlex.quote(gpucomp + ':' + gpucomp)}" if gpucomp else ''),
             )
             cmd = ['bash','-lc', fmt]
         else:
@@ -1306,8 +1533,7 @@ class ContinuousManager:
         if not _port_open(host, port):
             print(f"[run] CARLA RPC {host}:{port} unreachable; skipping job {job['id']} (server down)")
             def _requeue():
-                with open(self.queue_file, 'r') as f:
-                    q = json.load(f)
+                q = self._read_queue()
                 for j in q['jobs']:
                     if owns_attempt(j):
                         self._job_event("end", dict(j, status="requeued", exit_code=3,
@@ -1325,13 +1551,7 @@ class ContinuousManager:
             # GPU spins here forever. Drop a restart flag the worker picks up on its
             # next loop (it re-ensures CARLA), so dead servers self-heal instead of
             # permanently idling the GPU.
-            try:
-                restart_dir = self.state_dir / 'restart'
-                restart_dir.mkdir(parents=True, exist_ok=True)
-                (restart_dir / f"{self.node_name}_gpu{gpu_id_for_display}.restart").write_text(
-                    datetime.utcnow().isoformat() + 'Z')
-            except Exception:
-                pass
+            self._request_server_restart(gpu_id_for_display, f"rpc port {port} unreachable")
             self._write_health(gpu_id=gpu_id_for_display, status="idle",
                                message=f"server down on port {port}; job {job['id']} requeued (restart requested)",
                                rpc_port=int(port), tm_port=int(tm_port), current_job=None)
@@ -1365,6 +1585,7 @@ class ContinuousManager:
             # run() (clear_record), BEFORE the agent creates its save dir, so the
             # parent must exist now or the evaluator dies with FileNotFoundError.
             os.makedirs(save_path, exist_ok=True)
+            _discard_storage_note(save_path)   # left by an attempt that died unrecorded
 
             # Provenance manifest next to results.json: exactly what produced this run.
             self._write_manifest(save_path, job, agent_cfg, routes_file, scenarios_file,
@@ -1415,50 +1636,264 @@ class ContinuousManager:
         # otherwise only cleared if this same job reruns on this node.
         self._purge_sensor_stage(save_path)
 
+        # Sensor writes that failed with an I/O error. The agent keeps driving
+        # through them (they are not the agent's failure), so the route records
+        # stay truthful; the job itself is incomplete as a dataset.
+        storage_errors = _collect_storage_errors(save_path)
+
         complete, checkpoint = _attempt_checkpoint(save_path, job)
+        evaluator_rc = rc
         if rc == 0 and _policy_error(checkpoint):
             rc = 1
         if rc == 0 and not complete:
             print("[run] evaluator exited successfully with an incomplete checkpoint", file=sys.stderr)
             rc = 1
+        if rc == 0 and storage_errors:
+            print(f"[run] job {job['id']}: {storage_errors} sensor write(s) failed with an I/O error; "
+                  f"the saved sensor data is incomplete, recording the job as failed (storage)",
+                  file=sys.stderr)
+            rc = 1
+
+        kind = _failure_kind(evaluator_rc, rc, checkpoint, end_ts - start_ts, storage_errors)
+        max_attempts = int(os.environ.get('JOB_MAX_ATTEMPTS', '3'))
+        max_launch = int(os.environ.get('JOB_MAX_LAUNCH_FAILURES', '3'))
+        # An attempt that ended almost at once without driving a single route
+        # says more about where it ran than about the job: the container, the
+        # checkout, the GPU (a CUDA failure shows up as "Agent couldn't be set
+        # up" on every route) or the node. It is handed back unspent, a bounded
+        # number of times, so another worker can run it.
+        never_started = kind == 'launch' or (
+            kind == 'agent' and (end_ts - start_ts) < _launch_fail_sec() and _never_drove(checkpoint))
+        gpu_id_for_display = job.get('gpu')
+        if gpu_id_for_display is None:
+            gpu_id_for_display = self._derive_gpu_id(port)
+
+        # A simulator that failed a job is not trusted for the next one. A hung
+        # server keeps accepting TCP connections, so the reachability check at
+        # the top of every job passes and each job in turn waits out the client
+        # timeout; only a restart clears it. RESTART_SERVER_ON_SIM_FAILURE=0
+        # turns this off.
+        suspect_server = kind in _RESTART_KINDS or (rc != 0 and _simulator_crashed(checkpoint))
+        if suspect_server and os.environ.get('RESTART_SERVER_ON_SIM_FAILURE', '1').strip() != '0':
+            print(f"[run] job {job['id']} ended with a {kind} failure; requesting a CARLA restart on "
+                  f"gpu {gpu_id_for_display}")
+            self._request_server_restart(gpu_id_for_display, f"job {job['id']}: {kind} failure")
 
         def _finish():
             duration = int(end_ts - start_ts)
-            with open(self.queue_file, 'r') as f:
-                q = json.load(f)
+            q = self._read_queue()
             for j in q['jobs']:
                 if owns_attempt(j):
-                    j['status'] = 'completed' if rc == 0 else 'failed'
-                    j['end_time'] = datetime.utcnow().isoformat() + 'Z'
-                    j['duration'] = duration
                     break
             else:
                 return
+            now = datetime.utcnow().isoformat() + 'Z'
+
+            def _release(message):
+                self._write_health(
+                    gpu_id=gpu_id_for_display,
+                    status="idle",
+                    message=message,
+                    rpc_port=int(port),
+                    tm_port=int(tm_port),
+                    current_job=None
+                )
+                lease.close()
+
+            if never_started:
+                # Hand it back without spending an attempt (as the dead-server
+                # skip does), but only a bounded number of times: a job that can
+                # never start anywhere must still end, with its own failure kind.
+                failures = int(j.get('launch_failures') or 0) + 1
+                j['launch_failures'] = failures
+                if failures < max_launch:
+                    print(f"[run] job {job['id']}: evaluator exited rc={rc} after {duration}s without "
+                          f"driving a route (launch failure {failures}/{max_launch}); requeued",
+                          file=sys.stderr)
+                    self._job_event("end", dict(j, status="requeued", exit_code=rc, end_time=now))
+                    j['status'] = 'pending'
+                    j['attempts'] = max(0, int(j.get('attempts', 1)) - 1)
+                    j['start_time'] = None
+                    _atomic_write_json(self.queue_file, q)
+                    _release(f"job {job['id']} failed to launch (rc={rc}); requeued")
+                    return
+                print(f"[run] job {job['id']}: launch failure {failures}/{max_launch}; giving up on it",
+                      file=sys.stderr)
+
+            j['status'] = 'completed' if rc == 0 else 'failed'
+            j['end_time'] = now
+            j['duration'] = duration
             j['exit_code'] = rc
+            if kind:
+                j['failure_kind'] = kind
+            if storage_errors:
+                j['storage_errors'] = storage_errors
             entry = dict(j)
 
             entry.update(_checkpoint_scores(checkpoint))
             j.update(entry)
-            if rc == 124 and j['attempts'] < int(os.environ.get('JOB_MAX_ATTEMPTS', '3')):
+            # Failures of the infrastructure are retried on a fresh attempt
+            # (previous output archived, route file restarted) while the job has
+            # attempts left; what the agent itself did wrong stays terminal.
+            if kind in _RETRY_KINDS and j['attempts'] < max_attempts:
                 j['status'] = 'pending'
+                print(f"[run] job {job['id']}: {kind} failure on attempt {j['attempts']}/{max_attempts}; "
+                      f"requeued", file=sys.stderr)
             self._commit_terminal(q, [j], [entry])
-
-            gpu_id_for_display = job.get('gpu')
-            if gpu_id_for_display is None:
-                gpu_id_for_display = self._derive_gpu_id(port)
-
-            self._write_health(
-                gpu_id=gpu_id_for_display,
-                status="idle",
-                message=f"last job {job['id']} rc={rc} dur={duration}s",
-                rpc_port=int(port),
-                tm_port=int(tm_port),
-                current_job=None
-            )
-            lease.close()
+            _release(f"last job {job['id']} rc={rc} dur={duration}s" + (f" ({kind})" if kind else ""))
 
         self._with_lock(_finish)
-        return rc
+        # 2, 3 and 4 mean "no job", "server down" and "scheduler halted" to the
+        # worker loop; an evaluator that happens to exit with one of them is an
+        # ordinary failure.
+        return 1 if rc in (2, 3, 4) else rc
+
+
+# Failure kinds (job field `failure_kind`), from the evaluator's exit and the
+# attempt's own route records:
+#   launch       exited within LAUNCH_FAIL_SEC without recording a route. Handed
+#                back unspent (as is an 'agent' failure that fast in which no
+#                route was driven) up to JOB_MAX_LAUNCH_FAILURES times
+#   no_result    ran longer, still no route record (e.g. the client timed out on
+#                a hung server, or the evaluator was killed before the first route)
+#   simulator    a route is recorded as 'Simulation crashed', or the evaluator
+#                took its own crash exit
+#   killed       the evaluator died from a signal with routes recorded
+#   timeout      JOB_TIMEOUT_SEC expired
+#   agent        the agent's code or configuration failed (terminal)
+#   storage      sensor writes failed with I/O errors, whatever else happened:
+#                the saved data is incomplete (terminal; fix the storage, then `retry`)
+#   incomplete / evaluator / interrupted   anything else (terminal)
+_SIM_CRASH = "Failed - Simulation crashed"
+_RETRY_KINDS = ('timeout', 'simulator', 'no_result', 'killed')
+_RESTART_KINDS = ('simulator', 'no_result')
+
+
+_SETUP_FAILURES = ("Failed - Agent couldn't be set up", "Failed - Agent's sensors were invalid")
+
+
+def _launch_fail_sec() -> float:
+    try:
+        return float(os.environ.get('LAUNCH_FAIL_SEC', '120'))
+    except ValueError:
+        return 120.0
+
+
+def _never_drove(checkpoint) -> bool:
+    """Every recorded route failed before the agent could drive it."""
+    records = [r for r in (checkpoint.get('records') or []) if isinstance(r, dict)]
+    return bool(records) and all(r.get('status') in _SETUP_FAILURES for r in records)
+
+
+def _simulator_crashed(checkpoint) -> bool:
+    """A route of this attempt is recorded as a simulator crash."""
+    return any(isinstance(r, dict) and r.get('status') == _SIM_CRASH
+               for r in (checkpoint.get('records') or []))
+
+
+def _discard_storage_note(save_path) -> None:
+    """Drop a node-local storage-error note before a new attempt starts."""
+    _durable, local = _storage_note_paths(save_path)
+    if local is not None:
+        try:
+            local.unlink()
+        except OSError:
+            pass
+
+
+def _failure_kind(evaluator_rc, rc, checkpoint, duration, storage_errors=0):
+    """Why an attempt did not complete, or None when it did."""
+    if rc == 0:
+        return None
+    if evaluator_rc == 130:
+        return 'interrupted'
+    if storage_errors:
+        # Whatever else happened, this attempt's sensor data is incomplete and
+        # a retry would write to the same storage; leave it to the operator.
+        return 'storage'
+    if evaluator_rc == 124:
+        return 'timeout'
+    records = [r for r in (checkpoint.get('records') or []) if isinstance(r, dict)]
+    if _simulator_crashed(checkpoint):
+        return 'simulator'
+    if _policy_error(checkpoint):
+        return 'agent'
+    if evaluator_rc == 0:
+        return 'incomplete'
+    if not records:
+        return 'launch' if duration < _launch_fail_sec() else 'no_result'
+    if evaluator_rc == 255:      # the evaluator's own exit(-1), taken on its "Crashed" paths
+        return 'simulator'
+    if evaluator_rc < 0 or evaluator_rc > 128:
+        return 'killed'
+    return 'evaluator'
+
+
+def _evaluator_gpucomp():
+    """libnvidia-gpucomp to bind into the evaluator container on this node, or None.
+
+    HPC_CARLA_GPUCOMP_LIB names the file explicitly ("" disables the bind). A
+    configured path that this node does not have is not bound: the bind source
+    has to exist for the container to start, so the node's own copy is looked
+    up instead.
+    """
+    override = os.environ.get('HPC_CARLA_GPUCOMP_LIB')
+    if override is not None:
+        override = override.strip()
+        if not override:
+            return None
+        if os.path.exists(override):
+            return override
+        print(f"[run] HPC_CARLA_GPUCOMP_LIB={override} does not exist on this node; "
+              f"looking the library up instead", file=sys.stderr)
+    return find_gpucomp()
+
+
+def _storage_note_paths(save_path):
+    """(durable, node-local) locations of the agent's storage-error note."""
+    try:
+        try:
+            from team_code.sensor_stager import STORAGE_ERRORS_FILE, storage_error_note
+        except ModuleNotFoundError:  # host-side manager, outside the leaderboard package
+            from leaderboard.team_code.sensor_stager import STORAGE_ERRORS_FILE, storage_error_note
+        return Path(save_path) / STORAGE_ERRORS_FILE, Path(storage_error_note(str(save_path)))
+    except Exception:
+        return None, None
+
+
+def _collect_storage_errors(save_path) -> int:
+    """Number of sensor writes the agent reported as failed for this job directory.
+
+    The agent writes the note next to the data and, because the dataset
+    filesystem is the one that is failing, also on node-local storage. The
+    node-local copy is consumed here; the copy beside the data is kept as the
+    record (and created from the node-local one when it could not be written).
+    """
+    durable, local = _storage_note_paths(save_path)
+    if durable is None:
+        return 0
+    count = 0
+    notes = {}
+    for path in (durable, local):
+        data = _safe_read_json(path)      # {} when the file is missing or unreadable
+        if isinstance(data, dict) and data:
+            notes[path] = data
+            try:
+                count = max(count, int(data.get('errors') or 0))
+            except (TypeError, ValueError):
+                count = max(count, 1)
+    if local in notes:
+        if durable not in notes and durable.parent.is_dir():
+            try:
+                _atomic_write_json(durable, notes[local])
+            except OSError:
+                pass
+        try:
+            local.unlink()
+        except OSError:
+            pass
+    return count
+
 
 def _checkpoint_scores(checkpoint):
     records = [r for r in (checkpoint.get("records") or []) if isinstance(r, dict)]
@@ -1514,12 +1949,167 @@ def _atomic_write_json(path, obj) -> None:
     when the allocation ends. Writing in place would expose a truncated file
     to those readers and could leave the queue itself corrupt; a rename swaps
     the complete file in atomically.
+
+    The bytes are flushed to stable storage before the rename: on a cached or
+    networked mount the new name must never point at data that is still only
+    in a write cache (an empty or partial queue after a node failure).
     """
     path = Path(path)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    with open(tmp, 'w') as f:
-        json.dump(obj, f, indent=2)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(obj, f, indent=2)
+            _flush_to_storage(f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def _settle_setting(state_dir=None):
+    """(seconds, where from) of the pause after taking the scheduler lock; (0.0, None) = no pause.
+
+    STATE_FS_SETTLE_SEC decides when it holds a number: 0 or less turns the
+    pause off, also one that is stored. Otherwise the value that
+    tools/fs_preflight.py stored in <state>/fs_settle.json applies, after it
+    measured stale reads between the nodes of a job. The file is read every
+    time, so a pause stored while a job is running is in force for that job's
+    next update of the queue.
+    """
+    setting = (os.environ.get('STATE_FS_SETTLE_SEC') or '').strip()
+    if setting:
+        try:
+            seconds = float(setting)
+            return (seconds, 'STATE_FS_SETTLE_SEC') if seconds > 0 else (0.0, None)
+        except ValueError:
+            pass                      # not a number: as if it were not set
+    if state_dir is None:
+        return 0.0, None
+    stored = Path(state_dir) / 'fs_settle.json'
+    try:
+        seconds = float(json.loads(stored.read_text())['settle_sec'])
+    except (OSError, ValueError, TypeError, KeyError):
+        return 0.0, None
+    return (seconds, str(stored)) if seconds > 0 else (0.0, None)
+
+
+def _settle_after_lock(state_dir=None) -> None:
+    """Optional pause between taking the scheduler lock and reading the state files.
+
+    The queue is replaced by rename and read by name. A shared filesystem whose
+    clients cache name lookups for a while (WekaFS documents its dentry cache
+    as not strongly consistent between clients, refreshed after
+    dentry_max_age_positive, 1000 ms by default) can let a node that takes the
+    lock right after another node's update still open the file as it was
+    before it, and write a queue built from that. The pause makes every lock
+    holder wait before it reads anything, so that whatever this node cached
+    before the lock was taken is past its refresh time. It is off unless
+    stale reads were measured (see _settle_setting), by the check that
+    multi-node jobs run at their start or by hand with
+    tools/fs_lock_selftest.py, which takes FS_SELFTEST_SETTLE_SEC to try the
+    same pause.
+    """
+    pause = _settle_setting(state_dir)[0]
+    if pause > 0:
+        time.sleep(min(pause, 30.0))   # seconds; the cap catches a value meant as milliseconds
+
+
+def _queue_notes(queue_file, project_root, replaced=False):
+    """What `status` and `reset` say about a queue from before queues had a campaign id.
+
+    Only times tell such a queue's results from output that an earlier queue
+    left at the same paths of the dataset directory, and the files that carry
+    those times are gone once that directory is cleared. Nothing to say about a
+    queue with an id, or one of which no job was ever started.
+    """
+    try:
+        queue = json.loads(Path(queue_file).read_text())
+        jobs = queue['jobs']
+        if queue.get('campaign_id') or not any(
+                int(job.get('attempts') or 0) > 0 or job.get('status') not in (None, 'pending', 'cancelled')
+                for job in jobs):
+            return []
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    dataset_dir = os.path.abspath(os.environ.get('DATASET_DIR', str(Path(project_root) / 'dataset')))
+    which = "that queue" if replaced else "this queue"
+    lines = ["" if not replaced else None,
+             f"NOTE: {which} has no campaign id (it was built before queues had one), so only times",
+             "tell its results from output that an earlier queue left in the dataset directory.",
+             "This shows whether its results include such output, and changes nothing:",
+             f"  python3 {Path(project_root) / 'tools' / 'harvest_results.py'} --queue {os.path.abspath(str(queue_file))}"
+             f" --dataset-dir {dataset_dir} --out-dir harvest_check",
+             "It needs the dataset directory as it is: run it before that directory is cleared."]
+    if replaced:
+        lines.append("(Output that jobs of the new queue move aside is still found.)")
+    return [line for line in lines if line is not None]
+
+
+def _filesystem_notes(state_dir):
+    """What `status` says about the shared filesystem: what the check at the
+    start of the last multi-node job found (tools/fs_preflight.py) and the
+    pause in force after taking the scheduler lock."""
+    notes = []
+    record = Path(state_dir) / 'fs_check.json'
+    try:
+        check = json.loads(record.read_text())
+    except (OSError, ValueError):
+        check = None
+    if isinstance(check, dict) and check.get('verdict') in ('clean', 'inconclusive', 'broken', 'stale'):
+        origin = (f"The shared-filesystem check of {check.get('checked_at', 'an earlier job')} "
+                  f"(SLURM job {check.get('slurm_job', '?')}, {check.get('nodes', '?')} nodes)")
+        reasons = "; ".join(str(reason) for reason in check.get('reasons') or [])
+        if check['verdict'] == 'clean':
+            notes.append(f"\n{origin} found the lock exclusive and no stale read.")
+        elif check['verdict'] == 'inconclusive':
+            notes.append(f"\n{origin} was inconclusive ({reasons or 'no reason on record'}): whether the "
+                         f"filesystem keeps the nodes apart is not known.")
+        elif check['verdict'] == 'broken':
+            notes.append(f"\nWARNING: {origin} found that the filesystem under {state_dir} does not keep "
+                         f"the nodes apart: {reasons}. Queue updates can be lost. See {record}.")
+        else:
+            with_pause = check.get('run_with_pause')
+            if _settle_setting(state_dir)[0] <= 0:
+                risk = " No pause is in force after taking the scheduler lock, so queue updates can be lost."
+            elif not (isinstance(with_pause, dict) and with_pause.get('verdict') == 'clean'):
+                risk = f" The pause was not shown to be enough, so queue updates can be lost. See {record}."
+            else:
+                risk = ""
+            notes.append(("\nWARNING: " if risk else "\n") + f"{origin} found that a node can read the "
+                         f"queue as it was before another node's update: {reasons}.{risk}")
+    pause, origin = _settle_setting(state_dir)
+    if pause > 0:
+        notes.append(f"Pause after taking the scheduler lock: {min(pause, 30.0):g} s ({origin}).")
+    return notes
+
+
+def _copy_to_storage(source, target) -> None:
+    """Copy a state file, flush the copy to stable storage and give it the source's times."""
+    with open(source, 'rb') as src, open(target, 'wb') as dst:
+        for block in iter(lambda: src.read(1 << 20), b''):
+            dst.write(block)
+        _flush_to_storage(dst)
+    info = os.stat(source)
+    os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def _flush_to_storage(f) -> None:
+    """Flush an open file to stable storage.
+
+    A filesystem that has no fsync for regular files (EINVAL / ENOSYS /
+    ENOTSUP) is not a reason to fail the write: the file is then as durable as
+    it was before this flush existed. Real write errors (EIO, ENOSPC, EDQUOT)
+    propagate, so an incomplete file is never renamed into place.
+    """
+    f.flush()
+    try:
+        os.fsync(f.fileno())
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP):
+            raise
+
 
 def main():
     parser = argparse.ArgumentParser(description='Manage continuous data collection')
@@ -1568,12 +2158,12 @@ def main():
     reclaim_parser.add_argument('--stale-hours', type=float, default=6.0,
                                 help='Hours in the running state before a job is considered stale (default: 6)')
     
-    default_state_dir = os.path.join(
-        os.environ.get('PROJECT_ROOT', os.getcwd()),
-        'collection_state'
-    )
-    parser.add_argument('--state-dir', default=default_state_dir,
-                       help='Path to state directory')
+    # No default here: ContinuousManager resolves $STATE_DIR, then
+    # $PROJECT_ROOT/collection_state, which is what the worker, watchdog and
+    # coordinator scripts use. A computed default would pin this tool to the
+    # project directory while they follow STATE_DIR.
+    parser.add_argument('--state-dir', default=None,
+                       help='Path to state directory (default: $STATE_DIR, else $PROJECT_ROOT/collection_state)')
     args = parser.parse_args()
     
     if not args.command:
@@ -1594,6 +2184,15 @@ def main():
             print("="*40)
         else:
             print("No active collection found")
+        for line in _filesystem_notes(manager.state_dir):
+            print(line)
+        for line in _queue_notes(manager.queue_file, manager.project_root):
+            print(line)
+        if manager.lock_violation_file.exists():
+            print(f"\nWARNING: the scheduler is halted. {manager.lock_violation_file} records that "
+                  f"file locks in {manager.state_dir} were not exclusive between the processes "
+                  f"sharing it. Check the filesystem with tools/fs_lock_selftest.py, then remove "
+                  f"that file to run again.")
     elif args.command == 'reset':
         count = manager.reset_queue(args.agents, args.weather, args.routes,
                             smoke=getattr(args, 'smoke', False),

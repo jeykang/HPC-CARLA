@@ -11,6 +11,10 @@ Pipeline modules are regular Python classes with optional:
 - setup(agent, full_config)
 - run(context) -> context or any value
 
+A step's YAML `args` are passed to its constructor by name and must match it:
+an argument the constructor does not declare is an error, not a default (see
+`instantiate`).
+
 The pipeline is executed per-tick. By convention, modules can write:
 - context['control'] as either a carla.VehicleControl or a dict with keys
   {steer, throttle, brake}.
@@ -18,6 +22,7 @@ The pipeline is executed per-tick. By convention, modules can write:
 The engine does not import heavy deps (torch/carla) to keep import-time light.
 """
 import importlib
+import inspect
 from typing import Any, Dict, List
 
 
@@ -32,6 +37,67 @@ def dynamic_import(module_path: str, class_name: str):
         raise ImportError(f"Class '{class_name}' not found in module '{module_path}'") from exc
 
 
+def _declares_constructor(cls) -> bool:
+    """True when the class, or a base other than object, defines a constructor."""
+    return cls.__init__ is not object.__init__ or cls.__new__ is not object.__new__
+
+
+def step_arg_problems(cls, args: Dict[str, Any]) -> List[str]:
+    """Why `cls(**args)` cannot be what the config meant, read off the signature.
+
+    Returns the problems as text: argument names the constructor does not
+    declare, and required arguments that are missing. Empty when the arguments
+    fit, or when there is nothing to check them against (a class without a
+    constructor of its own, a signature Python cannot introspect, **kwargs).
+    """
+    if not _declares_constructor(cls):
+        return []
+    try:
+        params = list(inspect.signature(cls).parameters.values())
+    except (TypeError, ValueError):
+        return []
+    by_name = [p for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)]
+    problems = []
+    if not any(p.kind is p.VAR_KEYWORD for p in params):
+        accepted = [p.name for p in by_name]
+        unknown = sorted(str(k) for k in args if k not in accepted)
+        if unknown:
+            problems.append("unknown argument%s %s (accepted: %s)" % (
+                "" if len(unknown) == 1 else "s", ", ".join(repr(k) for k in unknown),
+                ", ".join(accepted) or "none"))
+    missing = [p.name for p in by_name if p.default is p.empty and p.name not in args]
+    if missing:
+        problems.append("missing required argument%s %s" % (
+            "" if len(missing) == 1 else "s", ", ".join(repr(k) for k in missing)))
+    return problems
+
+
+def instantiate(cls, args: Dict[str, Any], what: str = "pipeline step"):
+    """Build one configured class from its YAML `args`.
+
+    The arguments must fit the constructor. An earlier version fell back to
+    `cls()` plus `setattr` for every argument whenever `cls(**args)` raised
+    TypeError, so one misspelled name silently built the step with its
+    defaults (and the correctly spelled arguments were only applied where the
+    class happened to store them under the same attribute name). Now a name
+    the constructor does not declare raises ValueError, and so does a missing
+    required argument; a TypeError raised inside a constructor propagates.
+
+    A class without a constructor of its own has no declared arguments to
+    check against. It is built with no arguments and configured by attribute,
+    as before.
+    """
+    problems = step_arg_problems(cls, args)
+    if problems:
+        raise ValueError("%s %s.%s: %s" % (what, cls.__module__, cls.__name__, "; ".join(problems)))
+    if _declares_constructor(cls):
+        return cls(**args)
+    obj = cls()
+    for k, v in args.items():
+        setattr(obj, k, v)
+    return obj
+
+
 class PipelineEngine:
     def __init__(self, specs: List[Dict[str, Any]]):
         if not isinstance(specs, list) or not specs:
@@ -41,7 +107,7 @@ class PipelineEngine:
 
     def build(self) -> None:
         modules: List[Any] = []
-        for spec in self._specs:
+        for index, spec in enumerate(self._specs):
             if not isinstance(spec, dict):
                 raise ValueError(f"Invalid pipeline step (expected dict): {spec!r}")
 
@@ -55,13 +121,7 @@ class PipelineEngine:
                 raise ValueError(f"Pipeline step args must be a dict: {spec!r}")
 
             StepClass = dynamic_import(module_path, class_name)
-            try:
-                step = StepClass(**args)
-            except TypeError:
-                step = StepClass()
-                for k, v in args.items():
-                    setattr(step, k, v)
-            modules.append(step)
+            modules.append(instantiate(StepClass, args, what="pipeline step %d" % index))
 
         self._modules = modules
 

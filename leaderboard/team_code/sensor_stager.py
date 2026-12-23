@@ -32,7 +32,8 @@ On-disk result under a route's `/scratch` dir:
 One job dir is shared by every route of a route file, and the leaderboard builds
 a fresh agent (hence a fresh stager) per route. Shard numbering and the manifest
 therefore continue from whatever is already in the dir instead of restarting at
-0, which would overwrite the earlier routes' shards.
+0, which would overwrite the earlier routes' shards. carla_watchdog.sh depends on
+it too: it counts files, and a route that only replaces some looks like a stall.
 Unpack with `tools/unpack_shards.py` (reconstructs the original per-frame layout).
 """
 
@@ -49,6 +50,23 @@ _SHARD_RE = re.compile(r"^shard_(\d+)\.tar(\.gz)?$")
 def _safe_name(path):
     """Stable, filesystem-safe token derived from the final /scratch dir."""
     return path.strip("/").replace("/", "__").replace(" ", "_") or "route"
+
+
+STORAGE_ERRORS_FILE = "storage_errors.json"
+DEFAULT_STAGE_ROOT = "/dev/shm/hpc_carla_stage"
+
+
+def storage_error_note(final_dir, stage_root=None):
+    """Node-local path of the storage-error note for one job directory.
+
+    The agent records failed sensor writes next to the data
+    (``<final_dir>/storage_errors.json``) and here: when the dataset filesystem
+    is the one failing, a note written to it may not land either. The
+    scheduler reads this copy on the same node right after the evaluator exits.
+    It lives beside the per-job stage directories, never inside one.
+    """
+    root = stage_root or os.environ.get("HPC_CARLA_STAGE_ROOT") or DEFAULT_STAGE_ROOT
+    return os.path.join(root, ".storage_errors", _safe_name(final_dir) + ".json")
 
 
 def discard_partial_stage(path):

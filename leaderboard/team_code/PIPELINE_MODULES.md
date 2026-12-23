@@ -544,3 +544,12 @@ python3 continuous_cli.py new-agent myagent          # scaffold a starter config
 `args`, or a step whose class doesn't exist in its module (catching typos before
 a cluster round-trip), and prints each step with its args so the key flow is
 reviewable. The same checks run in CI via `tests/test_config_schema.py`.
+
+A step's `args` are passed to its class's constructor by name and have to match it.
+An argument the constructor does not declare (a misspelled name, for instance) or a
+required one that is missing stops the agent at start-up with a message naming the
+step and the argument, and `validate-config` reports the same thing. Until
+2026-12-22 such a step was built with its defaults instead, without a message. Two
+exceptions: a constructor that takes `**kwargs` accepts any name, and a class
+without a constructor of its own is built without arguments and configured by
+setting each argument as an attribute. `extensions:` entries follow the same rules.

@@ -127,7 +127,7 @@ cannot yet contrast camera-only vs LiDAR illumination sensitivity from the LAV s
 | GPUs per node | 8 × NVIDIA A100 (driver 575.57.08) |
 | Max parallelism | 16 concurrent CARLA evaluations (1 per GPU) when both nodes are up |
 | Job time limit | 336 h (14 days) |
-| Evaluator wall-clock (`JOB_TIMEOUT_SEC`) | 3600 s per route-file attempt. Expiry kills the evaluator and requeues its job up to `JOB_MAX_ATTEMPTS` (default 3). |
+| Evaluator wall-clock (`JOB_TIMEOUT_SEC`) | 3600 s per route-file attempt. Expiry kills the evaluator and requeues its job up to `JOB_MAX_ATTEMPTS` (default 3). Since 2026-12-22 simulator crashes, runs without a result and killed evaluators are requeued the same way (§9, "Failure handling"). |
 | Node allocation | Exclusive |
 
 **Effective capacity is well below 16 GPUs.** Under sustained multi-day load these A100 nodes crashed
@@ -169,6 +169,29 @@ then begin consuming jobs. Each node runs a separate coordinator process that cl
 and dispatches `singularity exec` subprocesses. A file-level lock (`.scheduler.lock`) serialises
 queue writes across nodes.
 
+That lock is a `flock`, and the design depends on the filesystem making it exclusive **between
+nodes**, and on a queue file replaced on one node being what the next lock holder on another node
+reads. Neither has been measured on this cluster's `/scratch` (WekaFS). The second is the one
+WEKA's documentation gives a reason to doubt: it describes the client's dentry cache as not
+strongly consistent across clients, with a cached entry refreshed after
+`dentry_max_age_positive` milliseconds
+([mount modes](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes),
+[mount options](https://docs.weka.io/weka-filesystems-and-object-stores/mounting-filesystems)),
+and the login node mounts `/scratch` with `dentry_max_age_positive=1000`. Whether a rename made
+on another client can stay hidden for that long has not been established here.
+`tools/fs_lock_selftest.py` measures both from several nodes without a GPU
+(`examples/CLUSTER_SETUP.md` §3); if it reports stale reads, `STATE_FS_SETTLE_SEC` makes every
+lock holder wait before it reads the queue. A multi-node job now makes that measurement on its
+own nodes before it starts any worker (`tools/fs_preflight.py`) and stores such a pause itself
+when it finds stale reads; this has not yet run on the cluster, so the question above is open
+until the first multi-node job reports. As a check during a run, each lock holder writes its
+identity to `.scheduler.owner` and reads it back before releasing; a different identity there
+means two processes were inside the lock at once. The holder then writes `lock_violation.json`,
+after which workers take no more jobs, the coordinators stop and `start` refuses until the file
+is removed.
+The check cannot see an overlap whose traces do not reach this node, so it does not replace the
+self-test.
+
 ### State files
 
 | File | Purpose |
@@ -179,6 +202,12 @@ queue writes across nodes.
 | `collection_state/gpu_status.json` | Per-GPU health snapshots |
 | `collection_state/health/<gpu>.json` | Per-GPU live status |
 | `collection_state/metrics/` | Node-level GPU/system utilisation time-series |
+| `collection_state/restart/<node>_gpu<N>.restart` | Request to replace that GPU's CARLA server; the text is the reason (operator, watchdog, or the job that failed) |
+| `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits; `stop` cancels each job listed |
+| `collection_state/gave_up/<allocation>.<node>` | The node has no worker left and jobs are still pending (§9, "Failure handling") |
+| `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling |
+| `collection_state/lock_violation.json` | Written when the scheduler lock was found held twice; halts the run until removed |
+| `collection_state/previous_queues/<UTC time>/` | `job_queue.json` and `completed_jobs.json` of a queue that `reset` replaced, kept when one of its jobs was ever started. Nothing reads them by itself; `tools/harvest_results.py --queue` takes them |
 
 The queue, archive, runtime, GPU-status and health files are replaced atomically (temp file +
 rename). The monitor, watchdog and coordinator read them without taking the scheduler lock, so an
@@ -790,8 +819,9 @@ with `tools/unpack_shards.py`.
 A job directory is shared by every route of the job's route file, and the leaderboard builds a new
 agent, and so a new stager, for each route. Shard numbering and `shard_manifest.json` continue
 from what is already in the directory. *(Until 2026-11-22 each route restarted at
-`shard_00000.tar`, so the routes of a multi-route job overwrote one another's shards; sensor data
-sharded before that date is affected, scores are not.)* When a job's evaluator exits, the worker
+`shard_00000.tar`, so the routes of a multi-route job overwrote one another's shards. Sensor data
+sharded before that date is affected. The recorded scores are not, but the stall watchdog ended many
+jobs early because of it, see §9.)* When a job's evaluator exits, the worker
 removes any staging directory it left behind in `/dev/shm`.
 
 ### run_summary.json
@@ -868,6 +898,30 @@ worker. `manage_continuous.py reclaim` (run by the coordinator at start-up) reco
 `Finished…` and `_checkpoint.progress = [N, N]`), and otherwise returns it to `pending`. A requeued
 job is a later attempt: it starts the route file from the first route and replaces the job
 directory. `tools/harvest_results.py` labels each job with the status of its latest attempt.
+
+**Output from before the queue.** `reset` restarts job ids at 0 and keeps the dataset tree, so
+a job's path can hold what an earlier queue wrote. A queue now carries a campaign id that every
+manifest repeats, and the result tools match on it. A queue from before that is scoped by time
+(README, *Changes since the paper*): output written before its first attempt on record is left
+out and counted. The §8 harvest of 2026-07-21 was made by a harvester that read whatever
+`results.json` was at a finished job's path, on scheduler code that left an existing
+`results.json` in place when a first attempt died before the evaluator started its route list.
+Its exported job intervals and per-route results (checked 2026-12-23) show no result that came from
+an older file. Of the 2,833 jobs with results, 511 exited normally. 525 hold the crash record that
+the evaluator writes itself, after it has opened its results file. 1,753 failed after more than
+1,160 s, longer than the stall watchdog leaves an attempt without a new file, so their evaluators had
+written some, which they do only after emptying `results.json`. The other 44 ended earlier: 26 had
+finished routes at about the pace of longer jobs of the same agent on the same file, and 18 hold one
+route where an older file would have held two. The one attempt that evidently died while connecting to
+the simulator (job 1131, after 605 s) has no result. The dataset tree had not been cleared, though. On
+the route files of the illumination triads (§7), 19 of 30 jobs in weathers 0/1/14 failed after one
+route while all 180 in other weathers completed: the triads' own shards were still there, so the
+watchdog saw no new file.
+
+All of this is indirect evidence. The harvest's check compares file times. It reads that campaign's
+files in the dataset tree, so it has to be made before the tree is cleared. A `reset` keeps the queue
+and the archive it replaces, and the harvest follows directories that a later queue's jobs moved
+aside.
 
 ### Scheduling priority
 
@@ -1323,8 +1377,19 @@ crash precedes UE4's own logging, so `-stdout` capture shows only the crash hand
 - **Retry + park:** retry `CARLA_BOOT_ATTEMPTS` (default 3); if every boot segfaults, **park** the
   GPU — the worker stops pulling jobs (which would fast-fail `rc=3` and burn the queue) and
   periodically re-attempts recovery.
-- **Per-GPU HOME isolation** (`/carla_home`): the UE4 instances no longer share `~/.cache` shader
-  cache / lock files; first-render is staggered by GPU index.
+- **Per-GPU HOME isolation** (`/carla_home`): each server gets its own directory for `TMPDIR` and
+  `XDG_CACHE_HOME`; first-render is staggered by GPU index. *Correction (2026-12-22):* `HOME`
+  itself was requested through `SINGULARITYENV_HOME`, which the runtime refuses (every server log
+  has `WARNING: Overriding HOME environment variable with SINGULARITYENV_HOME is not permitted`),
+  so whatever the engine and the driver write under `$HOME` directly was still shared between the
+  servers of a node. The launcher now uses `--home <dir>:/carla_home` after checking with a
+  throwaway container that the runtime honours it, and otherwise keeps the previous launch
+  (`CARLA_HOME_MODE=flag|bind` forces either). A boot that fails with `--home` is repeated with
+  the previous launch, and each boot event in `carla_pool.jsonl` records which one it used
+  (`home_mode`). Not yet run on the cluster, so the results below were all obtained with the
+  shared `HOME`. To measure whether a private `HOME` changes the boot crash rate, force
+  `CARLA_HOME_MODE=flag` for one run and `=bind` for another: in the default mode a crashed
+  `--home` boot switches that server to the shared `HOME`, which mixes the two.
 
 **Result:** servers still crash but recover — 2-GPU smokes: interfuser 8/8, tcp 8/8, and the three
 new (camera-lighter) agents 4/4 each, with 0 GPUs parked and no queue-burn. **LAV** is the
@@ -1399,6 +1464,76 @@ states, no OOM traces. This retro-explains the earlier storage-maintenance suspi
 subsystem (Weka), even though that specific maintenance window didn't line up. Our-side mitigation:
 shard/stage the per-frame writes to cut Weka metadata pressure; the rest is admin-side (weka client
 isolation, `UnkillableStepProgram`).
+
+### Failure handling (2026-12-22)
+
+Changes to what happens after a job fails. They were made after a code review and are covered by
+unit tests and local reproductions only; none has run on the cluster.
+
+**Attempt outcome.** A failed attempt records a `failure_kind` (table in `README.md`). `timeout`,
+`simulator`, `no_result` and `killed` are requeued while the job has attempts left; before this,
+only timeouts were, so a simulator crash ended the job after the routes it had finished. A retry
+still starts the route file from its first route and archives the previous attempt's directory,
+so a retried job costs its full runtime again. An attempt that ended within `LAUNCH_FAIL_SEC`
+without driving a route is handed back without using an attempt, at most
+`JOB_MAX_LAUNCH_FAILURES` times.
+
+**Server after a simulator failure.** The check before each job only asks whether the server's
+port accepts a connection. A server that hangs without exiting can pass it, and each following job
+then waits out the client timeout. A `simulator` or `no_result` failure now writes a restart flag,
+and the worker replaces the server with `ensure --force` before the next job. `restart-gpu` and
+the stall watchdog use the same flag, which was previously dropped whenever the port still
+answered. This case was found by reading the code; it has not been observed in the run logs.
+
+**Stall watchdog.** It tracked progress per job directory: new data meant a file count above the
+highest count seen for that directory. A retry reuses the directory and starts it empty. When the
+same GPU ran the job again without the watchdog seeing the GPU idle in between, the retry's count
+stayed below the previous attempt's, and the retry was killed as stalled once `WATCHDOG_STALL` had
+passed without it catching up. The watchdog now resets when the attempt id changes.
+
+*Final campaign.* From 2026-07-15 to 2026-11-22 every route of a job numbered its shards from 0 (§6),
+so only a route longer than all earlier ones of its job added files, and the watchdog killed jobs that
+were still finishing routes. In the exported job intervals of the July sweep, 1,635 of the 1,799 failed
+jobs outside Town06/Town10 end on the watchdog's polling clock (a check every 120 s, counted from its
+previous kill on that GPU). Of the completed jobs 4.5% do, about as many as by chance. How the other
+164 ended is not visible in the export; some of them were probably ended by it too.
+
+The jobs were working, not stuck. All 495 jobs on one- and two-route files outside the illumination
+triads completed, in 167 GPU-h; at the failure rate of the other jobs, about 200 of them would have
+failed. In 51 of 56 groups of killed jobs (same agent, same file), the number of finished routes fits
+the whole duration better than the duration less the 16 minutes without new files. Of the 1,785 jobs
+on files with more than two routes, 5 completed, and 12,534 of the 199,920 route evaluations planned
+in the six towns that loaded were recorded (6.3%).
+
+Crashed servers do not explain these ends. By the evaluator's code, a server that dies or hangs during
+a drive ends the evaluator with a `RuntimeError` within the 600 s client timeout, before the watchdog
+acts. The sweep's logs hold 528 of them, and 525 belong to the Town06/Town10 crash records. The
+segfaults of this run fit server start-up (*Cluster reliability* above): after 526 of 2,308 failed jobs
+the next job started after about 40 s instead of 18 s, as it would after a second launch.
+
+The accounts of these failures in §8 and in `METRICS_REFRESH_RESULTS_2026-07-21.md` (server segfaults,
+job timeout) were written before this was known. On L40S the watchdog restarted TCP once and NEAT
+never, so those runs did not have this problem. Whether LAV's 388 restarts there had this cause has
+not been checked.
+
+**Worker that cannot run jobs.** A worker whose jobs fail within seconds pauses with exponential
+back-off and stops after `FAST_FAIL_MAX_BACKOFFS` pauses (defaults in `README.md`). Without this,
+one broken worker took a job every few seconds and marked the queue failed while the other workers
+were still on their first jobs. When no worker is left on any node of an allocation and jobs are
+pending, the coordinator ends the run instead of idling to the time limit.
+
+**Storage failures.** An I/O error while writing sensor data no longer propagates out of the
+agent's `run_step` (where the leaderboard recorded it as `Agent crashed`). The agent counts it,
+keeps driving and writes `storage_errors.json` next to the data; the scheduler records the job as
+failed with `failure_kind` `storage` and does not retry it.
+
+**Agent memory.** The route indexer keeps every route's configuration for the whole route file,
+and each configuration kept its route's agent, so the models of all finished routes stayed
+allocated. The GPU memory trace of job 1562 (CILRS, `routes_town07_short.xml`, weather 15, 14
+routes, A100) shows the evaluator process growing by about 50 MiB per route. The agent now drops
+its pipeline and wrapped agent in `destroy()` and the evaluator clears the configuration's
+reference in `_cleanup()`. A test drives four routes through the evaluator's loop and finds no
+earlier agent alive when the next is built; the effect on GPU memory has not been measured.
 
 ### Cross-cutting: stale container bytecode silently ignored source edits
 

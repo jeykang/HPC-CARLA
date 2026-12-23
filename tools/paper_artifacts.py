@@ -189,10 +189,14 @@ def main(argv):
     ap.add_argument("--state-root", default="collection_state")
     ap.add_argument("--logs", default="logs/worker_*.log")
     ap.add_argument("--outdir", default="paper_artifacts")
+    ap.add_argument("--all-campaigns", action="store_true",
+                    help="include run directories that the current campaign did not write")
     args = ap.parse_args(argv)
 
     os.makedirs(args.outdir, exist_ok=True)
-    rows = vr.collect_rows(args.dataset)
+    rows = vr.collect_rows(args.dataset, all_campaigns=args.all_campaigns)
+    if co.campaign_note():
+        print(co.campaign_note(), file=sys.stderr)
     summary = {}
     summary["run_dirs"] = len(rows)
     t_outcomes(rows, args.outdir)
