@@ -421,8 +421,9 @@ final_angle = angle_target if use_target else angle
 Y-axis is flipped (`wps[:,1] *= −1` and `target[1] *= −1`) to match CARLA forward-negative
 convention. Speed delta: `clip(desired_speed − speed, 0, clip_delta)`.
 
-PID parameters: `turn_KP=1.25, turn_KI=0.75, turn_KD=0.3, turn_n=40`,
-`speed_KP=5.0, speed_KI=0.5, speed_KD=1.0, speed_n=40`.
+PID parameters: `turn_KP=0.75, turn_KI=0.75, turn_KD=0.3, turn_n=40`,
+`speed_KP=5.0, speed_KI=0.5, speed_KD=1.0, speed_n=40`. Until 2026-12-23 `turn_KP` was 1.25,
+InterFuser's value, so the published TCP scores were driven with that.
 
 **Blending (`TCPBlendControl`):**
 

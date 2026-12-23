@@ -547,6 +547,9 @@ scores from before and after a change are not comparable.**
   both faults, so the L40S scores of LAV above very probably come from them. The run folder of the
   illumination routes fits: on Town05 route 0 the car drives straight on where the route turns left,
   in both weathers on record. Those runs would have to be repeated.
+- **TCP's steering gain (2026-12-23).** The controller that follows TCP's planned path had
+  InterFuser's gain (`turn_KP` 1.25) instead of TCP's own (0.75), which steers a third harder in a
+  steady curve. The TCP scores above were driven with it.
 - **LiDAR of InterFuser and LAV (2026-12-23).** Neither YAML says what LiDAR the agent needs. Since
   2026-12-01 the Leaderboard lets an agent choose, and the pipeline then filled the gaps with a weaker
   one: 32 channels, 50 m and 100,000 points per second. The agents now get the Leaderboard's own again

@@ -1,5 +1,7 @@
 """Check the deployed control contracts with the numerical stages on CPU."""
 
+import importlib
+import inspect
 import math
 import sys
 from contextlib import nullcontext
@@ -71,6 +73,30 @@ def test_previous_steering_reaches_policy(policy):
         for tick in range(21):
             agent.run_step({}, float(tick))
     expect(received[-1], 1 if policy == "tcp" else 0.8, f"{policy} after sustained steer 0.8")
+
+
+# Each agent has to drive with the controller settings of its own code. TCP had
+# InterFuser's steering gain, in its YAML and as the default of its step.
+@pytest.mark.parametrize("policy,step,original", [
+    ("tcp", "TCPPIDControl", "tcp/TCP/config.py"),
+    ("interfuser", "InterfuserControllerModule", "interfuser/interfuser_config.py"),
+    ("neat", "NEATControlPID", "neat/config.py"),
+    ("lav", "WaypointTrackingPID", "lav/config.yaml"),
+])
+def test_controller_settings_are_the_agents_own(policy, step, original):
+    pytest.importorskip("numpy")
+    if original.endswith(".yaml"):
+        own = yaml.safe_load((ROOT / "leaderboard/team_code" / original).read_text())
+    else:
+        module = importlib.import_module("team_code." + original[:-3].replace("/", "."))
+        own = vars(module.GlobalConfig)
+    stages = importlib.import_module("team_code.neat.modules" if policy == "neat" else "team_code.pipeline_modules")
+    defaults = {name: p.default for name, p in inspect.signature(getattr(stages, step)).parameters.items()}
+    for source, settings in (("the YAML", config(policy)[step]), ("the step's defaults", defaults)):
+        shared = {name: list(value) if isinstance(value, tuple) else value
+                  for name, value in settings.items() if name in own}
+        assert {"turn_KP", "speed_KP"} <= set(shared), f"no gains found in {source}"
+        expect(shared, {name: own[name] for name in shared}, f"{policy}'s controller settings in {source}")
 
 
 class ModelOutput:

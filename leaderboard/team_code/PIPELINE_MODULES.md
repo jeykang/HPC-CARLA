@@ -261,7 +261,7 @@ by falling back to the GPS-derived angle.
 - **Args**: `pred_key='tcp_pred'`, `speed_key='speed'`, `target_point_key='target_point'`,
   `out_key='ctrl_traj'`, `aim_dist=4.0`, `angle_thresh=0.3`, `dist_thresh=10.0`,
   `brake_speed=0.4`, `brake_ratio=1.1`, `clip_delta=0.25`, `max_throttle=0.75`,
-  `turn_KP=1.25`, `turn_KI=0.75`, `turn_KD=0.3`, `turn_n=40`,
+  `turn_KP=0.75`, `turn_KI=0.75`, `turn_KD=0.3`, `turn_n=40`,
   `speed_KP=5.0`, `speed_KI=0.5`, `speed_KD=1.0`, `speed_n=40`
 - **Writes**: `context[out_key]` — `{steer, throttle, brake}` dict
 

@@ -1366,7 +1366,7 @@ class TCPPIDControl:
         brake_ratio: float = 1.1,
         clip_delta: float = 0.25,
         max_throttle: float = 0.75,
-        turn_KP: float = 1.25,
+        turn_KP: float = 0.75,
         turn_KI: float = 0.75,
         turn_KD: float = 0.3,
         turn_n: int = 40,
