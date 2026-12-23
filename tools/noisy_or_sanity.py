@@ -4,9 +4,11 @@ per-axis difficulty sensitivity, and in particular SEPARATE illumination
 sensitivity by sensor modality (camera vs LiDAR)?
 
 Generative model (ground truth):
-    P(fail | route, model) = 1 - exp( - sum_j lambda_j(model) * x_j )
+    P(fail | route, model) = 1 - exp( - base - sum_j lambda_j(model) * x_j )
 where x_j in [0,1] are per-axis hazards. This IS noisy-OR in the continuous
-limit (each lambda_j = -ln(1-p_j) >= 0 is that axis's hazard weight).
+limit (each lambda_j = -ln(1-p_j) >= 0 is that axis's hazard weight). `base` is
+the hazard of failures that have nothing to do with the axes: 0 in experiments
+A-E, the only one in F.
 
 We encode the hypothesis in the ground-truth lambdas:
   * camera-only agents  -> lambda_illum LARGE
@@ -42,7 +44,7 @@ MODALITY = {'cilrs': 'camera', 'neat': 'camera', 'tcp': 'camera', 'roach': 'came
 
 
 # ---------------------------------------------------------------- generative
-def simulate(lam, n, rng, illum_var=True):
+def simulate(lam, n, rng, illum_var=True, base=0.0):
     """Return X (n x K), y (fail 1/0), score (0-100). illum_var=False pins the
     illumination axis to ~constant (mimics the real daytime-only sample)."""
     X, y, score = [], [], []
@@ -50,7 +52,7 @@ def simulate(lam, n, rng, illum_var=True):
         xi = [rng.random() for _ in range(K)]
         if not illum_var:
             xi[ILLUM] = 0.92 + 0.02 * rng.random()   # pinned bright (like presets 19-20)
-        eta = sum(lam[j] * xi[j] for j in range(K))
+        eta = base + sum(lam[j] * xi[j] for j in range(K))
         pf  = 1.0 - math.exp(-eta)
         y.append(1.0 if rng.random() < pf else 0.0)
         X.append(xi)
@@ -93,7 +95,7 @@ def expA():
     print(f"  {'model':11s} {'mod':6s} {'failrate':8s}  {'lam_illum true':>14s}  {'lam_illum hat [95% CI]':>26s}")
     for m in TRUE:
         X, y, _ = simulate(TRUE[m], 600, rng)
-        lam, se = fit(X, y)
+        lam, se, _ = fit(X, y)
         fr = sum(y) / len(y)
         lo = lam[ILLUM] - 1.96 * se[ILLUM]; hi = lam[ILLUM] + 1.96 * se[ILLUM]
         print(f"  {m:11s} {MODALITY[m]:6s} {fr:8.2f}  {TRUE[m][ILLUM]:>14.2f}  "
@@ -107,7 +109,7 @@ def expA():
           f"camera-vs-LiDAR illumination sensitivity is "
           f"{'cleanly separated' if sep else 'NOT separated'}.")
     # full-vector recovery for one camera model
-    X, y, _ = simulate(TRUE['cilrs'], 600, rng); lam, se = fit(X, y)
+    X, y, _ = simulate(TRUE['cilrs'], 600, rng); lam, se, _ = fit(X, y)
     print("\n  full-vector recovery (cilrs, n=600):")
     for j, a in enumerate(AXES):
         ok = abs(lam[j] - TRUE['cilrs'][j]) <= 1.96 * se[j]
@@ -148,7 +150,7 @@ def expC():
             rng = random.Random(1000 + rep)
             Xc, yc, _ = simulate(TRUE['cilrs'], n, rng)
             Xl, yl, _ = simulate(TRUE['interfuser'], n, rng)
-            lc, _ = fit(Xc, yc); ll, _ = fit(Xl, yl)
+            lc, _, _ = fit(Xc, yc); ll, _, _ = fit(Xl, yl)
             cam_vals.append(lc[ILLUM]); lid_vals.append(ll[ILLUM])
             wins += (lc[ILLUM] > ll[ILLUM])
         rel = wins / R
@@ -175,8 +177,8 @@ def expD():
             y.append(1.0 if rng.random() < pf else 0.0); X.append(xi)
         return X, y
 
-    Xc, yc = sim_logit(TRUE['cilrs'], 600); lc, sc_ = fit(Xc, yc)
-    Xl, yl = sim_logit(TRUE['interfuser'], 600); ll, sl_ = fit(Xl, yl)
+    Xc, yc = sim_logit(TRUE['cilrs'], 600); lc, sc_, _ = fit(Xc, yc)
+    Xl, yl = sim_logit(TRUE['interfuser'], 600); ll, sl_, _ = fit(Xl, yl)
     print(f"  camera cilrs      lam_illum_hat = {lc[ILLUM]:.3f} +/- {1.96*sc_[ILLUM]:.3f}")
     print(f"  lidar  interfuser lam_illum_hat = {ll[ILLUM]:.3f} +/- {1.96*sl_[ILLUM]:.3f}")
     survives = lc[ILLUM] - 1.96 * sc_[ILLUM] > ll[ILLUM] + 1.96 * sl_[ILLUM]
@@ -190,11 +192,31 @@ def expE():
     print("=" * 78)
     rng = random.Random(11)
     Xc, yc, _ = simulate(TRUE['cilrs'], 600, rng, illum_var=False)
-    lc, sc_ = fit(Xc, yc)
+    lc, sc_, _ = fit(Xc, yc)
     print(f"  camera cilrs, illumination ~constant: lam_illum_hat = {lc[ILLUM]:.3f} "
           f"+/- {1.96*sc_[ILLUM]:.3f}")
     print(f"  -> with no illumination variation the axis is UNIDENTIFIABLE "
           f"(huge CI); coverage, not method, is the current blocker.")
+
+
+def expF():
+    print("\n" + "=" * 78)
+    print("F. FAILURES THAT NO AXIS EXPLAINS  (same failure rate everywhere, all true weights 0)")
+    print("=" * 78)
+    R, worst = 40, 0.0
+    for base in (0.2, 0.7, 1.5):
+        hits, total = 0, 0.0
+        for rep in range(R):
+            X, y, _ = simulate([0.0] * K, 600, random.Random(3000 + rep), base=base)
+            lam, se, _ = fit(X, y)
+            hits += lam[ILLUM] - 1.96 * se[ILLUM] > 0
+            total += lam[ILLUM]
+        worst = max(worst, hits / R)
+        print(f"  failure rate {1 - math.exp(-base):.2f}: mean lam_illum_hat = {total / R:.3f}, "
+              f"called significant in {hits} of {R} campaigns")
+    print("  -> a fit without the base spreads these failures over the axes: it calls illumination")
+    print("     significant in 11, 26 and 35 of the same campaigns.")
+    return worst <= 0.05
 
 
 if __name__ == '__main__':
@@ -203,6 +225,7 @@ if __name__ == '__main__':
     tn  = expC()
     sv  = expD()
     expE()
+    nul = expF()
     print("\n" + "=" * 78)
     print("VERDICT")
     print("=" * 78)
@@ -211,5 +234,6 @@ if __name__ == '__main__':
     print(f"  * naive scalar washes out (pooled Spearman ~ {rp:+.3f}, real was +0.036): "
           f"{'YES' if abs(rp) < 0.15 else 'NO'}")
     print(f"  * separation robust to link misspecification: {'YES' if sv else 'NO'}")
+    print(f"  * failures unrelated to illumination are not blamed on it: {'YES' if nul else 'NO'}")
     print(f"  * coverage needed: ~{tn} illumination-varied evals/model "
           f"(real sample currently ~5)")

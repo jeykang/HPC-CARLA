@@ -70,7 +70,8 @@ Three findings shape everything downstream and recur through this document:
    earlier encouraging per-agent correlations (n≈204) were small-sample artifacts that reverse or
    vanish at scale. The recoverable signal is **illumination ("dark = hard") + map urban-density**,
    near a **~0.65 AUC ceiling** independently corroborated by a sister AV-scene-scoring project
-   (§7, §11).
+   (§7, §11). *Corrected on 2026-12-23: the fitted illumination weights came from a model without a
+   constant term. In the full sweep only Roach clearly fails more often in the dark (§7).*
 3. **Reliability is a host-infrastructure story, not an agent-code story.** The A100 GL stack
    segfaults intermittently and, under sustained multi-day load, escalates to whole-node crashes.
    The pipeline was hardened to *recover* rather than *collapse* (segfault restart → park-on-
@@ -1044,6 +1045,20 @@ model*, not of the measurement.
 > in this section were computed before that change, when every non-`Completed` record counted as a
 > failure; `--count-crashes-as-failures` restores that labelling.
 
+> **Constant term (added 2026-12-23).** The noisy-OR fits quoted in this section had no constant
+> term: they could explain a failure only by one of the axes, and spread each agent's general failure
+> rate over them. In simulated campaigns without any influence of the weather, such a fit called
+> `illum_dark` significant every time. **The fitted evidence for "dark = hard", here and in F4 and F6
+> (§11), is withdrawn.** Refitted with a constant on the full sweep of 2026-07-21, `illum_dark` is
+> significant for no agent, and in the plain failure shares only Roach clearly fails more often at
+> night (30.3% against 15.0% at noon). Driving scores do fall at night on the same routes, by 8
+> points for Roach, 5 for CILRS and 3 for TCP. The AUC values quoted below come from fits of the same
+> kind; on the full sweep a constant hardly changes them, but no model predicts failures noticeably
+> better than the plain mean failure rate. Numbers and limits: B2 and B3 in
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md). The illumination
+> triads below are a separate experiment and stand as reported; the full sweep does not repeat their
+> order of the agents (there Roach, not NEAT, is affected most).
+
 A single scalar difficulty **washes out** against performance (pooled Spearman **+0.036**), a
 lesson echoing a sister project (illumination-difficulty for AV scene scoring). Two independent
 causes, both since diagnosed.
@@ -1680,7 +1695,8 @@ the identifiable axis is **illumination — "dark = hard"**. A cross-validated h
 old scalar at AUC ≈ 0.53 and a parsimonious **illumination + geometry** model at ≈ 0.62 — near the
 **~0.65 ceiling** a sister AV-scene-scoring project found robust even to reasoning foundation
 models (Nvidia Cosmos Reason). Extra weather axes add nothing. This is an **independent
-second-domain replication** of that ceiling. (§7)
+second-domain replication** of that ceiling. (§7) **Withdrawn as far as illumination is concerned
+(2026-12-23): the fit had no constant term; see the note in §7.**
 
 **F5 — Map urban-density is a dominant, previously-missed factor, and it can be computed
 map-agnostically.** Fail rates split hard by town (Town02 dense grid 72–100% vs Town05 open

@@ -19,6 +19,7 @@ bundle **plus the new `seed` column** on `per_route_results.csv`. Regenerate wit
    *and is no longer special*. Stronger anti-evidence for the scalar than before.
 2. **The per-agent λ table can finally enter §6.3 (EDITS #7).** `illum_dark` is now
    **identified AND significant for all 5 agents** (was 0/35 significant at n=1648).
+   **Withdrawn on 2026-12-23:** the fit had no constant term; see the correction under B2.
 3. **"InterFuser has zero infractions" is no longer true.** On the balanced set InterFuser
    shows 3.3 red-light / 5.5 layout-collision / 11.4 vehicle-collision / 18.8 off-road per 100
    evals. Drop the zero-infraction claim (it was an easy-condition artifact).
@@ -146,6 +147,52 @@ significant; `geom`/`scen` confounded (r≈0.96), `precip`/`fog` n.s.
 Illumination sensitivity is ordered weak-baseline-first: CILRS ≫ InterFuser ≈ NEAT > TCP ≈
 Roach. Full table written to `paper_artifacts/sensitivity_matrix.md`.
 
+> **Correction (2026-12-23): the table above does not show an effect of darkness.** The fitted model
+> had no constant term. In clear daylight, where every weather axis is close to 0, it left hardly any
+> room for failures, and so it spread each agent's general failure rate over the axes. For simulated
+> campaigns with the sample sizes and failure rates of the five agents, and the same failure rate in
+> every weather, it called `illum_dark` significant in 200 of 200 agent fits. With a constant, it did
+> so in 0 of 1,000. The significance and the order of the agents are therefore withdrawn.
+>
+> The July version of the tool, run on the harvest again, reproduces the table exactly. With a
+> constant λ₀ in the model, the same harvest gives (`python3 tools/sensitivity_matrix.py --csv <harvest>`;
+> weather axes only; simulator crashes left out):
+>
+> | agent | n | λ₀ | λ(illum_dark) [95% CI] | λ(fog) [95% CI] |
+> |---|---:|---:|---|---|
+> | CILRS | 4,037 | 1.40 | 0.00 [−0.39, 0.39] | 0.00 [−0.50, 0.50] |
+> | InterFuser | 1,133 | 0.60 | 0.00 [−0.34, 0.34] | 0.02 [−0.42, 0.46] |
+> | NEAT | 1,755 | 0.32 | 0.05 [−0.15, 0.25] | 0.00 [−0.26, 0.26] |
+> | TCP | 2,410 | 0.57 | 0.01 [−0.22, 0.25] | 0.06 [−0.24, 0.36] |
+> | Roach | 3,199 | 0.14 | 0.09 [−0.01, 0.20] | **0.16 [0.02, 0.30]** |
+>
+> `illum_dark` is significant for none of the agents; `precip`, `road_water` and `cloud` are not
+> either. The one significant weight is Roach's for `fog`, which is above 0 only in the night
+> presets, so this sample cannot tell fog from darkness. Counting simulator crashes as failures and
+> adding July's geometry and scenario axes, as in the table above, gives the same picture.
+>
+> The failure shares show the same without a model (driving outcomes of the same harvest; intervals
+> from a bootstrap over routes):
+>
+> | agent | noon | sunset | night | night − noon on the same routes [95% CI] | first route of each file: noon → night |
+> |---|---:|---:|---:|---:|---:|
+> | CILRS | 84.5% | 78.7% | 73.2% | −6.4 points [−11.2, −1.9] | 90.9% → 95.5% |
+> | InterFuser | 45.0% | 45.2% | 45.1% | +1.8 [−9.1, +12.6] | 50.6% → 43.1% |
+> | NEAT | 26.8% | 32.6% | 30.8% | +4.6 [+0.5, +8.9] | 34.4% → 33.8% |
+> | TCP | 44.2% | 42.2% | 46.4% | +7.6 [+1.6, +13.5] | 53.9% → 57.8% |
+> | Roach | 15.0% | 18.1% | 30.3% | +13.1 [+7.5, +18.9] | 14.9% → 35.1% |
+>
+> Only Roach clearly fails more often at night. NEAT and TCP show small differences on the same
+> routes, but not on the first route of each file (n = 153–154 per cell). That column matters because
+> many July jobs were ended before their file was finished ([`README.md`](README.md), *Changes since
+> the paper*), which can make the later routes on record a selection; a first route cannot be lost
+> that way.
+>
+> The driving score does fall at night on the same routes, by a few points: Roach −7.9
+> [−10.7, −5.2], CILRS −5.0 [−7.1, −2.9], TCP −3.1 [−5.5, −1.0]; for InterFuser (−4.6
+> [−10.2, +0.6]) and NEAT (−1.6 [−5.2, +1.9]) the sample does not settle it. On first routes alone,
+> the drop holds for Roach (−8.2 [−18.4, −0.7]) and CILRS (−6.5 [−14.2, −1.5]).
+
 **B3 · difficulty_model_comparison (AUC)** (§6.3 / abstract): **run at FULL n = 13,059** (the tool was
 vectorized — route-difficulty parse memoized by route file; now 4m56s vs previously non-terminating,
 verify #27). 5-fold CV, predicting failure:
@@ -161,6 +208,20 @@ AUC also dropped (0.62→0.52) because the balanced set is harder and, per P2, a
 are seed-noise — so **the ceiling holds and the achievable AUC is lower on the full-difficulty set**,
 strengthening the irreducible-stochasticity reading. The full-n numbers confirm the subsample (Δ ≤
 0.01), so **the §6.3 subsample caveat can be dropped**.
+
+> **Correction (2026-12-23).** Both models were fitted without a constant term (see B2), and both
+> predicted held-out failures worse than the plain mean failure rate, in all six groups (all agents,
+> log-loss: mean rate 0.693, scalar 0.859, multi-axis 0.734; lower is better). "Beats scalar on
+> log-loss 6/6" therefore compares two models that fit badly. With a constant, on the same folds and
+> inputs, the three are nearly equal (0.693, 0.691, 0.689), and the AUC hardly changes (scalar 0.457,
+> multi-axis 0.516). **Neither model predicts failures noticeably better than the mean rate.** The
+> multi-axis model gains most for CILRS (log-loss 0.514 → 0.495, AUC 0.61) and Roach (0.545 → 0.532,
+> AUC 0.59).
+>
+> These folds split the runs of one route between training and test data. Since 2026-11-30 the tool
+> holds out whole routes. Run that way, with a constant and the weather axes only, it finds no gain
+> over the mean rate for all agents together (0.697 against 0.696), and a small one for Roach (0.515
+> against 0.521).
 
 **B4 · per-route density vs score** (Spearman, n=12,343 matched):
 

@@ -15,7 +15,9 @@ two representations compared:
   * SCALAR   : the old difficulty  = route_geom + scenario + weather_diff  (1 feature)
   * MULTI    : [geom, scen, illum_dark, precip, road_water, cloud, fog]     (7 features)
 and compare held-out log-loss (lower=better) and AUC (higher=better). A NULL model
-(predict the base failure rate) is the floor.
+(predict the base failure rate) is the floor. AUC ranks the routes of one held-out
+fold against each other: each fold's model has a level of its own, which follows
+the failure rate of the other folds, so mixing folds puts even the null below 0.5.
 
 Pure stdlib; reuses tools/sensitivity_matrix.py (fit) + weather_axes + difficulty_validation.
 """
@@ -86,10 +88,15 @@ def load(csv_path, model, count_crashes=False, stats=None, features_path=None):
     return rows
 
 
-def _auc(pairs):
-    """Mann-Whitney AUC from (pred, label) pairs; None if one class absent."""
-    pos = [p for p, y in pairs if y == 1.0]; neg = [p for p, y in pairs if y == 0.0]
-    if not pos or not neg: return None
+def _auc(folds):
+    """Share of the (failed, completed) pairs within a fold that the predictions
+    put in the right order (ties count half); None if there is no such pair."""
+    ordered, pairs = (sum(counts) for counts in zip(*(_mann_whitney(fold) for fold in folds)))
+    return ordered / pairs if pairs else None
+
+
+def _mann_whitney(pairs):
+    """(U, number of (failed, completed) pairs) from (pred, label) pairs."""
     order = sorted(range(len(pairs)), key=lambda i: pairs[i][0])
     ranks = [0.0] * len(pairs); i = 0
     while i < len(pairs):
@@ -99,12 +106,12 @@ def _auc(pairs):
         for k in range(i, j + 1): ranks[order[k]] = avg
         i = j + 1
     rpos = sum(ranks[i] for i in range(len(pairs)) if pairs[i][1] == 1.0)
-    n1, n0 = len(pos), len(neg)
-    return (rpos - n1 * (n1 + 1) / 2.0) / (n1 * n0)
+    n1 = sum(1 for _, y in pairs if y == 1.0)
+    return rpos - n1 * (n1 + 1) / 2.0, n1 * (len(pairs) - n1)
 
 
-def _logloss(pairs):
-    tot = 0.0
+def _logloss(folds):
+    tot, pairs = 0.0, [pair for fold in folds for pair in fold]
     for p, y in pairs:
         p = min(max(p, 1e-9), 1 - 1e-9)
         tot -= y * math.log(p) + (1 - y) * math.log(1 - p)
@@ -112,8 +119,8 @@ def _logloss(pairs):
 
 
 def cv_predict(rows, keys):
-    """5-fold CV; return held-out (pred, label) pairs for the given feature keys."""
-    pairs = []
+    """5-fold CV; return each fold's held-out (pred, label) pairs for the given feature keys."""
+    folds = []
     for f in range(FOLDS):
         train = [r for r in rows if r["fold"] != f]
         test = [r for r in rows if r["fold"] == f]
@@ -121,7 +128,7 @@ def cv_predict(rows, keys):
             continue
         if not keys or len({r["fail"] for r in train}) < 2:
             base = sum(r["fail"] for r in train) / len(train)
-            pairs += [(base, r["fail"]) for r in test]; continue
+            folds.append([(base, r["fail"]) for r in test]); continue
         scales = {}
         for key in set(keys).intersection(("geom", "scen", "scalar")):
             values = [r["feat"][key] for r in train]
@@ -140,19 +147,20 @@ def cv_predict(rows, keys):
 
         X = [features(r) for r in train]
         y = [r["fail"] for r in train]
-        lam, _ = fit_noisy_or(X, y)
+        lam, _, (base, _) = fit_noisy_or(X, y)
+        folds.append([])
         for r in test:
-            eta = sum(weight * value for weight, value in zip(lam, features(r)))
-            pairs.append((1.0 - math.exp(-min(max(eta, 0.0), 50.0)), r["fail"]))
-    return pairs
+            eta = base + sum(weight * value for weight, value in zip(lam, features(r)))
+            folds[-1].append((1.0 - math.exp(-min(max(eta, 0.0), 50.0)), r["fail"]))
+    return folds
 
 
 def evaluate(rows, label):
     n = len(rows); fr = sum(r["fail"] for r in rows) / n if n else 0.0
-    null_pairs = cv_predict(rows, [])
+    null = cv_predict(rows, [])
     sc = cv_predict(rows, ["scalar"])
     mu = cv_predict(rows, MULTI_AXES)
-    ll_null, ll_sc, ll_mu = _logloss(null_pairs), _logloss(sc), _logloss(mu)
+    ll_null, ll_sc, ll_mu = _logloss(null), _logloss(sc), _logloss(mu)
     auc_sc, auc_mu = _auc(sc), _auc(mu)
     def fa(a): return "  n/a" if a is None else f"{a:.3f}"
     print(f"  {label:12s} n={n:4d} fail={fr*100:4.0f}%  |  "

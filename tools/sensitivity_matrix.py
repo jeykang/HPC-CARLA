@@ -6,15 +6,22 @@ axes that hit different architectures differently — see the A100 finding that 
 single difficulty washes out to Spearman +0.036), this fits, PER AGENT, a
 noisy-OR / competing-hazards model of route failure:
 
-    P(fail | route, agent) = 1 - exp( - sum_j  lambda_j(agent) * x_j )
+    P(fail | route, agent) = 1 - exp( - lambda_0(agent) - sum_j  lambda_j(agent) * x_j )
 
 where x_j are the normalised difficulty axes (route geometry, scenario density,
 and the physically-decomposed weather axes illum_dark / precip / road_water /
 cloud / fog from tools/weather_axes.py). Each lambda_j(agent) >= 0 is that axis's
 hazard weight for that agent. The fit (Newton MLE + inverse-Hessian CIs) was
-validated on synthetic data with known ground truth: it recovers per-model axis
-sensitivity and cleanly separates, e.g., illumination-sensitive camera models
-from illumination-insensitive LiDAR models — the property a scalar cannot show.
+validated on synthetic data with known ground truth (tools/noisy_or_sanity.py):
+it recovers per-model axis sensitivity and cleanly separates, e.g.,
+illumination-sensitive camera models from illumination-insensitive LiDAR models
+— the property a scalar cannot show.
+
+THE BASE lambda_0 holds the failures that no axis explains. Before 2026-12-23
+the model had none. Clear daylight, where every weather axis is close to 0, then
+left hardly any room for failures, and the fit spread the agent's general failure
+rate over the axes: darkness came out as significant for every agent, also in
+simulated campaigns in which weather had no effect at all.
 
 WHAT COUNTS AS A FAILURE. Only driving outcomes enter the fit: a route the agent
 completed (success) or failed by driving (timed out, blocked, deviated, ...).
@@ -192,31 +199,31 @@ def _solve_inv(H, g):
 
 # --------------------------------------------------------- noisy-OR Newton MLE
 def fit_noisy_or(X, y, iters=100, ridge=1e-8):
-    """Bound-constrained Newton fit. A zero coefficient can re-enter the fit."""
-    size = len(X[0])
-    grouped = Counter((tuple(x), outcome) for x, outcome in zip(X, y))
+    """Bound-constrained Newton fit of P(fail) = 1 - exp(-(base + sum_j lam_j * x_j)).
+
+    Returns (lam, their standard errors, (base, its standard error)). All weights
+    are >= 0; one that is zero can re-enter the fit.
+    """
+    size = 1 + len(X[0])
+    grouped = Counter(((1.0, *x), outcome) for x, outcome in zip(X, y))
     lam = [0.3] * size
 
     def objective(weights):
         loss = 0.0
         for (x, failed), n in grouped.items():
             hazard = sum(a * b for a, b in zip(x, weights))
-            if failed and any(x):
-                if hazard <= 0:
-                    return math.inf
-                loss -= n * math.log(-math.expm1(-hazard))
-            elif not failed:
+            if not failed:
                 loss += n * hazard
-            # A failure with all-zero predictors has the same likelihood under
-            # every candidate. It contributes no derivative.
+            elif hazard > 0:
+                loss -= n * math.log(-math.expm1(-hazard))
+            else:
+                return math.inf
         return loss
 
     def derivatives(weights):
         gradient = [0.0] * size
         hessian = [[0.0] * size for _ in weights]
         for (x, failed), n in grouped.items():
-            if not any(x):
-                continue
             hazard = sum(a * b for a, b in zip(x, weights))
             survival = math.exp(-hazard)
             prob = -math.expm1(-hazard)
@@ -258,7 +265,8 @@ def fit_noisy_or(X, y, iters=100, ridge=1e-8):
             break
     _, h = derivatives(lam)
     _, inv = _solve_inv(h, [0.0] * size)
-    return lam, [math.sqrt(max(inv[i][i], 0)) for i in range(size)]
+    se = [math.sqrt(max(inv[i][i], 0)) for i in range(size)]
+    return lam[1:], se[1:], (lam[0], se[0])
 
 
 # ------------------------------------------------------------- diagnostics
@@ -311,7 +319,8 @@ def analyze_agent(rows, min_n):
     # fit on active axes only (keeps the Hessian well-conditioned)
     X = [[r["feat"][a] for a in active] for r in rows]
     y = [r["fail"] for r in rows]
-    lam, se = fit_noisy_or(X, y)
+    lam, se, (base, base_se) = fit_noisy_or(X, y)
+    out["base"] = {"lambda": base, "ci": (base - 1.96 * base_se, base + 1.96 * base_se)}
     for idx, a in enumerate(active):
         mxr, partner = confound[a]
         entry = {"lambda": lam[idx], "max_r": mxr, "partner": partner}
@@ -345,20 +354,21 @@ def render(results, out_path=None, sample_note=None):
     P("Fitted hazard weights **λ_axis(agent)** from a per-agent noisy-OR failure "
       "model (higher λ = that axis drives *this* agent's failures harder). "
       "`—` = unidentifiable (axis constant in the sample); `*` = confounded "
-      "(|r|>0.95 with another axis — the weight is the group's joint effect).\n")
+      "(|r|>0.95 with another axis — the weight is the group's joint effect). "
+      "`base` is the hazard of failures that no axis explains.\n")
 
     agents = sorted(results)
-    header = "| agent | n | fail% | " + " | ".join(FIT_AXES) + " |"
+    header = "| agent | n | fail% | base | " + " | ".join(FIT_AXES) + " |"
     P(header)
-    P("|" + "---|" * (len(FIT_AXES) + 3))
+    P("|" + "---|" * (len(FIT_AXES) + 4))
     for ag in agents:
         r = results[ag]
         if r.get("skip"):
             P(f"| {ag} | {r['n']} | {r['fail_rate']*100:.0f} | "
-              + " | ".join([f"_{r['skip']}_"] + [""] * (len(FIT_AXES) - 1)) + " |")
+              + " | ".join([f"_{r['skip']}_"] + [""] * len(FIT_AXES)) + " |")
             continue
         cells = [_cell(r["axes"][a]) for a in FIT_AXES]
-        P(f"| {ag} | {r['n']} | {r['fail_rate']*100:.0f} | " + " | ".join(cells) + " |")
+        P(f"| {ag} | {r['n']} | {r['fail_rate']*100:.0f} | {r['base']['lambda']:.2f} | " + " | ".join(cells) + " |")
 
     # identifiability + significance summary
     P("\n## Identifiability & significance in this sample\n")
@@ -391,7 +401,8 @@ def render(results, out_path=None, sample_note=None):
         if r.get("skip"):
             P(f"- **{ag}**: skipped ({r['skip']})")
             continue
-        parts = []
+        lo, hi = r["base"]["ci"]
+        parts = [f"base={r['base']['lambda']:.2f} [{lo:.2f},{hi:.2f}]"]
         for a in FIT_AXES:
             e = r["axes"][a]
             if e.get("status") == "ok":
@@ -399,8 +410,7 @@ def render(results, out_path=None, sample_note=None):
                 parts.append(f"{a}={e['lambda']:.2f} [{lo:.2f},{hi:.2f}]")
             elif e.get("status") == "confounded":
                 parts.append(f"{a} confounded with {e['partner']} (r={e['max_r']:.2f})")
-        P(f"- **{ag}** (n={r['n']}, fail={r['fail_rate']*100:.0f}%): "
-          + ("; ".join(parts) if parts else "_no identifiable axis_"))
+        P(f"- **{ag}** (n={r['n']}, fail={r['fail_rate']*100:.0f}%): " + "; ".join(parts))
 
     if sample_note:
         P("\n" + sample_note)

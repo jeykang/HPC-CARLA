@@ -120,20 +120,90 @@ def test_likelihood_no_worse_than_feasible_point(tmp_path):
     assert {k for k, v in axes.items() if "lambda" in v} == {"illum_dark", "cloud"}
     fitted = [axes[k]["lambda"] for k in ("illum_dark", "cloud")]
 
-    def neg_log_likelihood(weights):
+    def neg_log_likelihood(weights, base=0.0):
         total = 0
         for row in rows:
-            hazard = sum(w * row["feat"][key] for w, key in zip(weights, ("illum_dark", "cloud")))
+            hazard = base + sum(w * row["feat"][key] for w, key in zip(weights, ("illum_dark", "cloud")))
             total += -math.log(-math.expm1(-hazard)) if row["fail"] else hazard
         return total
 
     other = [1.3, 0.0]
-    observed, competitor = neg_log_likelihood(fitted), neg_log_likelihood(other)
+    observed, competitor = neg_log_likelihood(fitted, result["base"]["lambda"]), neg_log_likelihood(other)
     expect(
         observed <= competitor + 1e-6,
         True,
         f"negative log-likelihood at fit {observed} versus feasible comparator {competitor}",
     )
+
+
+def campaign(failure_probability, drives=2000):
+    """The same number of drives in each of the 21 weathers, failing exactly as often as given."""
+    from tools import sensitivity_matrix as sensitivity
+    from tools import weather_axes
+
+    rows = []
+    for weather in range(21):
+        feat = dict(dict.fromkeys(sensitivity.FIT_AXES, 0.0), **weather_axes.axes(weather))
+        failures = round(drives * failure_probability(feat))
+        rows += [{"feat": feat, "fail": float(drive < failures)} for drive in range(drives)]
+    return rows
+
+
+# The model had no constant term: in clear daylight, where every weather axis is
+# close to 0, hardly any drive could fail. An agent's general failure rate was
+# therefore blamed on the axes, and darkness came out as significant for every agent.
+@pytest.mark.parametrize("rate", [0.1, 0.5, 0.8])
+def test_failures_unrelated_to_weather_are_not_blamed_on_it(rate):
+    from tools import sensitivity_matrix as sensitivity
+
+    result = sensitivity.analyze_agent(campaign(lambda feat: rate, drives=200), min_n=20)
+    fitted = {axis: entry for axis, entry in result["axes"].items() if "lambda" in entry}
+    expect(sorted(fitted), sorted(sensitivity.WX_AXES), "axes that were fitted")
+    expect([axis for axis, entry in fitted.items() if entry["significant"]], [], "axes called significant")
+    expect(max(entry["lambda"] for entry in fitted.values()), pytest.approx(0.0, abs=1e-3), "largest weight")
+    expect(result["base"]["lambda"], pytest.approx(-math.log(1 - rate), abs=1e-3), "hazard that no axis explains")
+
+
+def test_effect_of_darkness_is_told_from_the_general_failure_rate():
+    from tools import sensitivity_matrix as sensitivity
+
+    rows = campaign(lambda feat: 1 - math.exp(-0.3 - 0.8 * feat["illum_dark"]))
+    result = sensitivity.analyze_agent(rows, min_n=20)
+    expect(result["base"]["lambda"], pytest.approx(0.3, abs=0.02), "hazard that no axis explains")
+    weights = {axis: result["axes"][axis]["lambda"] for axis in sensitivity.WX_AXES}
+    expect(weights, pytest.approx({"illum_dark": 0.8, "precip": 0, "road_water": 0, "cloud": 0, "fog": 0}, abs=0.02),
+           "weights of the weather axes")
+    expect([axis for axis in sensitivity.WX_AXES if result["axes"][axis]["significant"]], ["illum_dark"],
+           "axes called significant")
+    report = sensitivity.render({"tcp": result})
+    assert "| agent | n | fail% | base | geom |" in report and "base=0.30 [" in report, report
+
+
+# The comparison of difficulty models used the same fit, and predicted that hardly
+# any drive fails where a model's inputs are close to 0.
+def test_model_comparison_predicts_the_general_failure_rate():
+    from tools import difficulty_model_comparison as comparison
+
+    rows = [dict(row, fold=number % comparison.FOLDS) for number, row in enumerate(campaign(lambda feat: 0.5, drives=100))]
+    folds = comparison.cv_predict(rows, comparison.MULTI_AXES)
+    predicted = [probability for fold in folds for probability, _failed in fold]
+    expect((min(predicted), max(predicted)), pytest.approx((0.5, 0.5), abs=0.05), "range of the predicted failure rates")
+
+
+# Each fold's model starts from the failure rate of the other folds, which is high
+# where the fold's own is low. Ranked against each other, routes of different
+# folds made predictions that know nothing look worse than chance.
+def test_ranking_compares_routes_of_the_same_fold():
+    from tools import difficulty_model_comparison as comparison
+
+    failing = {0: 8, 1: 5, 2: 2}
+    rows = [{"fold": fold, "fail": float(route < failures), "feat": {"scalar": float(route)}}
+            for fold, failures in failing.items() for route in range(10)]
+    folds = comparison.cv_predict(rows, [])
+    expect(comparison._auc(folds), 0.5, "AUC of predicting the mean failure rate")
+    mirrored = [[(-route, failed) for route, (_, failed) in enumerate(fold)] for fold in folds]
+    expect(comparison._auc(mirrored), 1.0, "AUC of a perfect ranking within each fold")
+    expect(comparison._auc([[(0.3, 1.0), (0.4, 1.0)], []]), None, "AUC without a completed route")
 
 
 # Audit #5: successful first launches belong to the boot count.

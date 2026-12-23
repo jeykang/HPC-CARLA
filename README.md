@@ -172,10 +172,11 @@ fail on different axes. So difficulty is also analysed as a **vector**:
 - [`tools/weather_axes.py`](tools/weather_axes.py) decomposes the 0–20 weather ordinal into physical
   axes (`illum_dark / precip / road_water / cloud / fog`).
 - [`tools/sensitivity_matrix.py`](tools/sensitivity_matrix.py) fits a **per-agent noisy-OR** failure
-  model `P(fail)=1−exp(−Σ λⱼ·xⱼ)`, reporting each axis's hazard weight per agent with CIs — and
-  flagging axes the current sample can't identify. Validated on synthetic ground truth
-  ([`tools/noisy_or_sanity.py`](tools/noisy_or_sanity.py)): it recovers, e.g., that camera-only
-  agents are illumination-sensitive while LiDAR agents are not.
+  model `P(fail)=1−exp(−λ₀ − Σ λⱼ·xⱼ)`, reporting each axis's hazard weight per agent with CIs — and
+  flagging axes the current sample can't identify. λ₀ holds the failures that no axis explains.
+  Validated on synthetic agents ([`tools/noisy_or_sanity.py`](tools/noisy_or_sanity.py)): the fit
+  tells those made sensitive to illumination from those that were not, and does not blame failures
+  that have nothing to do with the axes on one of them.
 - [`tools/difficulty_validation.py`](tools/difficulty_validation.py) correlates difficulty against
   per-route driving score.
 
@@ -309,7 +310,8 @@ In the four-route illumination comparison, NEAT's mean L40S driving scores at no
 and night were 75.9, 69.2, and 71.7, respectively. Its noon-to-night change was −4.2 points on
 L40S and −27.0 on A100. LAV's L40S means were 32.3, 33.7, and 29.5 (−2.8 points). A separate
 model of episode failure fitted to the full campaigns gave NEAT a darkness weight of 0.58 on
-A100 and 0.50 on L40S.
+A100 and 0.50 on L40S. That model had no constant term, and **its darkness weights do not show an
+effect of darkness** (see *Darkness weights* under [Changes since the paper](#changes-since-the-paper)).
 
 Watchdog stall restarts on L40S: LAV 388, TCP 1, NEAT 0.
 
@@ -520,6 +522,17 @@ reproductions only; **none of them has run on a cluster yet**.
   [How route evaluations are saved](#how-route-evaluations-are-saved)). This matters most since
   2026-12-22, when crashed and killed jobs began to be repeated automatically. The final campaign's
   harvest is not affected: it holds no setup errors, and each job had one directory.
+- **Darkness weights.** The failure model had no constant term, so it had to explain an agent's
+  general failure rate by the weather and the route. `tools/sensitivity_matrix.py` therefore called
+  darkness significant for every agent, even in simulated campaigns in which weather had no effect
+  (200 of 200 fits; 0 of 1,000 with a constant). **The claim that darkness raises the failures of
+  all five agents, and the order of the agents by it, do not hold.** Refitted with a constant, the
+  final campaign shows no significant darkness weight for any agent. In the plain failure shares,
+  only Roach clearly fails more at night (30% against 15% at noon); driving scores do fall at night
+  on the same routes, by 8 points for Roach, 5 for CILRS and 3 for TCP. Numbers and limits:
+  [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md), B2 and B3.
+  `tools/difficulty_model_comparison.py` had the same fault, and its AUC now ranks only routes of
+  the same held-out fold against each other.
 
 ---
 
