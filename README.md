@@ -371,7 +371,28 @@ listed in [`tests/README.md`](tests/README.md#what-the-tests-cannot-show).
   survive a copy that resets them, so the summary also counts result files that are newer than
   the attempt on record for them, and result files whose routes add up to more driving time than
   that attempt lasted. The last count does not depend on file times, and by itself leaves nothing
-  out: a later attempt that left no record produces it as well.
+  out: a later attempt that left no record produces it as well. A job of that campaign that has
+  since been run again is compared with its last attempt of that time, not with the new one, and
+  is in neither count where that attempt left no record (it was still running when its
+  allocation ended).
+
+  **The check needs that campaign's files in the dataset directory: run it before the directory
+  is cleared.** A `reset` does not end the possibility. It used to overwrite `job_queue.json` and
+  `completed_jobs.json`, the only record of when each attempt ran; it now keeps both in
+  `collection_state/previous_queues/<UTC time>/` when a job of the queue was ever started, and
+  says where. Jobs of the next queue move aside what they find at their paths (to
+  `dataset/.previous_attempts/`); the harvest of a kept queue follows those moves, and its summary
+  counts the paths concerned and how many of the queue's own directories it found. For a queue
+  without a campaign id, `status` and `reset` print the command with the paths filled in:
+
+  ```bash
+  python3 tools/harvest_results.py --queue collection_state/previous_queues/<UTC time>/job_queue.json --dataset-dir dataset --out-dir harvest_check
+  ```
+
+  The kept directories are small and nothing reads them by itself; delete them when they are no
+  longer wanted. In a queue of that campaign that is continued instead of replaced, a job that
+  was taken again but could not start (its CARLA server was down) used to lose its earlier
+  routes from the harvest until its next attempt started; they are now read where they are.
 - **Failed attempts.** Timeouts used to be the only failures that were retried. Simulator crashes,
   runs without a result and killed evaluators are now retried as well, an attempt that never
   started driving is handed back unspent, and a simulator failure replaces the CARLA server. See

@@ -182,12 +182,16 @@ def load_finished_jobs(queue_path):
       for a job recovered by `reclaim`.)
     * A job whose queue record is pending/running again (reset by `retry`) is
       taken from the archive.
+    * Each job also carries ``last_attempt_without_id``: its last finished
+      attempt from before attempts had ids, or None. A result file of that time
+      is that attempt's work, whatever the job has done since.
     """
     queue_path = Path(queue_path)
     completed_path = queue_path.parent / "completed_jobs.json"
 
     by_id = {}
     attempts_by_job = {}
+    last_without_attempt_id = {}   # job id -> its last finished attempt from before attempts had ids
     without_id = []
     for src in (completed_path, queue_path):      # archive first, queue overrides
         for job in _load_jobs(src):
@@ -204,9 +208,15 @@ def load_finished_jobs(queue_path):
                 for value in (job.get("previous_attempt_id"), job.get("attempt_id")):
                     if value and value not in known:
                         known.append(value)
+                if not job.get("attempt_id"):
+                    last_without_attempt_id[jid] = job
                 by_id[jid] = dict(job, known_attempts=known)
+    for jid, job in by_id.items():
+        job["last_attempt_without_id"] = last_without_attempt_id.get(jid)
     jobs = Jobs(list(by_id.values()) + without_id)
     jobs.record = queue_record(queue_path)
+    # A queue with a finished attempt that has no id was built before attempts had them.
+    jobs.before_attempt_ids = bool(last_without_attempt_id)
     return jobs
 
 
@@ -321,6 +331,8 @@ class Counters:
         self.files_corrupt = 0        # unreadable / bad JSON / no _checkpoint
         self.files_empty = 0          # valid but zero records
         self.attempt_mismatches = 0  # job references to another attempt
+        self.paths_taken = 0         # result paths that now hold output of an attempt not on this queue's record
+        self.paths_taken_found = 0   # of those, how many of the queue's own were found where they were moved
         self.other_campaign = 0      # archived output left by an earlier campaign
         # For a queue without a campaign id (see harvest()):
         self.queue_campaign = None    # the queue's campaign id, when it has one
@@ -361,21 +373,30 @@ def _attempt_seconds(job):
 def _doubts(job, record, manifest, abspath, driven):
     """Why a result file may not be the work of its job's attempt on record.
 
-    Returns (when written if that was before the queue began, reasons). Only the
-    first reason leaves a file out; the others are counted and listed.
+    Returns (when written if that was before the queue began, reasons, the
+    attempt record the file was held against or None). Only the first reason
+    leaves a file out; the others are counted and listed.
     """
     reasons = []
     before = written_before_queue(record, manifest, abspath)
     if before is not None:
         reasons.append("written before the queue's first attempt")
     if manifest.get("attempt_id"):
-        return before, reasons      # its own directory: the manifest speaks for the file
-    written, ended, lasted = _file_time(abspath), epoch(job.get("end_time")), _attempt_seconds(job)
+        return before, reasons, job     # its own directory: the manifest speaks for the file
+    # A file from before attempts had ids. If the job has been run again since,
+    # its record is of that later attempt, which says nothing about this file:
+    # the attempt to hold it against is the job's last one of that time, if it
+    # finished and so left a record.
+    held_against = job if not job.get("attempt_id") else job.get("last_attempt_without_id")
+    if held_against is None:
+        return before, reasons, None
+    written, ended = _file_time(abspath), epoch(held_against.get("end_time"))
+    lasted = _attempt_seconds(held_against)
     if before is None and written is not None and ended is not None and written > ended + CLOCK_SLACK_SEC:
         reasons.append("newer than the attempt on record")
     if lasted is not None and driven > lasted * 1.05 + 60.0:
         reasons.append("more driving than the attempt on record lasted")
-    return before, reasons
+    return before, reasons, held_against
 
 
 def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
@@ -395,6 +416,11 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
     from ``load_finished_jobs``. ``all_campaigns=True`` keeps both kinds, and the
     counters still say how much there was.
 
+    A queue can be harvested after `reset` replaced it (the scheduler keeps its
+    files) and after the next queue's jobs ran at the same paths: an attempt
+    moves what it finds at its path beneath its own id, and those moves are
+    followed back to the directory the job itself wrote.
+
     Returns (rows, counters).
     """
     routes_dir = Path(routes_dir or Path(__file__).resolve().parents[1] / "leaderboard/data/training_routes")
@@ -412,11 +438,55 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
 
     by_key = {}        # dedupe key -> {"progress": int, "nrec": int, "row": row}
 
+    taken, recovered = set(), set()
+
+    def moved_by_other_attempts(job, active, relative, issued):
+        """(where attempts that are not this job's moved its output or None, whether its path holds theirs).
+
+        An attempt moves whatever it finds at its path beneath its own id in
+        .previous_attempts, whichever queue wrote it. Seen from a queue that has
+        since been replaced (`reset` keeps its files), a path then holds the
+        newer queue's output, and the job's own lies at the end of that chain.
+        """
+        seen, current = set(), active
+        while True:
+            try:
+                manifest = json.loads(current.with_name("manifest.json").read_text())
+            except (OSError, ValueError):
+                manifest = None
+            if not isinstance(manifest, dict):
+                return None, current != active
+            attempt = manifest.get("attempt_id")
+            if attempt is not None and not isinstance(attempt, str):
+                return None, True
+            if attempt in issued:
+                if current == active:
+                    return None, False
+                return (current if manifest.get("job_id") == job.get("id") else None), True
+            if not attempt or attempt in seen or Path(attempt).name != attempt:
+                return None, True
+            seen.add(attempt)
+            current = Path(dataset_dir) / ".previous_attempts" / attempt / relative
+
     def checkpoints(job):
         active = Path(results_path_for(dataset_dir, job))
         issued = list(job.get("known_attempts", ())) + [job.get("attempt_id")]
-        yield active, set(issued)
+        own = set(issued)
+        if any(issued) and not job.get("campaign_id") and getattr(jobs, "before_attempt_ids", False):
+            # In a queue that began before attempts had ids, a job's directory of
+            # that time stays at its path, under a manifest without an id, until
+            # the job's next attempt moves it aside. A reservation that never got
+            # as far as starting (its server was down) has given the job an id
+            # and moved nothing.
+            own.add(None)
+        yield active, own
         relative = active.relative_to(dataset_dir)
+        moved, held_by_another = moved_by_other_attempts(job, active, relative, own)
+        if held_by_another:
+            taken.add(str(active))
+            if moved is not None:
+                recovered.add(str(active))
+                yield moved, own
         seen = set()
         # A retry moves its predecessor beneath the new attempt's UUID. A
         # reservation can also die before it gets as far as moving the output.
@@ -466,17 +536,19 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
             counters.attempt_mismatches += 1
             continue
         if record is not None and not job.get("campaign_id"):
-            before, reasons = _doubts(job, record, manifest, abspath, driven)
+            before, reasons, held_against = _doubts(job, record, manifest, abspath, driven)
             left_out = before is not None and not all_campaigns
             if reasons and abspath not in doubted:
                 doubted[abspath] = (before, reasons, n_rec)
                 if len(reasons) > 1 or reasons[0] != "newer than the attempt on record":
-                    lasted, written = _attempt_seconds(job), _file_time(abspath)
+                    on_record = held_against or {}     # no record of the attempt that wrote it: blank columns
+                    lasted, written = _attempt_seconds(on_record), _file_time(abspath)
                     counters.in_doubt.append({
                         "result_file": abspath, "job_id": job.get("id"), "records": n_rec,
                         "harvested": "no" if left_out else "yes", "why": "; ".join(reasons),
                         "file_written": stamp(written) if written is not None else "",
-                        "attempt_started": job.get("start_time") or "", "attempt_ended": job.get("end_time") or "",
+                        "attempt_started": on_record.get("start_time") or "",
+                        "attempt_ended": on_record.get("end_time") or "",
                         "attempt_sec": "" if lasted is None else int(lasted), "driving_sec": int(driven),
                     })
             if left_out:
@@ -511,6 +583,7 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
                 if better:
                     by_key[key] = {"progress": progress_done, "nrec": n_rec, "row": row}
 
+    counters.paths_taken, counters.paths_taken_found = len(taken), len(recovered)
     older = [(before, n_rec) for before, _, n_rec in doubted.values() if before is not None]
     counters.older_sources = len(older)
     counters.older_records = sum(n_rec for _, n_rec in older)
@@ -678,6 +751,13 @@ def print_summary(rows, counters, out_paths):
     print(f"  corrupt / no _checkpoint                  : {counters.files_corrupt}")
     print(f"  empty (0 records)                         : {counters.files_empty}")
     print(f"Job references to a different attempt       : {counters.attempt_mismatches}")
+    if counters.paths_taken:
+        missing = counters.paths_taken - counters.paths_taken_found
+        print(f"Result paths now holding another queue's output : {counters.paths_taken}")
+        print(f"  this queue's output, read from where it was moved : {counters.paths_taken_found}")
+        if missing:
+            print(f"  this queue's output not found                     : {missing}\n"
+                  f"      (nothing was written there, or it was removed: these are not in the counts below)")
     fate = "kept: --all-campaigns" if counters.all_campaigns else "left out"
     print(f"Archived outputs of an earlier campaign     : {counters.other_campaign} ({fate})")
     for line in earlier_output_lines(counters):

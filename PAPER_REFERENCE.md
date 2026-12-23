@@ -207,6 +207,7 @@ self-test.
 | `collection_state/gave_up/<allocation>.<node>` | The node has no worker left and jobs are still pending (§9, "Failure handling") |
 | `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling |
 | `collection_state/lock_violation.json` | Written when the scheduler lock was found held twice; halts the run until removed |
+| `collection_state/previous_queues/<UTC time>/` | `job_queue.json` and `completed_jobs.json` of a queue that `reset` replaced, kept when one of its jobs was ever started. Nothing reads them by itself; `tools/harvest_results.py --queue` takes them |
 
 The queue, archive, runtime, GPU-status and health files are replaced atomically (temp file +
 rename). The monitor, watchdog and coordinator read them without taking the scheduler lock, so an
@@ -904,7 +905,10 @@ manifest repeats, and the result tools match on it. A queue from before that is 
 out and counted. The §8 harvest of 2026-07-21 was made by a harvester that read whatever
 `results.json` was at a finished job's path, on scheduler code that left an existing
 `results.json` in place when a first attempt died before the evaluator started its route list.
-Whether that harvest contains such files has not been checked.
+Whether that harvest contains such files has not been checked. The check reads that campaign's
+files in the dataset tree, so it has to be made before the tree is cleared; a `reset` keeps the
+queue and the archive it replaces, and the harvest follows directories that a later queue's jobs
+moved aside.
 
 ### Scheduling priority
 

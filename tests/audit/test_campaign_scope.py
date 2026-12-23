@@ -4,6 +4,7 @@ previous one. Job ids restart at 0, so results must be told apart by campaign.""
 import csv
 import json
 import os
+import sys
 from calendar import timegm
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -260,6 +261,298 @@ def test_checkpoint_with_more_driving_than_its_attempt_lasted_is_reported(tmp_pa
     expect((listed["weather_4"]["harvested"], listed["weather_4"]["why"], listed["weather_4"]["file_written"]),
            ("yes", "newer than the attempt on record; more driving than the attempt on record lasted",
             "2026-07-17T08:00:00Z"), "the file that is only reported")
+
+
+def said(counters):
+    """What a harvest says about result files in doubt, wherever it read them."""
+    listed = sorted((row["job_id"], Path(row["result_file"]).parts[-4], row["records"], row["harvested"], row["why"],
+                     row["file_written"], row["attempt_started"], row["attempt_ended"], row["attempt_sec"],
+                     row["driving_sec"]) for row in counters.in_doubt)
+    return (listed, counters.older_sources, counters.older_records, counters.after_record, counters.outlasting,
+            counters.outlasting_records, counters.outlasting_older)
+
+
+def archive_every_finished_attempt(queue_file, failed=()):
+    """The scheduler of that time archived every finished attempt; the fixture
+    keeps some in the queue only. `failed` turns completed jobs into failures."""
+    history_file = queue_file.with_name("completed_jobs.json")
+    queue, history = json.loads(queue_file.read_text()), json.loads(history_file.read_text())
+    archived = {job["id"] for job in history["jobs"]}
+    for job in queue["jobs"]:
+        if job["id"] in failed:
+            job["status"] = "failed"
+        if job["status"] in ("completed", "failed") and job["id"] not in archived:
+            history["jobs"].append(dict(job))
+    queue_file.write_text(json.dumps(queue))
+    history_file.write_text(json.dumps(history))
+
+
+# A job of that time that is run again gets a record of its new attempt, and the
+# new attempt moves the old directory aside. What the harvest says about the old
+# file must still come from the attempt of its own time: the new one says nothing
+# about how long the old one had to drive.
+def test_file_from_before_attempt_ids_is_held_against_the_attempt_of_its_time(tmp_path):
+    from manage_continuous import ContinuousManager
+    from tools import harvest_results as hr
+
+    queue_file, dataset = campaign_without_attempt_ids(tmp_path)
+    archive_every_finished_attempt(queue_file, failed=(1,))        # a failure after 110 minutes
+
+    before = said(hr.harvest(hr.load_finished_jobs(queue_file), dataset)[1])
+    expect([(row[0], row[8]) for row in before[0]], [(0, 20), (4, 30)], "jobs listed and how long their attempts lasted")
+
+    manager = ContinuousManager(queue_file.parent)
+    expect(manager.retry_failed(), 2, "failed jobs of that time set to run again")
+    ran = [evaluate(manager, checkpoint(2, 2)) for _ in range(4)]
+    expect(ran, [0, 0, 0, 2], "three jobs run again with the current scheduler, then none left")
+    again = {job["id"]: job for job in read_jobs(queue_file)}
+    expect([bool(again[number].get("attempt_id")) for number in (0, 1, 2, 4)], [True, True, False, True],
+           "jobs whose record is now of a new attempt")
+    moved = sorted(path.parts[-3] for path in (dataset / ".previous_attempts").glob("*/tcp/*/map_07/routes_town07_tiny"))
+    expect(moved, ["weather_0", "weather_1", "weather_4"], "directories of that time moved aside by the new attempts")
+
+    rows, counters = hr.harvest(hr.load_finished_jobs(queue_file), dataset)
+    expect(said(counters), before, "what the harvest says about the files of that time, after as before")
+    expect(sorted({row["weather"] for row in rows}), [0, 1, 2, 4], "conditions harvested")
+    expect(sum(row["weather"] == 0 for row in rows), 2, "routes of the job whose old file was another queue's: the new attempt's")
+
+
+# The attempt that wrote a file can have left no record at all: a job that was
+# still running when its allocation ended, and that `reclaim` put back in the queue.
+def test_file_of_an_attempt_without_a_record_is_not_held_against_a_later_one(tmp_path):
+    from manage_continuous import ContinuousManager
+    from tools import harvest_results as hr
+
+    queue_file, dataset = campaign_without_attempt_ids(tmp_path)
+    queue = json.loads(queue_file.read_text())
+    for job in queue["jobs"]:
+        if job["id"] in (1, 2):               # interrupted: ten minutes of driving on disk, no attempt on record
+            job.update(status="pending", end_time=None, duration=None)
+    queue_file.write_text(json.dumps(queue))
+    # Job 2 was interrupted before its routes began: the file at its path is an earlier queue's.
+    earlier = dataset / "tcp" / "weather_2" / "map_07" / "routes_town07_tiny" / "results.json"
+    os.utime(str(earlier), (stamp("2026-07-06T12:00:00"),) * 2)
+
+    manager = ContinuousManager(queue_file.parent)
+    ran = [evaluate(manager, checkpoint(1, 2), rc=1) for _ in range(4)]       # jobs 0, 1 and 2: short attempts that fail
+    expect(ran, [1, 1, 1, 2], "three jobs run with the current scheduler, then none left")
+    rows, counters = hr.harvest(hr.load_finished_jobs(queue_file), dataset)
+    listed = {Path(row["result_file"]).parts[-4]: row for row in counters.in_doubt}
+    expect(sorted(listed), ["weather_0", "weather_2", "weather_4"],
+           "result files listed: not the sound one whose attempt left no record")
+    older = listed["weather_2"]
+    expect((older["harvested"], older["why"], older["attempt_started"], older["attempt_ended"], older["attempt_sec"]),
+           ("no", "written before the queue's first attempt", "", "", ""),
+           "the earlier queue's file at the path of a job without an attempt on record")
+    expect(sorted((row["weather"], row["route_id"]) for row in rows if row["weather"] in (1, 2)),
+           [(1, "RouteScenario_0"), (1, "RouteScenario_1"), (2, "RouteScenario_0")],
+           "routes harvested for the two jobs: the interrupted attempt's own two, and the new attempt's one")
+
+
+# A reservation gives a job an attempt id, and only an attempt that starts moves
+# the old directory aside. A job of that time whose server was down kept its
+# output at its path under a manifest without an id, and the harvest dropped it
+# as another attempt's.
+def test_job_reserved_again_but_not_started_keeps_its_output_from_before_attempt_ids(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from manage_continuous import ContinuousManager
+    from tools import harvest_results as hr
+
+    monkeypatch.setenv("DEAD_SERVER_BACKOFF_SEC", "0")
+    queue_file, dataset = campaign_without_attempt_ids(tmp_path)
+    archive_every_finished_attempt(queue_file, failed=(1, 2))
+    rows_before, counters_before = hr.harvest(hr.load_finished_jobs(queue_file), dataset)
+
+    manager = ContinuousManager(queue_file.parent)
+    expect(manager.retry_failed(), 3, "failed jobs of that time set to run again")
+    reserved = set()
+    with patch("manage_continuous.socket.create_connection", side_effect=OSError("refused")), \
+            patch.object(manager, "_git_provenance", return_value=("fixture", False)):
+        for _ in range(4):                    # each run takes one job, finds no server and hands it back
+            expect(manager.run_next_job(), 3, "exit status of a run that found the CARLA server down")
+            queue = json.loads(queue_file.read_text())
+            reserved |= {job["id"] for job in queue["jobs"] if job.get("attempt_id")}
+            for job in queue["jobs"]:         # let the next run take another job
+                if job["id"] in reserved and job["status"] == "pending":
+                    job["status"] = "cancelled"
+            queue_file.write_text(json.dumps(queue))
+    expect(sorted(reserved), [0, 1, 2, 4], "jobs of that time that now have an attempt id")
+    expect(list((dataset / ".previous_attempts").glob("*")), [], "directories moved aside")
+
+    rows, counters = hr.harvest(hr.load_finished_jobs(queue_file), dataset)
+    expect(rows, rows_before, "routes harvested, after as before")
+    expect(said(counters), said(counters_before), "what the harvest says about the files of that time")
+    expect((counters.attempt_mismatches, counters.paths_taken), (0, 0), "paths read as another attempt's")
+
+
+# `reset` replaces the queue and the history. They are the only record of when the
+# campaign's attempts ran, so they are kept.
+def test_reset_keeps_the_queue_it_replaces_and_its_attempt_records(manager, tmp_path, capsys):
+    state = tmp_path / "state"
+    expect(evaluate(manager, checkpoint(2, 2)), 0, "job of the first queue")
+    names = ("job_queue.json", "completed_jobs.json")
+    before = {name: (state / name).read_bytes() for name in names}
+    written = {name: os.stat(str(state / name)).st_mtime_ns for name in names}
+    capsys.readouterr()
+
+    expect(manager.reset_queue(["tcp"], [0], [ROUTE]), 1, "jobs in the second queue")
+    kept = sorted((state / "previous_queues").iterdir())
+    expect(len(kept), 1, "kept queues")
+    expect({name: (kept[0] / name).read_bytes() for name in names}, before, "the kept files")
+    expect({name: os.stat(str(kept[0] / name)).st_mtime_ns for name in names}, written, "when the kept files were written")
+    told = capsys.readouterr().out
+    assert f"are kept in {kept[0]}" in told, told
+    assert "has no campaign id" not in told, told           # the replaced queue had one
+
+    # Nothing was started in the second queue: there is no record to lose.
+    expect(manager.reset_queue(["tcp"], [0], [ROUTE]), 1, "jobs in the third queue")
+    expect(len(list((state / "previous_queues").iterdir())), 1, "kept queues after replacing a queue that never ran")
+    assert "are kept in" not in capsys.readouterr().out
+
+
+def test_two_resets_in_the_same_second_keep_both_queues(manager, tmp_path):
+    kept_queues = tmp_path / "state" / "previous_queues"
+    expect(evaluate(manager, checkpoint(2, 2)), 0, "job of the queue")
+    now = datetime.utcnow()
+    taken = [kept_queues / (now + timedelta(seconds=later)).strftime("%Y%m%dT%H%M%SZ") for later in range(4)]
+    for directory in taken:                                  # as if a reset had just kept a queue
+        directory.mkdir(parents=True)
+    expect(manager.reset_queue(["tcp"], [0], [ROUTE]), 1, "jobs in the next queue")
+    added = [path for path in kept_queues.iterdir() if path not in taken]
+    expect([(path.name[:-2] in {t.name for t in taken}, path.name[-2:]) for path in added], [(True, "-2")],
+           "the directory of the second queue kept in that second")
+    expect(sorted(path.name for path in added[0].iterdir()), ["completed_jobs.json", "job_queue.json"], "its files")
+
+
+def test_reset_that_cannot_keep_the_records_changes_nothing(manager, tmp_path, monkeypatch):
+    import manage_continuous
+
+    state = tmp_path / "state"
+    expect(evaluate(manager, checkpoint(2, 2)), 0, "job of the queue")
+    names = ("job_queue.json", "completed_jobs.json", "runtime_estimates.json")
+    before = {name: (state / name).read_bytes() for name in names}
+
+    copy, copied = manage_continuous._copy_to_storage, []
+
+    def second_copy_fails(source, target):
+        copied.append(Path(target).name)
+        if len(copied) == 2:
+            raise OSError(28, "No space left on device")
+        copy(source, target)
+
+    monkeypatch.setattr(manage_continuous, "_copy_to_storage", second_copy_fails)
+    with pytest.raises(RuntimeError, match="Cannot keep the records.*No space left"):
+        manager.reset_queue(["tcp"], [0], [ROUTE])
+    expect(copied, ["job_queue.json", "completed_jobs.json"], "files the reset tried to keep")
+    expect({name: (state / name).read_bytes() for name in names}, before, "state files after the refused reset")
+    expect(list((state / "previous_queues").iterdir()), [], "half-written copies left behind")
+    monkeypatch.setattr(manage_continuous, "_copy_to_storage", copy)
+
+    (state / "previous_queues").rmdir()
+    (state / "previous_queues").write_text("not a directory")
+    with pytest.raises(RuntimeError, match="Cannot keep the records"):
+        manager.reset_queue(["tcp"], [0], [ROUTE])
+    expect({name: (state / name).read_bytes() for name in names}, before, "state files after the second refused reset")
+
+
+# The queue the final campaign of that time left behind is replaced by the next
+# `reset`, and the next campaign's jobs move its directories aside. The check of
+# its results must give the same answer at each of those points.
+def test_queue_from_before_campaign_ids_can_be_checked_after_it_was_replaced(tmp_path, capsys):
+    from manage_continuous import ContinuousManager
+    from tools import harvest_results as hr
+
+    queue_file, dataset = campaign_without_attempt_ids(tmp_path)
+    rows_before, counters_before = hr.harvest(hr.load_finished_jobs(queue_file), dataset)
+    expect(len(counters_before.in_doubt), 2, "result files in doubt before the reset")
+
+    manager = ContinuousManager(queue_file.parent)
+    capsys.readouterr()
+    expect(manager.reset_queue(["tcp"], [0, 1, 2, 3, 4], [ROUTE]), 5, "jobs of the next queue, at the same paths")
+    told = capsys.readouterr().out
+    kept = next((queue_file.parent / "previous_queues").iterdir()) / "job_queue.json"
+    assert "that queue has no campaign id" in told, told
+    assert f"--queue {kept} --dataset-dir {dataset} --out-dir harvest_check" in told, told
+
+    rows, counters = hr.harvest(hr.load_finished_jobs(kept), dataset)
+    expect((rows, said(counters)), (rows_before, said(counters_before)), "the check of the kept queue, right after the reset")
+    expect(counters.paths_taken, 0, "paths of the kept queue that hold another queue's output")
+
+    ran = [evaluate(manager, checkpoint(1, 2), rc=1) for _ in range(6)]
+    expect(ran, [1, 1, 1, 1, 1, 2], "the next queue's five jobs, then none left")
+    rows, counters = hr.harvest(hr.load_finished_jobs(kept), dataset)
+    expect((rows, said(counters)), (rows_before, said(counters_before)), "the check of the kept queue, after the next queue ran")
+    # weather 3: the kept queue's job died before it had a directory, so nothing was there to move
+    expect((counters.paths_taken, counters.paths_taken_found), (5, 4), "paths now holding the next queue's output; found moved aside")
+
+    # Retries of the next queue move its own directories aside in turn: the chain gets longer.
+    expect(manager.retry_failed(), 5, "jobs of the next queue set to run again")
+    expect([evaluate(manager, checkpoint(2, 2)) for _ in range(6)], [0, 0, 0, 0, 0, 2], "their second attempts")
+    rows, counters = hr.harvest(hr.load_finished_jobs(kept), dataset)
+    expect((rows, said(counters)), (rows_before, said(counters_before)), "the check of the kept queue, after the retries")
+    expect((counters.paths_taken, counters.paths_taken_found), (5, 4), "paths taken and found, after the retries")
+
+    capsys.readouterr()
+    expect(hr.main(["--queue", str(kept), "--dataset-dir", str(dataset), "--out-dir", str(tmp_path / "harvest_check")]),
+           0, "exit status of the check as a command")
+    summary = capsys.readouterr().out
+    for expected in ("Result paths now holding another queue's output : 5", "read from where it was moved : 4",
+                     "this queue's output not found                     : 1",
+                     "result files written before it            : 1 with 2 route records (left out)"):
+        assert expected in summary, summary
+
+    # the next queue's own harvest is not given the kept queue's routes
+    rows, counters = hr.harvest(hr.load_finished_jobs(queue_file), dataset)
+    expect(sorted((row["weather"], row["route_id"]) for row in rows),
+           [(weather, f"RouteScenario_{route}") for weather in range(5) for route in range(2)], "routes of the next queue")
+    expect({row["job_status"] for row in rows}, {"completed"}, "status of the next queue's jobs")
+    expect(counters.paths_taken, 0, "paths of the next queue that hold another queue's output")
+
+
+# The same for a queue that has attempt ids and no campaign id.
+def test_replaced_queue_with_attempt_ids_is_followed_too(manager, tmp_path, monkeypatch):
+    from tools import harvest_results as hr
+
+    monkeypatch.setenv("LAUNCH_FAIL_SEC", "0")
+    dataset = tmp_path / "dataset"
+    without_campaign_id(manager)
+    assert evaluate(manager, checkpoint(1, 3), rc=255) == 255
+    assert evaluate(manager, checkpoint(2, 3), rc=1) == 1         # the directory that the next queue will move
+    rows_before, _ = harvest(manager, dataset)
+    expect(len(rows_before), 2, "routes of the queue before it is replaced")
+
+    expect(manager.reset_queue(["tcp"], [0], [ROUTE]), 1, "jobs of the next queue")
+    assert evaluate(manager, checkpoint(3, 3)) == 0
+    kept = next((tmp_path / "state" / "previous_queues").iterdir()) / "job_queue.json"
+    rows, counters = hr.harvest(hr.load_finished_jobs(kept), dataset)
+    expect(rows, rows_before, "routes of the kept queue")
+    expect((counters.paths_taken, counters.paths_taken_found), (1, 1), "its path taken by the next queue; found moved aside")
+    expect(len(harvest(manager, dataset)[0]), 3, "routes of the next queue")
+
+
+def test_status_says_how_to_check_a_queue_without_a_campaign_id(tmp_path, monkeypatch, capsys):
+    import manage_continuous
+
+    def status():
+        monkeypatch.setattr(sys, "argv", ["manage_continuous.py", "status"])
+        monkeypatch.setattr(manage_continuous.time, "sleep", lambda _seconds: None)
+        capsys.readouterr()
+        manage_continuous.main()
+        return capsys.readouterr().out
+
+    queue_file, dataset = campaign_without_attempt_ids(tmp_path)
+    told = status()
+    assert "this queue has no campaign id" in told, told
+    assert f"--queue {queue_file} --dataset-dir {dataset} --out-dir harvest_check" in told, told
+    assert "before that directory is cleared" in told, told
+
+    # Nothing to say about a queue of which no job was started, or one with an id.
+    untouched = json.loads(queue_file.read_text())
+    queue_file.write_text(json.dumps({"jobs": [dict(job, status="pending", attempts=0) for job in untouched["jobs"]]}))
+    assert "campaign id" not in status()
+    manage_continuous.ContinuousManager(queue_file.parent).reset_queue(["tcp"], [0], [ROUTE])
+    assert "campaign id" not in status()
 
 
 def test_harvest_says_when_it_has_nothing_to_tell_older_output_by(tmp_path):

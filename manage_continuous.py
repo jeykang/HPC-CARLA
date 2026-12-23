@@ -557,9 +557,11 @@ class ContinuousManager:
         route_scores = self._route_scores(j['route'] for j in combinations)
 
         def _reset(combinations):
+            previous = None
             if self.queue_file.exists():
                 with self.queue_file.open() as f:
-                    existing = json.load(f)['jobs']
+                    previous = json.load(f)
+                existing = previous['jobs']
                 if any(j.get('status') == 'running' and self._attempt_is_live(j) for j in existing):
                     raise RuntimeError("Cannot reset while workers own running jobs")
             # Cap total jobs, interleaving by agent so a small limit stays balanced.
@@ -601,6 +603,11 @@ class ContinuousManager:
                     'duration': None
                 })
             
+            # The queue and the history are the only record of when each attempt
+            # of the campaign that ends here ran. Keep them: nothing else tells
+            # that campaign's output from older output in the same dataset tree.
+            kept = self._keep_previous_queue()
+
             _atomic_write_json(self.queue_file, {'jobs': jobs, 'total': len(jobs), 'completed': 0,
                                                  'campaign_id': campaign_id,
                                                  'created_at': datetime.utcnow().isoformat() + 'Z',
@@ -632,9 +639,75 @@ class ContinuousManager:
             print("\nJobs per town:")
             for town in sorted(jobs_by_town.keys()):
                 print(f"  Town {town}: {jobs_by_town[town]} jobs")
+            if kept is not None:
+                kept = Path(os.path.abspath(str(kept)))
+                print(f"\nThe queue that this reset replaced and its attempt records are kept in {kept}")
+                for line in _queue_notes(kept / 'job_queue.json', self.project_root, replaced=True):
+                    print(line)
             return len(jobs)
         
         return self._with_lock(lambda: _reset(combinations))
+
+    def _keep_previous_queue(self):
+        """Copy the queue and its attempt history aside before `reset` replaces them.
+
+        Returns the directory (<state>/previous_queues/<UTC time>), or None when
+        no job of the queue was ever started: then there is no record to lose.
+        A file that cannot be read is kept as it is rather than judged. Called
+        with the scheduler lock held. If the copy fails, so does the reset, and
+        nothing has been replaced.
+        """
+        started = False
+        present = []
+        for path in (self.queue_file, self.completed_file):
+            try:
+                text = path.read_text()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                present.append(path)
+                started = True
+                continue
+            present.append(path)
+            try:
+                jobs = json.loads(text)['jobs']
+                if path == self.completed_file:
+                    started = started or bool(jobs)
+                else:
+                    started = started or any(int(job.get('attempts') or 0) > 0
+                                             or job.get('status') not in (None, 'pending', 'cancelled')
+                                             for job in jobs)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                started = True
+        if not started:
+            return None
+        base = self.state_dir / 'previous_queues' / datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+        target, number, made = base, 1, False
+        try:
+            while True:
+                try:
+                    target.mkdir(parents=True)
+                    made = True
+                    break
+                except FileExistsError:      # a second reset within the same second
+                    number += 1
+                    target = base.with_name(f"{base.name}-{number}")
+            for path in present:
+                _copy_to_storage(path, target / path.name)
+        except OSError as exc:
+            if made:                         # leave no half-written copy that reads as a kept queue
+                for path in present:
+                    try:
+                        (target / path.name).unlink()
+                    except OSError:
+                        pass
+                try:
+                    target.rmdir()
+                except OSError:
+                    pass
+            raise RuntimeError(f"Cannot keep the records of the queue that this reset would replace "
+                               f"({exc}). Nothing was changed.")
+        return target
     
     def reclaim_stale(self, stale_hours: float = 6.0):
         """Recover jobs stuck in 'running' state whose workers are no longer alive.
@@ -1943,6 +2016,37 @@ def _settle_after_lock(state_dir=None) -> None:
         time.sleep(min(pause, 30.0))   # seconds; the cap catches a value meant as milliseconds
 
 
+def _queue_notes(queue_file, project_root, replaced=False):
+    """What `status` and `reset` say about a queue from before queues had a campaign id.
+
+    Only times tell such a queue's results from output that an earlier queue
+    left at the same paths of the dataset directory, and the files that carry
+    those times are gone once that directory is cleared. Nothing to say about a
+    queue with an id, or one of which no job was ever started.
+    """
+    try:
+        queue = json.loads(Path(queue_file).read_text())
+        jobs = queue['jobs']
+        if queue.get('campaign_id') or not any(
+                int(job.get('attempts') or 0) > 0 or job.get('status') not in (None, 'pending', 'cancelled')
+                for job in jobs):
+            return []
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    dataset_dir = os.path.abspath(os.environ.get('DATASET_DIR', str(Path(project_root) / 'dataset')))
+    which = "that queue" if replaced else "this queue"
+    lines = ["" if not replaced else None,
+             f"NOTE: {which} has no campaign id (it was built before queues had one), so only times",
+             "tell its results from output that an earlier queue left in the dataset directory.",
+             "This shows whether its results include such output, and changes nothing:",
+             f"  python3 {Path(project_root) / 'tools' / 'harvest_results.py'} --queue {os.path.abspath(str(queue_file))}"
+             f" --dataset-dir {dataset_dir} --out-dir harvest_check",
+             "It needs the dataset directory as it is: run it before that directory is cleared."]
+    if replaced:
+        lines.append("(Output that jobs of the new queue move aside is still found.)")
+    return [line for line in lines if line is not None]
+
+
 def _filesystem_notes(state_dir):
     """What `status` says about the shared filesystem: what the check at the
     start of the last multi-node job found (tools/fs_preflight.py) and the
@@ -1979,6 +2083,16 @@ def _filesystem_notes(state_dir):
     if pause > 0:
         notes.append(f"Pause after taking the scheduler lock: {min(pause, 30.0):g} s ({origin}).")
     return notes
+
+
+def _copy_to_storage(source, target) -> None:
+    """Copy a state file, flush the copy to stable storage and give it the source's times."""
+    with open(source, 'rb') as src, open(target, 'wb') as dst:
+        for block in iter(lambda: src.read(1 << 20), b''):
+            dst.write(block)
+        _flush_to_storage(dst)
+    info = os.stat(source)
+    os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
 def _flush_to_storage(f) -> None:
@@ -2071,6 +2185,8 @@ def main():
         else:
             print("No active collection found")
         for line in _filesystem_notes(manager.state_dir):
+            print(line)
+        for line in _queue_notes(manager.queue_file, manager.project_root):
             print(line)
         if manager.lock_violation_file.exists():
             print(f"\nWARNING: the scheduler is halted. {manager.lock_violation_file} records that "
