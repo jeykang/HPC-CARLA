@@ -86,7 +86,8 @@ $$\text{target} = R^T(\theta)\,(wp - pos), \quad \theta = \text{compass} + \pi/2
 
 - **Args**: `pos_key='pos'`, `compass_key='compass'`, `next_waypoint_key='next_waypoint'`,
   `out_key='target_point'`
-- **Writes**: `context[out_key]` — `np.ndarray (2,)` in vehicle-frame metres
+- **Writes**: `context[out_key]` — `np.ndarray (2,)` in vehicle-frame metres, x to the right and
+  y **backwards**: a point 20 m ahead is `(0, -20)`
 
 ---
 
@@ -285,8 +286,27 @@ Straight: 0.3×Beta + 0.7×PID. Turning: 0.7×Beta + 0.3×PID. Clamps all output
 ## LAV-specific Modules
 
 These modules implement the [LAV](https://github.com/dotchen/LAV) agent's inference pipeline:
-segmentation → point painting → temporal LiDAR accumulation → PointPillar detection →
-UniPlanner trajectory → collision check → PID control.
+route planning → segmentation → point painting → temporal LiDAR accumulation → PointPillar
+detection → UniPlanner trajectory → collision check → PID control.
+
+### `LAVRoutePlanner`
+Give LAV its command and the route point to aim for, from LAV's own two planners. It takes the place
+of `RoutePlannerNextCommand`, which gives the command of the point ahead and drops it 4 m before
+that point: the command of a turn is then over before the turn begins. LAV's `Waypointer` takes the
+command over 4.5 m before the turn and keeps it to the end. Its `RoutePlanner` picks a route point at
+most 75 m ahead; `TargetPointFromNextWaypoint` turns that point into the target.
+
+A lane change (4 or 5) is taken as completed after 300 ticks in a row and becomes lane-follow, for
+the network and the controller alike, as in the reference agent.
+
+- **Args**: `gps_key='gps_raw'`, `out_pos_key='pos'`, `out_wp_key='next_waypoint'`,
+  `out_cmd_key='next_command'`
+- **Reads**: `context['agent']._global_plan`
+- **Writes**:
+  - `context[out_pos_key]` — position in metres `(north, east)`
+  - `context[out_wp_key]` — route point to aim for, same coordinates
+  - `context[out_cmd_key]` — int command, counted from 0 (0=Left, 1=Right, 2=Straight,
+    3=LaneFollow, 4=ChangeLeft, 5=ChangeRight)
 
 ### `LAVRGBSegmentationRunner`
 Run LAV's ERFNet semantic segmentation model on a batch of camera images. Lazy-loads on first call.
@@ -321,9 +341,9 @@ painted(4) + time_one_hot(3) = 11, so `num_input = 16`.
 
 ### `LAVUniPlannerRunner`
 Run LAV's GRU-based multi-command UniPlanner. Produces an ego trajectory, cast (predicted future)
-locations for other agents, and their predicted commands. Handles the lane-change state machine:
-a lane-change command (4 or 5) takes effect immediately and reverts to lane-follow after 300 consecutive frames, matching the
-reference agent.
+locations for other agents, and their predicted commands. Expects commands counted from 0
+(`LAVRoutePlanner`) and the target as `TargetPointFromNextWaypoint` writes it. During a lane change
+(command 4 or 5) the cast trajectory takes the place of the plan, as in the reference agent.
 
 - **Args**: `checkpoint_path`, `bev_checkpoint_path`, `features_key='lav_features'`,
   `detections_key='lav_detections'`, `cmd_key='next_command'`,

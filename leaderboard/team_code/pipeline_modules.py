@@ -174,9 +174,7 @@ class RoutePlannerNextCommand:
         min_distance: float = 4.0,
         max_distance: float = 50.0,
         gps_in_degrees: bool = True,
-        zero_based: bool = False,
     ):
-        self.zero_based = zero_based
         self.gps_key = gps_key
         self.out_pos_key = out_pos_key
         self.out_wp_key = out_wp_key
@@ -218,17 +216,14 @@ class RoutePlannerNextCommand:
 
         context[self.out_pos_key] = pos
         context[self.out_wp_key] = np.array(wp)
-        command = int(getattr(cmd, "value", cmd))
-        if self.zero_based:
-            command = command - 1 if command > 0 else 3  # LAV uses lane-follow for VOID
-        context[self.out_cmd_key] = command
+        context[self.out_cmd_key] = int(getattr(cmd, "value", cmd))
         return context
 
 
 class TargetPointFromNextWaypoint:
     """Compute target_point from (pos, compass, next_waypoint).
 
-    Matches the InterFuser/TCP convention:
+    Matches the InterFuser/TCP/LAV convention, x to the right and y backwards:
       theta = compass + pi/2
       target_point = R^T * (next_wp - pos)
 
@@ -1574,7 +1569,7 @@ class TCPBlendControl:
 #   BEVHeatmapNMS, WaypointTrackingPID, EmergencyBrakeOverride
 #
 # LAV-specific wrappers (architecture-tied; noted with CAVEAT in docstrings):
-#   LAVRGBSegmentationRunner, LAVBrakePredictionRunner,
+#   LAVRoutePlanner, LAVRGBSegmentationRunner, LAVBrakePredictionRunner,
 #   LAVLiDARModelRunner, LAVUniPlannerRunner, LAVCollisionCheck
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -2166,7 +2161,88 @@ class EmergencyBrakeOverride:
         return context
 
 
-# ── LAV-specific model wrappers ───────────────────────────────────────────────
+# ── LAV-specific wrappers ─────────────────────────────────────────────────────
+
+class LAVRoutePlanner:
+    """Command and next route point from LAV's own two planners.
+
+    Takes the place of RoutePlannerNextCommand, which gives the command of the
+    route point ahead and drops it 4 m before that point, as the original
+    InterFuser and TCP agents do. LAV needs a turn's command while it drives
+    through the turn: its Waypointer takes over the command of a point 4.5 m
+    before the point and keeps it until the next one. Its RoutePlanner picks the
+    route point to aim for, at most 75 m ahead.
+
+    Mirrors lav_agent.py, "High-level commands": commands are counted from 0
+    (left, right, straight, follow, change left, change right), and a lane change
+    is taken as completed after 300 ticks in a row.
+
+    Writes:
+      - context[out_pos_key] = position in metres (north, east)
+      - context[out_wp_key] = route point to aim for, in the same coordinates
+      - context[out_cmd_key] = int
+    """
+
+    LANE_FOLLOW = 3
+    LANE_CHANGES = (4, 5)
+    LANE_CHANGE_TICKS = 300
+
+    def __init__(
+        self,
+        gps_key: str = "gps_raw",
+        out_pos_key: str = "pos",
+        out_wp_key: str = "next_waypoint",
+        out_cmd_key: str = "next_command",
+    ):
+        self.gps_key = gps_key
+        self.out_pos_key = out_pos_key
+        self.out_wp_key = out_wp_key
+        self.out_cmd_key = out_cmd_key
+        self._waypointer = None
+        self._planner = None
+        self._lane_change_counter = 0
+        self._lane_changed = None  # the completed lane change, while its command goes on
+
+    def _ensure_planners(self, agent: Any, gnss: Tuple[float, float, float]) -> None:
+        # On the first tick: the Leaderboard calls set_global_plan() after setup().
+        if self._planner is not None:
+            return
+        from team_code.lav.planner import RoutePlanner
+        from team_code.lav.waypointer import Waypointer
+
+        global_plan = getattr(agent, "_global_plan", None)
+        if global_plan is None:
+            raise RuntimeError("Global plan not set yet; LAVRoutePlanner needs set_global_plan()")
+        self._waypointer = Waypointer(global_plan, gnss, pop_lane_change=True)
+        self._planner = RoutePlanner(global_plan)
+
+    def _without_completed_lane_change(self, command: int) -> int:
+        if command not in self.LANE_CHANGES:
+            self._lane_change_counter = 0
+            self._lane_changed = None
+            return command
+        if self._lane_changed is not None and command != self._lane_changed:
+            self._lane_change_counter = 0
+        self._lane_change_counter += 1
+        self._lane_changed = command if self._lane_change_counter > self.LANE_CHANGE_TICKS else None
+        return self.LANE_FOLLOW if command == self._lane_changed else command
+
+    def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        lat, lon = (float(value) for value in context[self.gps_key][:2])
+        gnss = (lat, lon, 0.0)  # both planners ignore the height
+        self._ensure_planners(context["agent"], gnss)
+
+        _, _, option = self._waypointer.tick(gnss)
+        command = option.value - 1
+        if command < 0:  # VOID
+            command = self.LANE_FOLLOW
+        self._planner.run_step(gnss)
+
+        context[self.out_pos_key] = np.array(self._planner.latlon_to_xy(lat, lon))
+        context[self.out_wp_key] = np.array(self._planner.checkpoint)
+        context[self.out_cmd_key] = self._without_completed_lane_change(command)
+        return context
+
 
 class LAVRGBSegmentationRunner:
     """Run LAV's ERFNet segmentation model on a batch of camera images.
@@ -2411,9 +2487,6 @@ class LAVUniPlannerRunner:
         )
         self.device = device
         self._model = None
-        # Lane-change state machine (mirrors lav_agent.py lines 157-160, 301-312)
-        self._lane_change_counter = 0
-        self._lane_changed = None  # set to cmd value once counter exceeds threshold
 
     def _load(self):
         import torch
@@ -2437,21 +2510,10 @@ class LAVUniPlannerRunner:
         cmd = int(context[self.cmd_key])
         cmd = max(0, min(cmd, self.num_cmds - 1))
 
-        # Lane-change state machine: mirrors lav_agent.py lines 301-312.
-        # Hold lane-change commands for 300 frames before reverting to LANEFOLLOW (3).
-        if cmd in [4, 5]:
-            if self._lane_changed is not None and cmd != self._lane_changed:
-                self._lane_change_counter = 0
-            self._lane_change_counter += 1
-            self._lane_changed = cmd if self._lane_change_counter > 300 else None
-        else:
-            self._lane_change_counter = 0
-            self._lane_changed = None
-        if cmd == self._lane_changed:
-            cmd = 3  # revert to LANEFOLLOW once lane change is completed
-
         tp = np.asarray(context[self.target_point_key], dtype=np.float32).flatten()[:2]
-        nxps = torch.from_numpy(np.array([-tp[0], -tp[1]], dtype=np.float32)).to(self.device)
+        # lav_agent.py negates its target here, because its rotation is 180 degrees
+        # off. TargetPointFromNextWaypoint already gives LAV's frame.
+        nxps = torch.from_numpy(tp).to(self.device)
 
         with torch.no_grad():
             ego_plan, ego_cast, other_cast, other_cmds = self._model.infer(

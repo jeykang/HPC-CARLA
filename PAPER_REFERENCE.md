@@ -332,7 +332,7 @@ Single file (~2,500 lines) containing all 40+ pipeline stage classes organised i
 - BEV detection (1 class)
 - Control modules (5 classes)
 - TCP-specific (6 classes)
-- LAV-specific (5 classes)
+- LAV-specific (6 classes)
 - InterFuser-specific (3 classes)
 - Torch utilities (3 classes)
 - Glue / state (5 classes)
@@ -518,8 +518,15 @@ After `PointPillarNet.decorate()` adds 5 features (3 cluster-offset + xp + yp): 
 11. `LAVUniPlannerRunner` — GRU-based multi-command trajectory planner.
     - Crop size: 96 px, feature_x_jitter=1.5, feature_angle_jitter=20°
     - `num_plan=20` waypoints, `num_plan_iter=5` refinement iterations, `num_cmds=6`
-    - Lane-change state machine: command 4 or 5 only activates after **300 consecutive frames**
+    - Command from `LAVRoutePlanner` (LAV's own `Waypointer` and `RoutePlanner`): a turn's command
+      lasts from 4.5 m before the turn to its end; a lane-change command takes effect at once and
+      becomes lane-follow after **300 consecutive frames**
+    - Target from `TargetPointFromNextWaypoint`, in LAV's frame (x to the right, y backwards)
     - Outputs: ego plan (20×2), cast trajectories for other agents, command probabilities
+
+    > Before 2026-12-23 the target reached the network with both signs turned, behind the car
+    > instead of ahead of it, and the command of a turn ended about 4 m before the turn began. See
+    > *Changes to how the agents drive* in [`README.md`](README.md#changes-since-the-paper).
 
 12. `LAVCollisionCheck` — checks if predicted other-vehicle trajectories intersect ego plan:
     `dist_threshold_static=1.0 m`, `dist_threshold_moving=2.5 m`, `cmd_thresh=0.2`
@@ -1812,6 +1819,7 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `TCPPIDControl` | TCP | pred_key, speed_key, target_point_key, aim_dist, angle_thresh |
 | `TurningStatusDetector` | TCP | last_control_key, window, threshold, count_thresh |
 | `TCPBlendControl` | TCP | ctrl_key, traj_key, status_key, out_key |
+| `LAVRoutePlanner` | LAV | gps_key, out_pos/wp/cmd_key |
 | `LAVRGBSegmentationRunner` | LAV | checkpoint_path, in_key, seg_channels |
 | `LAVBrakePredictionRunner` | LAV | checkpoint_path, wide_key, tel_key, crop_tel_bottom |
 | `LAVLiDARModelRunner` | LAV | checkpoint_path, lidar_key, num_input (=16), num_features |

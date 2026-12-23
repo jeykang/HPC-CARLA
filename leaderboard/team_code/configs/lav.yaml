@@ -7,11 +7,12 @@
 # Generic modules (reusable with other models):
 #   ExtractCameraRGB, ExtractSpeed, ExtractGNSS, ExtractCompass, ExtractLidarXYZ,
 #   LidarVehicleBodyFilter, HorizontalCameraConcat, MultiCameraToTorchBatch,
-#   EKFEgoLocalizer, RoutePlannerNextCommand, TargetPointFromNextWaypoint,
+#   EKFEgoLocalizer, TargetPointFromNextWaypoint,
 #   TemporalLidarAccumulator, PointPaintingModule, BEVHeatmapNMS,
 #   WaypointTrackingPID, EmergencyBrakeOverride
 #
 # LAV-specific wrappers (see CAVEAT notes in pipeline_modules.py):
+#   LAVRoutePlanner          — LAV's own Waypointer (command) and RoutePlanner (target)
 #   LAVRGBSegmentationRunner — ERFNet seg, channels [4,6,7,10]
 #   LAVBrakePredictionRunner — dual-stream ResNet18 + cross-attention
 #   LAVLiDARModelRunner      — PointPillarNet + CNN detection heads
@@ -188,18 +189,16 @@ pipeline:
       freq: 20.0
 
   # ── Route planning ─────────────────────────────────────────────────────────
+  # The RoutePlannerNextCommand of the other agents does not fit LAV: it ends a
+  # turn's command before the turn begins.
 
   - module: team_code.pipeline_modules
-    class: RoutePlannerNextCommand
+    class: LAVRoutePlanner
     args:
       gps_key: gps_raw
       out_pos_key: pos
       out_wp_key: next_waypoint
       out_cmd_key: next_command
-      zero_based: true
-      min_distance: 4.0
-      max_distance: 50.0
-      gps_in_degrees: true
 
   - module: team_code.pipeline_modules
     class: TargetPointFromNextWaypoint
@@ -336,7 +335,6 @@ pipeline:
 
   # ── Motion planning ────────────────────────────────────────────────────────
   # CAVEAT: LAVUniPlannerRunner is LAV-specific (GRU-based multi-command planner).
-  # target_point is negated inside the runner to match LAV's nxps convention.
 
   - module: team_code.pipeline_modules
     class: LAVUniPlannerRunner

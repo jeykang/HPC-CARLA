@@ -308,8 +308,9 @@ Those 105 pairs scored zero on both stacks and count toward NEAT's 70% score agr
 
 In the four-route illumination comparison, NEAT's mean L40S driving scores at noon, sunset,
 and night were 75.9, 69.2, and 71.7, respectively. Its noon-to-night change was −4.2 points on
-L40S and −27.0 on A100. LAV's L40S means were 32.3, 33.7, and 29.5 (−2.8 points). A separate
-model of episode failure fitted to the full campaigns gave NEAT a darkness weight of 0.58 on
+L40S and −27.0 on A100. LAV's L40S means were 32.3, 33.7, and 29.5 (−2.8 points); **they were very
+probably driven with faulty route inputs** and say little about LAV (see *LAV's route inputs* under
+[Changes since the paper](#changes-since-the-paper)). A separate model of episode failure fitted to the full campaigns gave NEAT a darkness weight of 0.58 on
 A100 and 0.50 on L40S. That model had no constant term, and **its darkness weights do not show an
 effect of darkness** (see *Darkness weights* under [Changes since the paper](#changes-since-the-paper)).
 
@@ -533,6 +534,19 @@ reproductions only; **none of them has run on a cluster yet**.
   [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md), B2 and B3.
   `tools/difficulty_model_comparison.py` had the same fault, and its AUC now ranks only routes of
   the same held-out fold against each other.
+
+Changes to how the agents drive. Each brings the pipeline closer to the original agent's code and was
+checked against that code with the same inputs, but not in a simulator. **For the agents named here,
+scores from before and after a change are not comparable.**
+
+- **LAV's route inputs (2026-12-23).** The network was told on every tick that the next route point
+  lay behind the car: the pipeline turned the signs of a target that was already in LAV's frame. The
+  command of a turn also ended about 4 m before the turn began, so that LAV was told to follow the
+  lane through every turn. Both now agree with the original agent on every tick of a synthetic drive
+  with turns, a junction and lane changes. Every earlier version of `lav.yaml` in this repository had
+  both faults, so the L40S scores of LAV above very probably come from them. The run folder of the
+  illumination routes fits: on Town05 route 0 the car drives straight on where the route turns left,
+  in both weathers on record. Those runs would have to be repeated.
 
 ---
 
