@@ -47,7 +47,7 @@ stand-ins for the programs it calls.
 | `test_failure_handling.py` | the scheduler with a stand-in evaluator | how an attempt's exit and route records map to a `failure_kind`, which kinds are retried, attempts handed back unspent, restart requests after a simulator failure |
 | `test_worker_loop.py` | `persistent_carla_worker.sh` with a scripted scheduler | pausing and stopping after repeated fast failures, forced server replacement on a restart flag, the halt on a recorded lock overlap |
 | `test_coordinator.py` | `continuous_collection_persistent.sh` and `launch_metrics_daemon.sh` with stand-in workers | cleanup on exit and on signals, job markers, ending the run when no worker is left |
-| `test_watchdog.py` | `carla_watchdog.sh` with a recording `pkill` | a healthy retry is left alone, a stalled attempt is still recycled |
+| `test_watchdog.py` | `carla_watchdog.sh` with a recording `pkill` | a healthy retry is left alone, so is a job whose later routes are shorter than its first (with the real `sensor_stager.py`), a stalled attempt is still recycled |
 | `test_server_pool.py` | `carla_server_manager.py` with a stand-in container runtime | device selection and device lists that do not cover the node's workers, the driver-library bind, the per-GPU `HOME` check, a failed `--home` boot repeated with the previous launch, forced restarts, stopping servers that have clients |
 | `test_cli_safety.py` | `continuous_cli.py` with real child processes and a stand-in `scancel`/`sbatch` | which campaign the tools address, what `stop` signals and cancels, `start` with filters on an existing queue |
 | `test_campaign_scope.py` | the scheduler, the harvest and the report tools | results of an earlier campaign in the same dataset directory are left out after a `reset`; for a queue without a campaign id, by the time they were written, in both directory layouts; a result file from before attempts had ids is compared with the attempt of its time, also after its job has been run again or taken again without starting; `reset` keeps the queue and the archive it replaces, and a kept queue's results can still be checked after the next queue's jobs moved its directories aside |
@@ -57,9 +57,9 @@ stand-ins for the programs it calls.
 | `test_fs_preflight.py` | `tools/fs_preflight.py` with a stand-in `srun` that starts every node's tasks on this host, the scheduler, a generated job script | the check a multi-node job makes of the shared filesystem before it starts: what it concludes from a measurement (clean, stale reads, a lock that does not exclude, nothing), the pause it stores for stale reads and tries in a second run, that only one exit status of a strict check stops a job and no fault of the check does, that the scheduler takes the stored pause and `status` reports it |
 | `test_health_status.py` | `carla_health_manager.py` | workers that paused or stopped stay visible in the health table |
 
-Of the 354 tests added with these files (and to `test_pipeline_engine.py` and
+Of the 355 tests added with these files (and to `test_pipeline_engine.py` and
 `test_config_schema.py`), 307 fail on the code as it was before the fixes, 7 cannot be collected
-there because they import a function that did not exist, and 40 pass on both: those check
+there because they import a function that did not exist, and 41 pass on both: those check
 behaviour that was meant to stay the same, or something the earlier code could not get wrong
 (a job script without a filesystem check is not stopped by one).
 

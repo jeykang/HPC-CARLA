@@ -317,8 +317,19 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
   `completed` and `failed` jobs changes only for jobs that ran more than once.
 - **Sensor shards.** Each route of a job used to restart shard numbering at `shard_00000.tar`, so
   the routes of a multi-route job overwrote one another's sensor frames. This affects sensor data
-  written with sharding enabled, which has been the default since 2026-07-15. Driving scores in
-  `results.json` are not affected.
+  written with sharding enabled, which has been the default since 2026-07-15. The scores recorded
+  in `results.json` are not altered by it, but it kept many routes of the final campaign from
+  being driven (next item).
+- **Jobs ended by the stall watchdog.** The watchdog kills the evaluator when a job's directory has
+  gained no new file for 15 minutes. With the numbering above, a route no longer than an earlier
+  one of its job replaced files instead of adding any, so a job that finished one route after
+  another looked stalled. Numbering has continued from route to route since 2026-11-22, which ends
+  this. According to the exported job times of the final campaign, 1,635 of the 1,799 jobs that
+  failed outside Town06 and Town10 ended on the watchdog's polling clock, and 5 of the 1,785 jobs
+  on route files with more than two routes completed. The recorded scores are the evaluator's own.
+  What is missing are the later routes of each file and whatever was being driven at the kill, so
+  routes that take long are under-represented. See *Stall watchdog* in
+  [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md) (§9).
 - **Interrupted jobs.** With data collection on, `reclaim` used to record an interrupted job as
   completed once one of its routes had finished. It now requeues the job unless the whole route
   file was evaluated.
@@ -357,10 +368,14 @@ listed in [`tests/README.md`](tests/README.md#what-the-tests-cannot-show).
   the modification time of `results.json`: that code reused an existing job directory on a first
   attempt and rewrote `manifest.json` at once, but `results.json` only when the evaluator had
   connected to CARLA and started its route list. A job that died before that kept the file it
-  found, and the harvest read it as the job's result. The final campaign above ran on that code.
-  **Whether its numbers include such files has not been checked.** With that campaign's
-  `collection_state` and dataset directories still in place, this shows it without changing
-  either (`--out-dir` keeps the earlier CSV from being overwritten):
+  found, and the harvest read it as the job's result. The final campaign above ran on that code,
+  and its dataset directory had not been cleared: the output of the illumination test
+  (`routes_town02_illum.xml` and `routes_town05_illum.xml` in weathers 0, 1 and 14) was still there.
+  **Its exported job times and route results show no result that came from such a file**
+  (*Output from before the queue* in [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md)). That evidence is
+  indirect. With that campaign's `collection_state` and dataset directories still in place, this
+  checks the files themselves without changing either (`--out-dir` keeps the earlier CSV from
+  being overwritten):
 
   ```bash
   python3 tools/harvest_results.py --queue collection_state/job_queue.json --dataset-dir dataset --out-dir harvest_check

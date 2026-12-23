@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from audit_support import ROOT, expect
@@ -87,6 +88,28 @@ def test_healthy_rerun_of_the_same_job_is_left_alone(watched):
         time.sleep(0.25)
     watched.stop()
     expect(watched.kills.exists(), False, "kill issued against a run that was writing frames")
+    expect(watched.flag.exists(), False, "server restart requested")
+
+
+# Frames reach the job directory as tar shards, through a new stager for every
+# route. While each route numbered its shards from 0, a route no longer than an
+# earlier one only replaced files: the count stood still, and jobs that finished
+# one route after another were killed (most multi-route jobs of July 2026).
+def test_routes_shorter_than_the_first_count_as_progress(watched):
+    from team_code.sensor_stager import SensorStager
+
+    watched.attempt("first")
+    watched.directory.mkdir(parents=True)
+    watched.start()
+    for ticks in (10, *[5] * 9):         # one long route, then 4.5 s of shorter ones
+        stager = SensorStager(str(watched.directory), stage_root=str(watched.root / "stage"), shard_size=1)
+        for tick in range(ticks):
+            (Path(stager.dir_for("rgb_front")) / f"{tick:06d}.png").touch()
+            stager.after_tick()
+            time.sleep(0.1)
+        stager.finalize()
+    watched.stop()
+    expect(watched.kills.exists(), False, "kill issued while routes were being finished")
     expect(watched.flag.exists(), False, "server restart requested")
 
 

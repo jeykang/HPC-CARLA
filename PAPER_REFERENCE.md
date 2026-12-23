@@ -819,8 +819,9 @@ with `tools/unpack_shards.py`.
 A job directory is shared by every route of the job's route file, and the leaderboard builds a new
 agent, and so a new stager, for each route. Shard numbering and `shard_manifest.json` continue
 from what is already in the directory. *(Until 2026-11-22 each route restarted at
-`shard_00000.tar`, so the routes of a multi-route job overwrote one another's shards; sensor data
-sharded before that date is affected, scores are not.)* When a job's evaluator exits, the worker
+`shard_00000.tar`, so the routes of a multi-route job overwrote one another's shards. Sensor data
+sharded before that date is affected. The recorded scores are not, but the stall watchdog ended many
+jobs early because of it, see §9.)* When a job's evaluator exits, the worker
 removes any staging directory it left behind in `/dev/shm`.
 
 ### run_summary.json
@@ -905,10 +906,22 @@ manifest repeats, and the result tools match on it. A queue from before that is 
 out and counted. The §8 harvest of 2026-07-21 was made by a harvester that read whatever
 `results.json` was at a finished job's path, on scheduler code that left an existing
 `results.json` in place when a first attempt died before the evaluator started its route list.
-Whether that harvest contains such files has not been checked. The check reads that campaign's
-files in the dataset tree, so it has to be made before the tree is cleared; a `reset` keeps the
-queue and the archive it replaces, and the harvest follows directories that a later queue's jobs
-moved aside.
+Its exported job intervals and per-route results (checked 2026-12-23) show no result that came from
+an older file. Of the 2,833 jobs with results, 511 exited normally. 525 hold the crash record that
+the evaluator writes itself, after it has opened its results file. 1,753 failed after more than
+1,160 s, longer than the stall watchdog leaves an attempt without a new file, so their evaluators had
+written some, which they do only after emptying `results.json`. The other 44 ended earlier: 26 had
+finished routes at about the pace of longer jobs of the same agent on the same file, and 18 hold one
+route where an older file would have held two. The one attempt that evidently died while connecting to
+the simulator (job 1131, after 605 s) has no result. The dataset tree had not been cleared, though. On
+the route files of the illumination triads (§7), 19 of 30 jobs in weathers 0/1/14 failed after one
+route while all 180 in other weathers completed: the triads' own shards were still there, so the
+watchdog saw no new file.
+
+All of this is indirect evidence. The harvest's check compares file times. It reads that campaign's
+files in the dataset tree, so it has to be made before the tree is cleared. A `reset` keeps the queue
+and the archive it replaces, and the harvest follows directories that a later queue's jobs moved
+aside.
 
 ### Scheduling priority
 
@@ -1477,6 +1490,25 @@ highest count seen for that directory. A retry reuses the directory and starts i
 same GPU ran the job again without the watchdog seeing the GPU idle in between, the retry's count
 stayed below the previous attempt's, and the retry was killed as stalled once `WATCHDOG_STALL` had
 passed without it catching up. The watchdog now resets when the attempt id changes.
+
+*Final campaign.* From 2026-07-15 to 2026-11-22 every route of a job numbered its shards from 0 (§6),
+so only a route longer than all earlier ones of its job added files, and the watchdog killed jobs that
+were still finishing routes. In the exported job intervals of the July sweep, 1,635 of the 1,799 failed
+jobs outside Town06/Town10 end on the watchdog's polling clock (a check every 120 s, counted from its
+previous kill on that GPU). Of the completed jobs 4.5% do, about as many as by chance. How the other
+164 ended is not visible in the export; some of them were probably ended by it too.
+
+The jobs were working, not stuck. All 495 jobs on one- and two-route files outside the illumination
+triads completed, in 167 GPU-h; at the failure rate of the other jobs, about 200 of them would have
+failed. In 51 of 56 groups of killed jobs (same agent, same file), the number of finished routes fits
+the whole duration better than the duration less the 16 minutes without new files. Of the 1,785 jobs
+on files with more than two routes, 5 completed, and 12,534 of the 199,920 route evaluations planned
+in the six towns that loaded were recorded (6.3%).
+
+The accounts of these failures in §8 and in `METRICS_REFRESH_RESULTS_2026-07-21.md` (server segfaults,
+job timeout) were written before this was known. On L40S the watchdog restarted TCP once and NEAT
+never, so those runs did not have this problem. Whether LAV's 388 restarts there had this cause has
+not been checked.
 
 **Worker that cannot run jobs.** A worker whose jobs fail within seconds pauses with exponential
 back-off and stops after `FAST_FAIL_MAX_BACKOFFS` pauses (defaults in `README.md`). Without this,

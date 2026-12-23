@@ -32,7 +32,8 @@ On-disk result under a route's `/scratch` dir:
 One job dir is shared by every route of a route file, and the leaderboard builds
 a fresh agent (hence a fresh stager) per route. Shard numbering and the manifest
 therefore continue from whatever is already in the dir instead of restarting at
-0, which would overwrite the earlier routes' shards.
+0, which would overwrite the earlier routes' shards. carla_watchdog.sh depends on
+it too: it counts files, and a route that only replaces some looks like a stall.
 Unpack with `tools/unpack_shards.py` (reconstructs the original per-frame layout).
 """
 
