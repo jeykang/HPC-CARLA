@@ -547,6 +547,12 @@ scores from before and after a change are not comparable.**
   both faults, so the L40S scores of LAV above very probably come from them. The run folder of the
   illumination routes fits: on Town05 route 0 the car drives straight on where the route turns left,
   in both weathers on record. Those runs would have to be repeated.
+- **LiDAR of InterFuser and LAV (2026-12-23).** Neither YAML says what LiDAR the agent needs. Since
+  2026-12-01 the Leaderboard lets an agent choose, and the pipeline then filled the gaps with a weaker
+  one: 32 channels, 50 m and 100,000 points per second. The agents now get the Leaderboard's own again
+  (64 channels, 85 m, 600,000 points per second), which every run before 2026-12-01 had, so the scores
+  above are not affected. InterFuser and LAV runs made with the code in between are; `git_sha` in a
+  run's `manifest.json` tells which code it used.
 
 ---
 

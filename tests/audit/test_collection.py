@@ -103,24 +103,34 @@ def sensor_types():
         yield ConsolidatedAgent, AgentWrapper, CarlaDataProvider
 
 
+def lidar_attributes(sensor_types, config, **changes):
+    """What the simulator is told about the LiDAR in an agent's YAML."""
+    agent, wrapper, provider = sensor_types
+    config = yaml.safe_load((ROOT / "leaderboard/team_code/configs" / config).read_text())
+    spec = next(s for s in config["sensors"] if s["type"] == "sensor.lidar.ray_cast")
+    sensors = agent._build_sensors_from_config(None, [{**spec, **changes}])
+    blueprint = provider.get_world.return_value.get_blueprint_library.return_value.find.return_value
+    wrapper(SimpleNamespace(sensors=lambda: sensors, sensor_interface=Mock())).setup_sensors(Mock())
+    return {name: float(value) for name, value in (c.args for c in blueprint.set_attribute.call_args_list)}
+
+
 # Audit #18: spawn sensors with their configured physical parameters.
 @pytest.mark.parametrize("sensor_type", ["sensor.lidar.ray_cast", "sensor.lidar.ray_cast_semantic"])
 def test_lidar_blueprint_uses_requested_parameters(sensor_types, sensor_type):
-    agent, wrapper, provider = sensor_types
-    config = yaml.safe_load((ROOT / "leaderboard/team_code/configs/template.yaml.dev").read_text())
-    spec = next(s for s in config["sensors"] if s["type"] == "sensor.lidar.ray_cast")
     requested = {"range": 91, "points_per_second": 860000, "rotation_frequency": 15}
-    spec.update(type=sensor_type, **requested)
-    sensors = agent._build_sensors_from_config(None, [spec])
-    world = provider.get_world.return_value
-    blueprint = world.get_blueprint_library.return_value.find.return_value
-    wrapper(SimpleNamespace(sensors=lambda: sensors, sensor_interface=Mock())).setup_sensors(Mock())
-    attributes = dict(call.args for call in blueprint.set_attribute.call_args_list)
-    expect(
-        {k: float(attributes[k]) if k in attributes else None for k in requested},
-        requested,
-        "LiDAR blueprint parameters",
-    )
+    attributes = lidar_attributes(sensor_types, "template.yaml.dev", type=sensor_type, **requested)
+    expect({name: attributes.get(name) for name in requested}, requested, "LiDAR blueprint parameters")
+
+
+# InterFuser and LAV say nothing about their LiDAR and rely on the Leaderboard's.
+# The agent wrapper filled the gaps with weaker values of its own: 32 channels,
+# 50 m and 100,000 points per second.
+@pytest.mark.parametrize("policy", ["interfuser", "lav"])
+def test_unspecified_lidar_is_the_leaderboards(sensor_types, policy):
+    leaderboards = {"channels": 64, "range": 85, "points_per_second": 600000,
+                    "rotation_frequency": 10, "upper_fov": 10, "lower_fov": -30}
+    attributes = lidar_attributes(sensor_types, f"{policy}.yaml")
+    expect({name: attributes.get(name) for name in leaderboards}, leaderboards, f"{policy}'s LiDAR")
 
 
 # Audit #19: the summary counts only persisted camera frames.

@@ -366,12 +366,12 @@ class ConsolidatedAgent(AutonomousAgent):
                 sensor["height"] = spec.get("height", 600)
                 sensor["fov"] = spec.get("fov", 90)
             elif "lidar" in spec["type"]:
-                sensor["channels"] = spec.get("channels", 32)
-                sensor["range"] = spec.get("range", 50.0)
-                sensor["points_per_second"] = spec.get("points_per_second", 100000)
-                sensor["rotation_frequency"] = spec.get("rotation_frequency", 10.0)
-                sensor["upper_fov"] = spec.get("upper_fov", 10.0)
-                sensor["lower_fov"] = spec.get("lower_fov", -30.0)
+                # What the YAML leaves out is the Leaderboard's to set (agent_wrapper.py),
+                # so that the agents get the LiDAR of its benchmark.
+                for key in ["channels", "range", "points_per_second",
+                            "rotation_frequency", "upper_fov", "lower_fov"]:
+                    if key in spec:
+                        sensor[key] = spec[key]
 
             sensors.append(sensor)
 

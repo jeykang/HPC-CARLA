@@ -265,7 +265,8 @@ sensors:
     fov: 100
     id: depth_front
     
-  # LiDAR
+  # LiDAR. A setting that is left out is the Leaderboard's: 64 channels, 85 m,
+  # 600000 points per second, 10 Hz, +10 to -30 degrees.
   - type: sensor.lidar.ray_cast
     x: 0.0
     y: 0.0

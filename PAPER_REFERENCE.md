@@ -474,6 +474,9 @@ if brake < 0.05: brake = 0
 | `sensor.camera.rgb` | RGB_2 | (1.5, 0, 2.4) | 256×288 | 64° | +60° |
 | `sensor.camera.rgb` | TEL_RGB | (1.5, 0, 2.4) | 480×288 | 40° | 0° |
 
+The YAML gives no LiDAR settings, so the Leaderboard's own apply (`agent_wrapper.py`): 64 channels,
+85 m, 600,000 points per second, 10 Hz, +10° to −30°. The same holds for InterFuser (§5.3).
+
 #### Pipeline (execution order)
 
 **Localisation:**
