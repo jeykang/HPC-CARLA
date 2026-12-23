@@ -389,10 +389,9 @@ def render(results, out_path=None, sample_note=None):
                ("confounded" if n_conf else "unidentified"))
         P(f"- `{a}`: {tag} — ok={n_ok} (**significant={n_sig}**), confounded={n_conf}, unident={n_uni}")
     if not any_sig:
-        P("\n> **No axis is significant for any agent yet.** The axes are now estimable "
-          "(illumination-stratified coverage broke the night-only collinearity), but the "
-          "per-agent samples are still too small — CIs straddle 0. More coverage, especially "
-          "for the thinly-sampled LiDAR agent(s), is needed before any per-model claim.")
+        P("\n> **No axis is significant for any agent.** Either none of them affects the failures, "
+          "or the runs are too few or too alike to show it. The wider the intervals below, the "
+          "less this sample can tell.")
 
     # per-agent CIs (detail)
     P("\n## λ with 95% CIs on identifiable axes\n")

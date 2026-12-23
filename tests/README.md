@@ -66,8 +66,8 @@ Of the 355 tests added on 2026-12-22 (here and in `test_pipeline_engine.py` and
 `test_config_schema.py`), 307 fail on the code as it was before the fixes, 7 cannot be collected
 there because they import a function that did not exist, and 41 pass on both: those check
 behaviour that was meant to stay the same, or something the earlier code could not get wrong
-(a job script without a filesystem check is not stopped by one). Of the 71 added on 2026-12-23, 55
-fail on the code as it was before that day's fixes and 16 pass on both.
+(a job script without a filesystem check is not stopped by one). Of the 73 added on 2026-12-23, 55
+fail on the code as it was before that day's fixes and 18 pass on both.
 
 **Python versions.** The whole suite was run with Python 3.13. Many files in `tests/audit/`
 use parenthesised `with` blocks, which Python 3.8 does not support (those tests fail there with

@@ -110,7 +110,10 @@ def rejected(total):
     ([setup_failed(10), checkpoint(10, 10)], {"valid_pass": 10}, 1),
     ([crashed(6, 10), rejected(10)], {"valid_pass": 6, "infra_fail": 4}, 1),
     ([rejected(10), rejected(10)], {"agent_error": 10}, 1),
-], ids=["crashes", "no checkpoint", "set-up failed once", "set-up repaired", "rejected later", "always rejected"])
+    ([checkpoint(0, 10), rejected(10)], {"agent_error": 10}, 1),
+    ([checkpoint(0, 10), checkpoint(0, 10)], {"infra_fail": 10}, 0),
+], ids=["crashes", "no checkpoint", "set-up failed once", "set-up repaired", "rejected later", "always rejected",
+        "killed while loading, then rejected", "always killed while loading"])
 def test_every_route_counts_once_over_all_attempts(manager, tmp_path, attempts, outcomes, attempts_used):
     from tools import classify_outcomes, verification_report
 

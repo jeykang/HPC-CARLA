@@ -108,15 +108,18 @@ def merge_results(attempts):
         progress = cp.get("progress") or []
         done, expected = progress if len(progress) == 2 else (len(records), len(records))
         total = max(total, expected)
-        entries.append((results.get("entry_status") or "").strip())
+        entries.append(((results.get("entry_status") or "").strip(), bool(records)))
         for record in records:
             route = record.get("route_id"), record.get("index")
             rank = record_rank(record.get("status"), done, len(records))
             if route not in best or rank > best[route][0]:
                 best[route] = rank, record
+    # "Rejected" speaks for every route of the job, unless another attempt got to a
+    # route. One that was killed before says nothing about the agent.
+    rejected = any(entry == "Rejected" for entry, _ in entries)
+    accepted = [entry for entry, records in entries if entry != "Rejected" and (records or not rejected)]
     return {
-        # "Rejected" speaks for every route of the job: only if no attempt got past it.
-        "entry_status": next((entry for entry in entries if entry != "Rejected"), "Rejected"),
+        "entry_status": accepted[0] if accepted else "Rejected",
         "_checkpoint": {"progress": [len(best), total], "records": [record for _, record in best.values()]},
     }
 
