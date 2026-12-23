@@ -1,7 +1,8 @@
 # TCP — modular pipeline implementation
 #
 # Replaces the legacy agent_config delegation with an explicit step-by-step
-# pipeline. Behaviour matches the original TCPAgent:
+# pipeline. Behaviour follows the original TCPAgent (README, "Changes to how the
+# agents drive", lists what still differs):
 #   - Front RGB camera (900x256, fov=100) — no spatial resize/crop needed
 #   - State vector: [speed/12, target_x, target_y, cmd_one_hot(6)] shape (1,9)
 #   - Dual control: Beta-distribution ("ctrl path") + PID on waypoints ("traj path")

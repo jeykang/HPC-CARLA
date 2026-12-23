@@ -176,7 +176,7 @@ fail on different axes. So difficulty is also analysed as a **vector**:
   flagging axes the current sample can't identify. λ₀ holds the failures that no axis explains.
   Validated on synthetic agents ([`tools/noisy_or_sanity.py`](tools/noisy_or_sanity.py)): the fit
   tells those made sensitive to illumination from those that were not, and does not blame failures
-  that have nothing to do with the axes on one of them.
+  that have nothing to do with the axes on illumination.
 - [`tools/difficulty_validation.py`](tools/difficulty_validation.py) correlates difficulty against
   per-route driving score.
 
@@ -317,7 +317,8 @@ In the four-route illumination comparison, NEAT's mean L40S driving scores at no
 and night were 75.9, 69.2, and 71.7, respectively. Its noon-to-night change was −4.2 points on
 L40S and −27.0 on A100. LAV's L40S means were 32.3, 33.7, and 29.5 (−2.8 points); **they were very
 probably driven with faulty route inputs** and say little about LAV (see *LAV's route inputs* under
-[Changes since the paper](#changes-since-the-paper)).
+[Changes since the paper](#changes-since-the-paper)). At night the headlights were off, on both
+systems (see *Headlights* there).
 
 A separate model of episode failure fitted to the full campaigns gave NEAT a darkness weight of 0.58
 on A100 and 0.50 on L40S. That model had no constant term, and **its darkness weights do not show an
@@ -366,8 +367,13 @@ Fixes made on 2026-11-22 that matter when re-running the analysis or reusing col
   `21bdb7eaf3aa9fa95219329883d520b3d48e4892`. Historical runs on these maps used the old files.
   [Source annotations](https://github.com/autonomousvision/transfuser/tree/21bdb7eaf3aa9fa95219329883d520b3d48e4892/leaderboard/data/training/scenarios)
   · [License](leaderboard/data/scenarios/TransFuser-LICENSE)
-- **Weather and statistics.** The evaluator now uses the queued preset when setting up the route
-  and its headlights. Agent tick errors produce a route record. Global infraction rates divide
+- **Headlights.** The evaluator switches them on when the sun is below the horizon. Until
+  2026-11-30 it looked for the sun in the route file. None of the route files names a weather, so it
+  always assumed day. **All night runs of the campaigns above (weathers 14 to 20) were therefore
+  driven with the headlights off**, and what they say about darkness holds for driving without
+  lights. The queued weather decides now.
+- **Weather and statistics.** The evaluator now uses the queued preset when setting up the route.
+  Agent tick errors produce a route record. Global infraction rates divide
   total events by total driven kilometres. Archived scores retain the calculation used at collection.
 - **Sensor recovery.** If the final shard write fails, the evaluator exits with an error and logs
   the node-local staging path containing the frames. Recover those frames while that node and
@@ -540,7 +546,8 @@ reproductions only; **none of them has run on a cluster yet**.
   all five agents, and the order of the agents by it, do not hold.** Refitted with a constant, the
   final campaign shows no significant darkness weight for any agent. In the plain failure shares,
   only Roach clearly fails more at night (30% against 15% at noon); driving scores do fall at night
-  on the same routes, by 8 points for Roach, 5 for CILRS and 3 for TCP. Numbers and limits:
+  on the same routes, by 8 points for Roach, 5 for CILRS and 3 for TCP. The headlights were off in
+  all of these nights (see *Headlights* above). Numbers and limits:
   [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md), B2 and B3.
   `tools/difficulty_model_comparison.py` had the same fault, and its AUC now ranks only routes of
   the same held-out fold against each other.
@@ -548,7 +555,9 @@ reproductions only; **none of them has run on a cluster yet**.
 Changes to how the agents drive. They bring the pipeline closer to the original agents' code and were
 checked against that code with the same inputs, but not in a simulator. **TCP, CILRS and LAV no longer
 drive as they did for the scores above, so new scores of theirs cannot be compared with those.**
-InterFuser, NEAT and Roach still do.
+InterFuser, NEAT and Roach still do. For them, too, new scores are not comparable at night (weathers
+14 to 20) and in Town07 and Town10HD: since 2026-11-30 the headlights are on at night, and these two
+towns have their own scenarios (see *Headlights* and *Town07 and Town10HD* above).
 
 - **LAV's route inputs (2026-12-23).** The network was told on every tick that the next route point
   lay behind the car: the pipeline turned the signs of a target that was already in LAV's frame. The
@@ -564,9 +573,12 @@ InterFuser, NEAT and Roach still do.
 - **Throttle while braking, TCP and CILRS (2026-12-23).** The agent wrapper dropped the throttle at
   any brake above 0. TCP itself does so only above 0.5 and often brakes a little: with synthetic
   network output its throttle was cut on a third of the ticks. CILRS lost its throttle when it was not
-  larger than the brake. The other agents never return both. After this and the gain, TCP's pipeline
-  still differs from the original agent by up to 0.02 in brake and, on 1% of the ticks, 0.08 in
-  throttle.
+  larger than the brake. The other agents never return both.
+- **What still differs in TCP.** Four small things. The averages of the controller that follows the
+  planned path start empty instead of with zeros, which changed the steering by up to 0.29 in the first
+  two seconds of a synthetic drive that begins in a turn. The network's throttle is limited to 0.75
+  before the two controllers are blended instead of after. A brake below 0.05 from the network is
+  dropped. The pipeline drives from the first tick, the original agent from the second.
 - **LiDAR of InterFuser and LAV (2026-12-23).** Neither YAML says what LiDAR the agent needs. Since
   2026-12-01 the Leaderboard lets an agent choose, and the pipeline then filled the gaps with a weaker
   one: 32 channels, 50 m and 100,000 points per second. The agents now get the Leaderboard's own again

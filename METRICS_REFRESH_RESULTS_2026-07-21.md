@@ -187,15 +187,21 @@ Roach. Full table written to `paper_artifacts/sensitivity_matrix.md`.
 > | Roach | 15.0% | 18.1% | 30.3% | +13.1 [+7.5, +18.9] | 14.9% → 35.1% |
 >
 > Only Roach clearly fails more often at night. NEAT and TCP show small differences on the same
-> routes, but not on the first route of each file (n = 153–154 per cell). That column matters because
-> many July jobs were ended before their file was finished ([`README.md`](README.md), *Changes since
-> the paper*), which can make the later routes on record a selection; a first route cannot be lost
-> that way.
+> routes. On the first route of each file NEAT's is gone (−0.6 points [−6.5, +5.2]), while for TCP
+> these routes are too few to tell (+3.9 [−8.4, +15.6]; n = 153–154 per cell). That column matters
+> because many July jobs were ended before their file was finished ([`README.md`](README.md), *Changes
+> since the paper*), which can make the later routes on record a selection; a first route cannot be
+> lost that way.
 >
 > The driving score does fall at night on the same routes, by a few points: Roach −7.9
 > [−10.7, −5.2], CILRS −5.0 [−7.1, −2.9], TCP −3.1 [−5.5, −1.0]; for InterFuser (−4.6
 > [−10.2, +0.6]) and NEAT (−1.6 [−5.2, +1.9]) the sample does not settle it. On first routes alone,
 > the drop holds for Roach (−8.2 [−18.4, −0.7]) and CILRS (−6.5 [−14.2, −1.5]).
+>
+> **All night runs of this sweep were driven with the headlights off.** The evaluator looked for the
+> sun in the route file, which names no weather, and so always assumed day (*Headlights* in
+> [`README.md`](README.md#changes-since-the-paper)). Every comparison of noon and night here is one
+> with driving in the dark without lights.
 
 **B3 · difficulty_model_comparison (AUC)** (§6.3 / abstract): **run at FULL n = 13,059** (the tool was
 vectorized — route-difficulty parse memoized by route file; now 4m56s vs previously non-terminating,

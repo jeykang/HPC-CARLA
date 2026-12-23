@@ -13,9 +13,10 @@ per-agent means dropped ~30 pts and **re-ranked** (TCP top, InterFuser mid) vers
 earlier coverage-collapsed 1,648-eval slice (§8). The difficulty model was reworked and
 **re-validated at n=1648** (analyses §7 pre-date the full sweep): the single scalar
 **washes out**, its geometry/scenario terms are **degenerate** (2-waypoint endpoints),
-and the recoverable signal is **illumination + map urban-density**, with per-route
-`n_distinct_junctions` a real axis and the ~0.65 AUC ceiling shown partly **irreducible
-closed-loop noise** (§7, §11). Cluster reliability: WekaFS storage fencing was the
+and the recoverable signal is **illumination + map urban-density** (the part about
+illumination was withdrawn on 2026-12-23, §7), with per-route `n_distinct_junctions` a
+real axis and the ~0.65 AUC ceiling shown partly **irreducible closed-loop noise** (§7,
+§11). Cluster reliability: WekaFS storage fencing was the
 whole-node-crash root cause; an admin reboot + **sensor-sharding** cleared it, validated
 by the 4.5-day sweep completing with **no fencing** (§9). Sections **4–5** (agent
 internals), **10**, and the **appendices** are stable reference; **§1–3, 6–9, 11** carry
@@ -81,7 +82,7 @@ Three findings shape everything downstream and recur through this document:
 **Agent roster (six agents, five productive):**
 - **TCP** (§5.1) — trajectory + control imitation learning
 - **InterFuser** (§5.3) — camera+LiDAR sensor-fusion transformer IL
-- **CILRS** (§5.4) — conditional imitation learning (genuine weak baseline; audited, §5.4)
+- **CILRS** (§5.4) — conditional imitation learning (weak baseline; audited, with one open question, §5.4)
 - **NEAT** (§5.5) — neural attention fields
 - **Roach** (§5.6) — RL-coached imitation learning
 - **LAV** (§5.2) — camera+LiDAR IL from all vehicles — **server-limited** on A100 (crashes during
@@ -745,9 +746,10 @@ weak baseline looks like, and it usefully anchors the low end of the agent compa
 
 > **Correction (2026-12-23).** The audit covered the pipeline's steps but not the agent wrapper around
 > them. The wrapper dropped CILRS's throttle whenever its brake was at least as large; the reference
-> passes both on. If anything this makes the car slower, and timeouts are CILRS's main failure. How
-> much it cost has not been measured, so "not an integration artifact" is not settled. The rule is
-> gone; the published CILRS scores were driven with it.
+> passes both on. How much that cost has not been measured. The kind of failure is no argument either:
+> the 59% above come from an earlier harvest, and in the full sweep CILRS left the route in 44% of its
+> 3,167 driving failures, timed out in 39% and got blocked in 17%. So "not an integration artifact" is
+> not settled. The wrapper's rule is gone; the published CILRS scores were driven with it.
 
 ### 5.5 NEAT — Neural Attention Fields
 
@@ -1080,7 +1082,8 @@ model*, not of the measurement.
 > better than the plain mean failure rate. Numbers and limits: B2 and B3 in
 > [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md). The illumination
 > triads below are a separate experiment and stand as reported; the full sweep does not repeat their
-> order of the agents (there Roach, not NEAT, is affected most).
+> order of the agents (there Roach, not NEAT, is affected most). **In both, all nights were driven with
+> the headlights off** (*Headlights* in [`README.md`](README.md#changes-since-the-paper)).
 
 A single scalar difficulty **washes out** against performance (pooled Spearman **+0.036**), a
 lesson echoing a sister project (illumination-difficulty for AV scene scoring). Two independent
@@ -1736,9 +1739,9 @@ matching observed difficulty. (§7)
 
 **F6 — Per-agent nuance matters for the paper's framing.** Difficulty (illumination) predicts
 failure for the condition-dependent agents (InterFuser / NEAT / Roach, near the ceiling) but not
-CILRS (fails near-uniformly — a genuine weak baseline, audited clean in §5.4) or TCP (anti-correlated
-via the timeout mechanism). A per-agent multi-axis model, not one global scalar, is the correct
-object.
+CILRS (fails near-uniformly; weak baseline, audited with one open question, §5.4) or TCP
+(anti-correlated via the timeout mechanism). A per-agent multi-axis model, not one global scalar, is
+the correct object. **Withdrawn as far as illumination is concerned (2026-12-23), see the note in §7.**
 
 **F7 — Persistent servers + resilience are what make the throughput real.** One persistent CARLA per
 GPU eliminated ~83% of per-job boots as measured (24 boots served 135 executed jobs; up to 98.6%
