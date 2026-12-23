@@ -18,10 +18,13 @@ NODE_ID=${SLURM_NODEID:-0}
 BASE_RPC_PORT=${BASE_RPC_PORT:-$((2000 + NODE_ID * 1000))}
 
 # Workers from overlapping allocations on the same node would share RPC ports.
-# (`start --local` sets a time to wait for a coordinator that is shutting down.)
+# (`start --local` sets a time to wait for one that is shutting down.)
 exec 9>"$STATE_DIR/coordinator_${NODE_NAME}.lock"
 flock -n 9 || { (( ${COORDINATOR_LOCK_WAIT_SEC:-0} > 0 )) && flock -w "$COORDINATOR_LOCK_WAIT_SEC" 9; } \
   || { echo "A coordinator already owns $NODE_NAME" >&2; exit 1; }
+# Written by the owner of the lock when it begins to shut down (see cleanup).
+ENDING="$STATE_DIR/coordinator_${NODE_NAME}.ending"
+rm -f "$ENDING"
 echo "[coordinator] node=$NODE_NAME id=$NODE_ID gpus=$GPUS_PER_NODE base_rpc=$BASE_RPC_PORT"
 
 clog="$LOG_DIR/coordinator_${NODE_NAME}.log"
@@ -77,6 +80,7 @@ cleanup() {
   trap - EXIT TERM INT HUP
   set +e
   echo "[coordinator] stopping workers on $NODE_NAME (exit status $rc)" | tee -a "$clog"
+  echo "$$" > "$ENDING"        # `start --local` waits for a coordinator that says so
   for pid in ${worker_pids[@]+"${worker_pids[@]}"} ${watchdog_pids[@]+"${watchdog_pids[@]}"} $sleep_pid; do
     kill "$pid" 2>/dev/null
   done
@@ -133,6 +137,7 @@ if [[ "${NODE_ID}" -eq 0 ]]; then
   echo "[coordinator] reclaiming orphaned 'running' jobs from any prior allocation..."
   python3 "$PROJECT_ROOT/manage_continuous.py" reclaim --stale-hours 0
 fi
+echo "[coordinator] ready"      # `start --local` waits for this line
 
 # (Best-effort) start/ensure a pool of CARLA servers for all local GPUs so ports are ready.
 python3 "$PROJECT_ROOT/carla_server_manager.py" start \

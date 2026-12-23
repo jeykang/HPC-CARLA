@@ -167,6 +167,35 @@ def test_stop_request_cleans_up_like_a_finished_run(coordinator, sig, status):
     wait_for(lambda: gone(daemon), "the metrics daemon to end")
 
 
+# `start --local` waits for a coordinator that names itself as ending, and refuses
+# beside one that does not. What an earlier coordinator wrote says nothing about
+# this one, which may have been given the same process number.
+def test_coordinator_says_that_it_is_ending(coordinator):
+    run = coordinator()
+    note = run.state / f"coordinator_{NODE}.ending"
+    note.write_text("an earlier one\n")
+    run.start().started()
+    expect(note.exists(), False, "note while the run goes on")
+    run.queue()                                      # drained: it ends by itself
+    wait_for(note.exists, "the note")
+    expect(run.exit_status(), 0, "exit status of a drained run")
+    expect(note.read_text().split(), [str(run.process.pid)], "coordinator named in the note")
+
+
+# `start --local` says "Started" when it reads this line. A coordinator that cannot
+# read the queue ends before it has started anything.
+@pytest.mark.parametrize("queue_is_readable", [True, False])
+def test_coordinator_is_ready_once_it_has_read_the_queue(coordinator, queue_is_readable):
+    run = coordinator()
+    if queue_is_readable:
+        run.start().started()
+    else:
+        (run.root / "manage_continuous.py").write_text("raise SystemExit('job_queue.json cannot be read')")
+        expect(run.start().exit_status(), 1, "exit status")
+    expect("[coordinator] ready" in run.output, queue_is_readable, "reported as ready")
+    expect((run.root / "worker_started").exists(), queue_is_readable, "workers started")
+
+
 def test_job_markers_last_as_long_as_the_node_serves_the_job(coordinator):
     run = coordinator()
     (run.state / "slurm_jobs").mkdir()

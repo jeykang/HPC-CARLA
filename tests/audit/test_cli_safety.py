@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -35,7 +36,7 @@ def cli(tmp_path):
     from continuous_cli import ContinuousCLI
 
     instance = ContinuousCLI(tmp_path)
-    instance.coordinator_script.write_text("echo '[coordinator] node=here'\nsleep 120\n")
+    instance.coordinator_script.write_text("echo '[coordinator] ready'\nsleep 120\n")
     return instance
 
 
@@ -218,25 +219,65 @@ def test_start_fails_while_another_coordinator_owns_the_node(cli, capsys):
         reap(running)
 
 
-# A coordinator that was told to stop still owns the node while it shuts its CARLA
-# servers down, so `stop` followed by `start` left nothing running.
-def test_start_waits_for_a_coordinator_that_is_shutting_down(cli):
+def own_the_node(cli, seconds):
+    """A coordinator that still has its node's lock for a while. The one that `start`
+    launches gets the lock like the real script and then only waits."""
     script = (ROOT / "continuous_collection_persistent.sh").read_text()
     owned = script.index("\n", script.index('echo "[coordinator] node='))
-    cli.coordinator_script.write_text(script[:owned] + "\nsleep 120\n")
+    cli.coordinator_script.write_text(script[:owned] + "\necho '[coordinator] ready'\nsleep 120\n")
     lock = cli.state_dir / "coordinator_node-A.lock"
-    ending = subprocess.Popen(["flock", str(lock), "sleep", "1"])
+    ending = subprocess.Popen(["bash", "-c", f'exec 9>"{lock}"; flock 9; sleep {seconds}', cli.coordinator_script.name],
+                              start_new_session=True)
+    wait_until(lambda: subprocess.run(["flock", "-n", str(lock), "true"]).returncode != 0)
+    return ending
+
+
+# A coordinator that was told to stop still owns the node while it shuts its CARLA
+# servers down, so `stop` followed by `start` left nothing running. One whose queue
+# is done does the same by itself, and is still on record then.
+@pytest.mark.parametrize("on_record", [False, True], ids=["after stop", "queue done"])
+def test_start_waits_for_a_coordinator_that_is_shutting_down(cli, on_record):
+    ending = own_the_node(cli, 1)
     try:
-        wait_until(lambda: subprocess.run(["flock", "-n", str(lock), "true"]).returncode != 0)
+        if on_record:
+            record(cli, ending)
+            (cli.state_dir / "coordinator_node-A.ending").write_text(f"{ending.pid}\n")
         began = time.monotonic()
         assert start_locally(cli)
         expect(0.3 < time.monotonic() - began < 8, True, "start returned once the coordinator owned the node")
         pid = int((cli.state_dir / "coordinator.pid").read_text())
-        expect(cli._coordinator_check(pid)[0], "ours", "verdict on the coordinator that was started")
+        expect((pid != ending.pid, cli._coordinator_check(pid)[0]), (True, "ours"), "coordinator on record")
         os.killpg(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
     finally:
-        ending.wait()
+        reap(ending)
+
+
+# While `start` waited, `stop` found nothing on record and said so, and the run began
+# a little later all the same. It was never on record if the terminal was closed.
+def test_stop_ends_a_start_that_is_still_waiting(cli):
+    ending = own_the_node(cli, 60)
+    try:
+        with ThreadPoolExecutor() as pool:
+            waiting = pool.submit(start_locally, cli)
+            wait_until(lambda: len(records(cli)) == 2)
+            pid = int((cli.state_dir / "coordinator.pid").read_text())
+            expect(cli._coordinator_check(pid)[0], "ours", "verdict on the coordinator that waits")
+            with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+                assert cli.stop()
+            expect(waiting.result(timeout=10), False, "result of the start")
+        expect((cli._coordinator_check(pid)[0], records(cli)), ("gone", []), "coordinator and records")
+    finally:
+        reap(ending)
+
+
+# With a queue that cannot be read the coordinator ends right after it has the node.
+def test_start_fails_if_the_coordinator_ends_after_taking_the_node(cli, capsys):
+    cli.coordinator_script.write_text("echo '[coordinator] node=here'\necho 'no queue' >&2\nexit 1\n")
+    expect(start_locally(cli), False, "result of the start")
+    said = capsys.readouterr()
+    assert "Started" not in said.out and "no queue" in said.err
+    expect(records(cli), [], "coordinator records")
 
 
 # Ctrl-C while `start` waits must not leave a coordinator that starts by itself later.
