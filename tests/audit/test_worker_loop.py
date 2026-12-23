@@ -4,10 +4,12 @@ scheduler: what it does with each exit code, and when it stops taking jobs."""
 import json
 import os
 import shutil
+import socket
 import subprocess
+import sys
 
 import pytest
-from audit_support import ROOT, expect
+from audit_support import ROOT, expect, spawn
 
 NODE = "node-A"
 
@@ -143,6 +145,29 @@ def test_restart_flag_replaces_the_server(worker):
     expect((call[0], "--force" in call), ("ensure", True), "server manager call for a restart flag")
     expect(flag.exists(), False, "restart flag after the worker handled it")
     assert "job 7: simulator failure" in worker.output
+
+
+# After `stop` and a new `start`, the worker waits for the evaluations that the earlier
+# run left behind. A restart request took their simulator away in mid-drive.
+def test_restart_waits_for_an_earlier_evaluation_on_the_server(worker):
+    flag = worker.state / "restart" / f"{NODE}_gpu0.restart"
+    flag.write_text("operator restart-gpu\n")
+    with socket.socket() as unused:                 # a port that no other evaluator can have
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+        earlier = spawn([sys.executable, "-c", "import time; time.sleep(60)", "leaderboard_evaluator.py",
+                         "--port", str(port), "--checkpoint", "/elsewhere/results.json"])
+        try:
+            worker.run("3 3 130", BASE_RPC_PORT=port)
+            expect(worker.server_calls, [], "server manager calls while an evaluation uses the server")
+            expect(flag.exists(), True, "restart request still on record")
+        finally:
+            earlier.kill()
+            earlier.wait()
+        worker.run("130", BASE_RPC_PORT=port)
+    (call,) = worker.server_calls
+    expect((call[0], "--force" in call), ("ensure", True), "server manager call after the evaluation")
+    expect(flag.exists(), False, "restart flag after the worker handled it")
 
 
 def test_recovery_of_a_parked_gpu_does_not_force(worker):

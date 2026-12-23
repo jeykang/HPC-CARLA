@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from audit_support import checkpoint, evaluate, expect, fork_and_join, read_jobs
+from audit_support import checkpoint, evaluate, expect, fork_and_join, read_jobs, write_jobs
 
 FULL = OSError(errno.ENOSPC, "No space left on device")
 
@@ -166,17 +166,30 @@ def test_drive_killed_while_the_dataset_disk_is_full(manager, tmp_path, monkeypa
     expect((manager.state_dir / "restart" / "node-A_gpu0.restart").exists(), False, "server restart requested")
 
 
-# A shard that failed for a moment loses nothing: the next one takes its frames.
-# A kill in the middle of a shard is not the storage's fault either.
-@pytest.mark.parametrize("outcomes,kept", [([FULL, None], []), ([None, KeyboardInterrupt], ["000001.png"])],
-                         ids=["storage-came-back", "killed-while-writing"])
-def test_other_kills_are_still_retried(manager, tmp_path, monkeypatch, outcomes, kept):
+# A shard that failed for a moment loses nothing: the next one takes its frames. If
+# the evaluator is killed before that one, a single failure does not explain it, and
+# a kill in the middle of a shard is not the storage's fault either.
+@pytest.mark.parametrize("outcomes,kept", [
+    ([FULL, None], []), ([FULL, None, FULL], ["000002.png"]), ([None, KeyboardInterrupt], ["000001.png"]),
+], ids=["storage-came-back", "failed-once-before-the-kill", "killed-while-writing"])
+def test_other_kills_are_still_retried(manager, tmp_path, monkeypatch, capsys, outcomes, kept):
     monkeypatch.setenv("LAUNCH_FAIL_SEC", "0")
     assert evaluate(manager, killed_after_shards(monkeypatch, outcomes)) == -9
     (job,) = read_jobs(manager.queue_file)
     expect((job["status"], job.get("failure_kind"), job.get("storage_errors")), ("pending", "no_result", None), "job")
     expect((save_dir(tmp_path) / "storage_errors.json").exists(), False, "note beside the data")
     expect(kept_frames(tmp_path), kept, "frames kept on the node")
+    expect("they are kept on node-A in" in capsys.readouterr().err, bool(kept), "log names the kept frames")
+
+
+# The server hangs or dies while the disk is full. The job is a storage failure, but
+# without a restart the next job would run into the same server.
+def test_dead_server_is_replaced_although_the_storage_failed_too(manager, monkeypatch):
+    monkeypatch.setenv("LAUNCH_FAIL_SEC", "0")
+    assert evaluate(manager, lambda path: killed_after_shards(monkeypatch, [FULL, FULL])(path) and 1) == 1
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job.get("failure_kind")), ("failed", "storage"), "job without a route result")
+    expect((manager.state_dir / "restart" / "node-A_gpu0.restart").exists(), True, "server restart requested")
 
 
 # A note left on the node by an attempt whose scheduler process died must not
@@ -189,6 +202,55 @@ def test_stale_node_local_note_is_dropped_before_a_new_attempt(manager, tmp_path
     (job,) = read_jobs(manager.queue_file)
     expect((job["status"], job.get("storage_errors")), ("completed", None), "clean attempt after a stale note")
     expect((save_dir(tmp_path) / "storage_errors.json").exists(), False, "stale note copied into the new attempt")
+
+
+# The same for frames whose shard could not be written. The next attempt's agent
+# clears them away, but an attempt that ends before its agent is built was blamed.
+def test_frames_of_an_earlier_attempt_are_not_charged_to_the_next_one(manager, tmp_path, monkeypatch, capsys):
+    fork_and_join(evaluate, manager, die_with_a_full_disk(monkeypatch), expected_exit=75)
+    expect(manager.reclaim_stale(3), (0, 0), "jobs reclaimed")
+    jobs = read_jobs(manager.queue_file)
+    jobs[0]["status"] = "pending"
+    write_jobs(manager.queue_file, jobs)
+    assert evaluate(manager, None, rc=1) == 1       # the container does not start
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job["failure_kind"], job.get("storage_errors")), ("pending", "launch", None), "next attempt")
+    expect(kept_frames(tmp_path), ["000000.png", "000001.png"], "frames kept on the node")
+    assert "they are kept on node-A in" in capsys.readouterr().err
+
+
+def die_with_a_full_disk(monkeypatch):
+    """Evaluator that cannot write its shards; then its worker is gone as well."""
+    drive = killed_after_shards(monkeypatch, [FULL, FULL])
+    return lambda path: drive(path) and os._exit(75)
+
+
+# Worker and evaluation both ended with the allocation. The job was cut off, so it
+# runs again, but its history has to say that the disk was full.
+def test_job_cut_off_with_a_full_disk_runs_again_with_the_reason_on_record(manager, tmp_path, monkeypatch, capsys):
+    fork_and_join(evaluate, manager, die_with_a_full_disk(monkeypatch), expected_exit=75)
+    expect(manager.reclaim_stale(0), (0, 1), "jobs reclaimed as completed and as pending")
+    (job,), (attempt,) = read_jobs(manager.queue_file), read_jobs(manager.completed_file)
+    expect((job["status"], job.get("failure_kind")), ("pending", None), "job in the queue")
+    expect((attempt["failure_kind"], attempt["storage_errors"]), ("storage", 1), "attempt in the history")
+    expect(kept_frames(tmp_path), ["000000.png", "000001.png"], "frames kept on the node")
+    assert "they are kept on node-A in" in capsys.readouterr().err
+
+
+# The coordinator that settles a job can be on another node than the one that ran
+# it, and may still have the note of an attempt of its own.
+def test_note_of_this_node_says_nothing_about_a_drive_on_another(manager, tmp_path, monkeypatch):
+    def drive_on_node_b():
+        monkeypatch.setattr(manager, "node_name", "node-B")
+        evaluate(manager, checkpoint(1, 1), after_save=lambda: os._exit(75))
+
+    fork_and_join(drive_on_node_b, expected_exit=75)
+    note = node_local_note(save_dir(tmp_path))
+    note.parent.mkdir(parents=True)
+    note.write_text('{"errors": 99}')
+    expect(manager.reclaim_stale(0), (1, 0), "jobs reclaimed as completed and as pending")
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["node"], job["status"], job.get("storage_errors")), ("node-B", "completed", None), "job of node B")
 
 
 @pytest.mark.parametrize(

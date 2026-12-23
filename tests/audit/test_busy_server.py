@@ -142,6 +142,37 @@ def test_the_time_limit_still_holds_for_an_earlier_evaluation(node, monkeypatch)
     wait_until(lambda: not node.manager._attempt_is_live(earlier))
 
 
+# The next run can be started with another limit. `stop` promised that the running
+# evaluations are left to finish, so each keeps the limit it was started with.
+@pytest.mark.parametrize("first,then,allowed,late", [(14400, 3600, 14400, 14600), (600, 14400, 600, 800)],
+                         ids=["shorter now", "longer now"])
+def test_an_earlier_evaluation_keeps_its_own_time_limit(node, monkeypatch, first, then, allowed, late):
+    monkeypatch.setenv("JOB_TIMEOUT_SEC", str(first))
+    earlier = node.leave_one_running()
+    monkeypatch.setenv("JOB_TIMEOUT_SEC", str(then))
+    node.started(earlier, allowed)
+    expect(node.manager.run_next_job(port=node.port), 3, "exit status while the server is in use")
+    time.sleep(0.2)
+    expect(node.manager._attempt_is_live(earlier), True, "evaluation within its own limit left alone")
+    node.started(earlier, late)
+    expect(node.manager.run_next_job(port=node.port), 3, "exit status while the server is in use")
+    wait_until(lambda: not node.manager._attempt_is_live(earlier))
+
+
+# At the time limit the shell around the evaluator ended with the first signal, and
+# that was taken for the end of both. An evaluator that was still there kept the
+# simulator, with its job back in the queue and nobody left to end it.
+def test_an_evaluator_that_ignores_the_first_signal_ends_with_its_job(node, monkeypatch):
+    import hpc_metrics
+
+    (node.root / "leaderboard_evaluator.py").write_text(
+        "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + EVALUATOR)
+    monkeypatch.setenv("JOB_TIMEOUT_SEC", "1")
+    expect(node.manager.run_next_job(port=node.port), 124, "exit status of a job at its time limit")
+    expect(len(node.drives()), 1, "evaluations started on the server")
+    wait_until(lambda: not hpc_metrics.evaluators_on_port(node.port), seconds=5)
+
+
 # Another campaign on this machine that uses the same port: not ours to end.
 def test_evaluations_of_other_campaigns_are_waited_for_but_never_ended(node, monkeypatch):
     monkeypatch.setenv("JOB_TIMEOUT_SEC", "0")

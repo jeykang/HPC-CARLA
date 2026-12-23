@@ -100,6 +100,7 @@ class SensorStager:
         self.stage = os.path.join(stage_root, _safe_name(final_dir))
         self._tick = 0
         self._shard_idx = 0
+        self._shard_error = ""       # why the last shard could not be written
         self._manifest = []
         self.enabled = False
         try:
@@ -172,17 +173,22 @@ class SensorStager:
                 pass
             if final:
                 raise
-            # The next roll tries again and clears the marker if it succeeds. If
-            # the evaluator is killed before that, the marker is what tells the
-            # scheduler that storage was the cause (discard_partial_stage). Only
-            # the first error is written: a full stage could not take another.
+            # The next roll tries again and clears the marker if it succeeds, so a
+            # passing error loses nothing. After a second one in a row the marker
+            # says why: if the evaluator is killed now, storage was the cause
+            # (discard_partial_stage). Only the first error is written: a full
+            # stage could not take another.
+            if not self._shard_error:
+                self._shard_error = str(exc)
+                return
             try:
                 if not os.path.getsize(marker):
                     with open(marker, "w") as f:
-                        f.write(str(exc))
+                        f.write(self._shard_error)
             except OSError:
                 pass
             return
+        self._shard_error = ""
         for f in files:
             try:
                 os.unlink(f)

@@ -61,6 +61,12 @@ PYBEAT
 }
 heartbeat idle "worker started"
 
+# Whether an evaluation drives on this GPU's server that is not this worker's: `stop`
+# lets the running ones finish, and the scheduler starts no job beside them.
+server_in_use() {
+  pgrep -f "leaderboard_evaluator.*--port[ =]${RPC_PORT}($|[^0-9])" >/dev/null
+}
+
 echo "[worker] node=$NODE_NAME gpu=$GPU_ID rpc=$RPC_PORT tm=$TM_PORT" | tee -a "$log"
 
 # ----- Common CARLA/Leaderboard env (per-worker, not per-job) -----
@@ -91,14 +97,17 @@ while true; do
   # Re-ensure CARLA on an explicit restart request OR when this GPU is parked.
   # ensure() now kills any lingering/segfaulted server, relaunches with a health
   # check, retries, and parks the GPU if every boot attempt segfaults. A later
-  # successful ensure() clears the park.
-  if [[ -f "$RESTART_FLAG" || -f "$PARK_FLAG" ]]; then
+  # successful ensure() clears the park. A restart waits for the end of a drive,
+  # so the flag stays while an earlier evaluation still uses the server.
+  restart=0
+  if [[ -f "$RESTART_FLAG" ]] && ! server_in_use; then restart=1; fi
+  if (( restart )) || [[ -f "$PARK_FLAG" ]]; then
     # A restart flag is a request to REPLACE the server (operator restart-gpu,
     # the watchdog, or a job that ended with a simulator failure). A hung server
     # still accepts connections, so without --force ensure() would see the open
     # port, keep the server, and the request would be dropped.
     force_flag=""
-    if [[ -f "$RESTART_FLAG" ]]; then
+    if (( restart )); then
       reason=$(head -c 200 "$RESTART_FLAG" 2>/dev/null | tr -d '\n' || true)
       echo "[worker] restart flag detected (${reason:-no reason given}); replacing CARLA..." | tee -a "$log"
       rm -f "$RESTART_FLAG" || true

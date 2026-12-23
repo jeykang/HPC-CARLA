@@ -482,9 +482,10 @@ class ContinuousManager:
             root = os.environ.get('HPC_CARLA_STAGE_ROOT') or '/dev/shm/hpc_carla_stage'
             name = str(save_path).strip('/').replace('/', '__').replace(' ', '_') or 'route'
             kept, error = discard_partial_stage(os.path.join(root, name))
-            if error:
-                print(f"[run] the last sensor frames could not be written to the dataset ({error}); "
-                      f"they are kept on {self.node_name} in {kept}", file=sys.stderr)
+            if kept:
+                print(f"[run] the last sensor frames of {save_path} were not written to the dataset "
+                      f"({error or 'the evaluator was ended first'}); they are kept on {self.node_name} "
+                      f"in {kept}", file=sys.stderr)
             return error
         except Exception:
             return ''
@@ -780,13 +781,14 @@ class ContinuousManager:
 
                 save_path = self._output_dir(job)
                 whole_file_done, cp = _attempt_checkpoint(save_path, job)
+                # Frames and notes that the agent left on a node can only be read
+                # there. This node may hold some of an earlier attempt.
+                here = job.get('node') == self.node_name
+                unpublished = self._purge_sensor_stage(save_path) if here else ''
+                storage_errors = _collect_storage_errors(save_path, unpublished, on_node=here)
                 changed.append(job)
                 if whole_file_done:
-                    # The evaluation finished — settle and archive it. (The note
-                    # of failed sensor writes has a copy beside the data and one
-                    # on the node that ran the job; from another node only the
-                    # first can be read.)
-                    storage_errors = _collect_storage_errors(save_path)
+                    # The evaluation finished — settle and archive it.
                     kind = 'storage' if storage_errors else 'agent' if _policy_error(cp) else None
                     job['status']   = 'failed' if kind else 'completed'
                     if kind:
@@ -804,8 +806,11 @@ class ContinuousManager:
                 else:
                     if job.get("attempt_id"):
                         # The worker's actual end time is unknowable after death.
-                        terminal.append(dict(job, status="failed", end_time=None, duration=None,
-                                             reclaimed_at=now.isoformat() + 'Z', **_checkpoint_scores(cp)))
+                        attempt = dict(job, status="failed", end_time=None, duration=None,
+                                       reclaimed_at=now.isoformat() + 'Z', **_checkpoint_scores(cp))
+                        if storage_errors:
+                            attempt.update(failure_kind='storage', storage_errors=storage_errors)
+                        terminal.append(attempt)
                     job['status']   = 'pending'
                     job['end_time'] = None
                     reclaimed_pending += 1
@@ -1234,16 +1239,16 @@ class ContinuousManager:
         happens here. Once it has ended its job is settled.
         """
         gpu = self._derive_gpu_id(port)
-        # The worker that started it would have ended it within 90 s of the limit.
-        limit = int(os.environ.get('JOB_TIMEOUT_SEC', '3600')) + 120
 
         def _rows():
             return [j for j in self._read_queue()['jobs'] if j.get('status') == 'running'
                     and (j.get('node'), j.get('gpu')) == (self.node_name, gpu)]
 
         def _late(j):
+            # The worker that started it would have ended it within 90 s of the limit,
+            # which that run may have set differently.
             age = _seconds_since(j.get('start_time'))
-            return age is None or age > limit
+            return age is None or age > j.get('timeout_sec', _job_timeout()) + 120
 
         local = str(host) in ('127.0.0.1', 'localhost', '::1')
         evaluators = evaluators_on_port(port) if local else {}
@@ -1263,7 +1268,7 @@ class ContinuousManager:
             checkpoint = os.path.join(self._output_dir(j), 'results.json')
             late = [pid for pid, argv in evaluators.items() if checkpoint in argv]
             if late:
-                print(f"[run] job {j['id']} has run beyond JOB_TIMEOUT_SEC (since {j.get('start_time')}) and "
+                print(f"[run] job {j['id']} has run beyond its time limit (since {j.get('start_time')}) and "
                       f"its worker is gone; ending evaluator pid(s) {sorted(late)}", file=sys.stderr)
                 kill_evaluators(late)
         self._write_health(gpu_id=gpu, status="busy",
@@ -1386,6 +1391,7 @@ class ContinuousManager:
             job['gpu'] = self._derive_gpu_id(port)
 
             job['start_time'] = datetime.utcnow().isoformat() + 'Z'
+            job['timeout_sec'] = _job_timeout()
             _atomic_write_json(self.queue_file, q)
             self._job_event("start", job)
             return job, lease
@@ -1662,7 +1668,7 @@ class ContinuousManager:
         # ~0.12) a single route can burn many real hours, and a 20-route file
         # (e.g. routes_town04_long) can run for days. JOB_TIMEOUT_SEC bounds the
         # real wall-clock per job regardless of game-time progress.
-        job_timeout = int(os.environ.get('JOB_TIMEOUT_SEC', '3600'))
+        job_timeout = job['timeout_sec']
         start_ts = time.time()
         rc = None
         proc = None
@@ -1680,7 +1686,9 @@ class ContinuousManager:
             # run() (clear_record), BEFORE the agent creates its save dir, so the
             # parent must exist now or the evaluator dies with FileNotFoundError.
             os.makedirs(save_path, exist_ok=True)
-            _discard_storage_note(save_path)   # left by an attempt that died unrecorded
+            # Left on this node by an attempt that died unrecorded: not this one's.
+            _discard_storage_note(save_path)
+            self._purge_sensor_stage(save_path)
 
             # Provenance manifest next to results.json: exactly what produced this run.
             self._write_manifest(save_path, job, agent_cfg, routes_file, scenarios_file,
@@ -1697,22 +1705,18 @@ class ContinuousManager:
                 rc = proc.wait(timeout=job_timeout)
             except subprocess.TimeoutExpired:
                 print(f"[run] job {job['id']} exceeded JOB_TIMEOUT_SEC={job_timeout}s; terminating")
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except Exception:
-                    pass
-                try:
-                    rc = proc.wait(timeout=60)
-                except subprocess.TimeoutExpired:
+                # `proc` is the shell around the evaluator. It ends with the first
+                # signal, the evaluator perhaps not: its group is always killed too.
+                for sig, patience in ((signal.SIGTERM, 60), (signal.SIGKILL, 30)):
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        os.killpg(proc.pid, sig)
                     except Exception:
                         pass
                     try:
-                        rc = proc.wait(timeout=30)
+                        proc.wait(timeout=patience)
                     except Exception:
-                        rc = 124
-                rc = 124  # preserve timeout across termination and signal handling
+                        pass
+                rc = 124
         except OSError as exc:
             print(f"[run] evaluation setup failed: {exc}", file=sys.stderr)
             rc = 1
@@ -1767,12 +1771,14 @@ class ContinuousManager:
         # server keeps accepting TCP connections, so the reachability check at
         # the top of every job passes and each job in turn waits out the client
         # timeout; only a restart clears it. RESTART_SERVER_ON_SIM_FAILURE=0
-        # turns this off.
-        suspect_server = kind in _RESTART_KINDS or (rc != 0 and _simulator_crashed(checkpoint))
+        # turns this off. Failed sensor writes do not explain a dead server, so
+        # what else went wrong is asked here.
+        cause = _failure_kind(evaluator_rc, rc, checkpoint, end_ts - start_ts)
+        suspect_server = cause in _RESTART_KINDS or (rc != 0 and _simulator_crashed(checkpoint))
         if suspect_server and os.environ.get('RESTART_SERVER_ON_SIM_FAILURE', '1').strip() != '0':
-            print(f"[run] job {job['id']} ended with a {kind} failure; requesting a CARLA restart on "
+            print(f"[run] job {job['id']} ended with a {cause} failure; requesting a CARLA restart on "
                   f"gpu {gpu_id_for_display}")
-            self._request_server_restart(gpu_id_for_display, f"job {job['id']}: {kind} failure")
+            self._request_server_restart(gpu_id_for_display, f"job {job['id']}: {cause} failure")
 
         def _finish():
             duration = int(end_ts - start_ts)
@@ -1920,6 +1926,11 @@ def _resting_agents(jobs) -> set:
     return resting
 
 
+def _job_timeout() -> int:
+    """Wall-clock seconds that this run allows a job."""
+    return int(os.environ.get('JOB_TIMEOUT_SEC', '3600'))
+
+
 def _never_drove(checkpoint) -> bool:
     """Every recorded route failed before the agent could drive it."""
     records = [r for r in (checkpoint.get('records') or []) if isinstance(r, dict)]
@@ -2002,13 +2013,14 @@ def _storage_note_paths(save_path):
         return None, None
 
 
-def _collect_storage_errors(save_path, unpublished='') -> int:
+def _collect_storage_errors(save_path, unpublished='', on_node=True) -> int:
     """Number of sensor writes that failed for this job directory.
 
     The agent writes the note next to the data and, because the dataset
     filesystem is the one that is failing, also on node-local storage. The
     node-local copy is consumed here; the copy beside the data is kept as the
     record (and created from the node-local one when it could not be written).
+    If the job ran on another node (`on_node` false), only the latter counts.
 
     A failed shard is not noted by the agent, because the next one can still
     save its frames. `unpublished` is the error of one for which that did not
@@ -2019,7 +2031,7 @@ def _collect_storage_errors(save_path, unpublished='') -> int:
         return int(bool(unpublished))
     count = 0
     notes = {}
-    for path in (durable, local):
+    for path in (durable, local) if on_node else (durable,):
         data = _safe_read_json(path)      # {} when the file is missing or unreadable
         if isinstance(data, dict) and data:
             notes[path] = data
