@@ -535,9 +535,10 @@ reproductions only; **none of them has run on a cluster yet**.
   `tools/difficulty_model_comparison.py` had the same fault, and its AUC now ranks only routes of
   the same held-out fold against each other.
 
-Changes to how the agents drive. Each brings the pipeline closer to the original agent's code and was
-checked against that code with the same inputs, but not in a simulator. **For the agents named here,
-scores from before and after a change are not comparable.**
+Changes to how the agents drive. They bring the pipeline closer to the original agents' code and were
+checked against that code with the same inputs, but not in a simulator. **TCP, CILRS and LAV no longer
+drive as they did for the scores above, so new scores of theirs cannot be compared with those.**
+InterFuser, NEAT and Roach still do.
 
 - **LAV's route inputs (2026-12-23).** The network was told on every tick that the next route point
   lay behind the car: the pipeline turned the signs of a target that was already in LAV's frame. The
@@ -550,12 +551,24 @@ scores from before and after a change are not comparable.**
 - **TCP's steering gain (2026-12-23).** The controller that follows TCP's planned path had
   InterFuser's gain (`turn_KP` 1.25) instead of TCP's own (0.75), which steers a third harder in a
   steady curve. The TCP scores above were driven with it.
+- **Throttle while braking, TCP and CILRS (2026-12-23).** The agent wrapper dropped the throttle at
+  any brake above 0. TCP itself does so only above 0.5 and often brakes a little: with synthetic
+  network output its throttle was cut on a third of the ticks. CILRS lost its throttle when it was not
+  larger than the brake. The other agents never return both. After this and the gain, TCP's pipeline
+  still differs from the original agent by up to 0.02 in brake and, on 1% of the ticks, 0.08 in
+  throttle.
 - **LiDAR of InterFuser and LAV (2026-12-23).** Neither YAML says what LiDAR the agent needs. Since
   2026-12-01 the Leaderboard lets an agent choose, and the pipeline then filled the gaps with a weaker
   one: 32 channels, 50 m and 100,000 points per second. The agents now get the Leaderboard's own again
   (64 channels, 85 m, 600,000 points per second), which every run before 2026-12-01 had, so the scores
   above are not affected. InterFuser and LAV runs made with the code in between are; `git_sha` in a
   run's `manifest.json` tells which code it used.
+- **Turns of TCP, commands and position of LAV (2026-12-01).** These changes were not listed here at
+  the time. TCP blends its two controllers differently in turns, but looked for its last steering in
+  the wrong place and so never recognised a turn; the scores above were driven that way. LAV's
+  position filter missed the steering for the same reason. LAV also read each command as the next one
+  in its list: left as right, right as straight, lane-follow as a lane change to the left. The L40S
+  runs of LAV are older than this change too.
 
 ---
 

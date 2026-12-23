@@ -15,6 +15,9 @@ write `context['control']`.
 - `dict` with keys `steer`, `acc` (acc ≥ 0 → throttle, acc < 0 → brake)
 - `tuple/list` of length 3
 
+The values are clamped to their ranges and otherwise reach the car as they are, also when throttle
+and brake are both positive. `ClampControl` with `zero_throttle_when_braking_over: 0` rules that out.
+
 **Fixed context keys injected before pipeline runs:**
 
 | Key | Type | Description |

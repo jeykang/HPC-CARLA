@@ -1268,6 +1268,8 @@ class ConsolidatedAgent(AutonomousAgent):
 
         The idea is to preserve the underlying agent's behaviour as much
         as possible while guarding against NaNs and out-of-range values.
+        Throttle and brake may both be positive: each agent has its own rule
+        for that (TCP drops the throttle above a brake of 0.5, for example).
         """
         if control is None:
             control = carla.VehicleControl()
@@ -1279,10 +1281,6 @@ class ConsolidatedAgent(AutonomousAgent):
 
         # Ensure automatic gear
         control.manual_gear_shift = False
-
-        # If both throttle and brake are positive, prefer brake.
-        if control.throttle > 0.0 and control.brake > 0.0:
-            control.throttle = 0.0
 
         return control
 

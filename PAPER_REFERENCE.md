@@ -302,7 +302,8 @@ Each tick follows four stages:
 2. `_save_sensor_data(input_data, timestamp)` — writes per-frame sensor data when
    `COLLECT_DATA=1`
 3. Pipeline execution: `pipeline.run(ctx)` → `ctx['control']`
-4. `_postprocess_control(control)` — coerces output to `carla.VehicleControl`
+4. `_postprocess_control(control)` — coerces output to `carla.VehicleControl` and clamps it.
+   Until 2026-12-23 it also dropped the throttle whenever the brake was above 0
 
 Context dict keys injected before pipeline execution:
 
@@ -422,8 +423,7 @@ Y-axis is flipped (`wps[:,1] *= −1` and `target[1] *= −1`) to match CARLA fo
 convention. Speed delta: `clip(desired_speed − speed, 0, clip_delta)`.
 
 PID parameters: `turn_KP=0.75, turn_KI=0.75, turn_KD=0.3, turn_n=40`,
-`speed_KP=5.0, speed_KI=0.5, speed_KD=1.0, speed_n=40`. Until 2026-12-23 `turn_KP` was 1.25,
-InterFuser's value, so the published TCP scores were driven with that.
+`speed_KP=5.0, speed_KI=0.5, speed_KD=1.0, speed_n=40`.
 
 **Blending (`TCPBlendControl`):**
 
@@ -435,7 +435,13 @@ straight: control = 0.3 × Beta + 0.7 × PID
 turning:  control = 0.7 × Beta + 0.3 × PID
 ```
 
-Output is clamped: `steer ∈ [−1, 1]`, `throttle ∈ [0, 0.75]`, `brake ∈ [0, 1]`.
+Output is clamped: `steer ∈ [−1, 1]`, `throttle ∈ [0, 0.75]`, `brake ∈ [0, 1]`. The throttle is
+dropped when the blended brake exceeds 0.5.
+
+> **The published TCP scores were not driven this way.** In that code `turn_KP` was 1.25
+> (InterFuser's value), the throttle was dropped at any brake above 0, and turns were never detected,
+> so the blend for straight roads applied throughout. See *Changes to how the agents drive* in
+> [`README.md`](README.md#changes-since-the-paper).
 
 **Brake/throttle split:**
 ```
@@ -736,6 +742,12 @@ still scores 100 on 15 routes (perception demonstrably works). ≈39 DS is in-li
 CILRS baselines (~7–30). This is the *opposite* signature to the historical InterFuser color bug
 (which caused a **uniform** collapse); CILRS's bimodal functional-but-weak profile is what a real
 weak baseline looks like, and it usefully anchors the low end of the agent comparison.
+
+> **Correction (2026-12-23).** The audit covered the pipeline's steps but not the agent wrapper around
+> them. The wrapper dropped CILRS's throttle whenever its brake was at least as large; the reference
+> passes both on. If anything this makes the car slower, and timeouts are CILRS's main failure. How
+> much it cost has not been measured, so "not an integration artifact" is not settled. The rule is
+> gone; the published CILRS scores were driven with it.
 
 ### 5.5 NEAT — Neural Attention Fields
 

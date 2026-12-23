@@ -21,11 +21,40 @@ def config(agent):
     }
 
 
+def wrapped_agent(pipeline):
+    """The agent the evaluator drives, around a stand-in for the YAML's pipeline."""
+    import _mock_carla
+
+    deps = {
+        "carla": _mock_carla,
+        "cv2": SimpleNamespace(),
+        "leaderboard.autoagents.autonomous_agent": SimpleNamespace(
+            AutonomousAgent=object, Track=SimpleNamespace(SENSORS=1)
+        ),
+    }
+    with patch.dict(sys.modules, deps):
+        from team_code.consolidated_agent import ConsolidatedAgent
+
+        agent = object.__new__(ConsolidatedAgent)
+        agent._global_step = -1
+        agent._pipeline_last_control = _mock_carla.VehicleControl()
+        agent._config, agent.external_config, agent.collect_data = {}, {}, False
+        agent._pipeline = pipeline
+        for name in (
+            "_ensure_config_loaded",
+            "_ensure_extensions_loaded",
+            "_ensure_pipeline_or_inner_loaded",
+            "_initialize_data_collection",
+            "_call_extension_hook_chain",
+        ):
+            setattr(agent, name, Mock(return_value=None))
+    return agent
+
+
 # Audit #17: previous steering must reach configured consumers on each tick.
 @pytest.mark.parametrize("policy", ["tcp", "lav"])
 def test_previous_steering_reaches_policy(policy):
     np = pytest.importorskip("numpy")
-    import _mock_carla
     from team_code import pipeline_modules as stages
 
     spec = config(policy)
@@ -47,32 +76,38 @@ def test_previous_steering_reaches_policy(policy):
             context["control"] = {"steer": 0.8, "throttle": 0.0, "brake": 0.0}
             return context
 
-    deps = {
-        "carla": _mock_carla,
-        "cv2": SimpleNamespace(),
-        "leaderboard.autoagents.autonomous_agent": SimpleNamespace(
-            AutonomousAgent=object, Track=SimpleNamespace(SENSORS=1)
-        ),
-    }
-    with patch.dict(sys.modules, deps):
-        from team_code.consolidated_agent import ConsolidatedAgent
-
-        agent = object.__new__(ConsolidatedAgent)
-        agent._global_step = -1
-        agent._pipeline_last_control = _mock_carla.VehicleControl()
-        agent._config, agent.external_config, agent.collect_data = {}, {}, False
-        agent._pipeline = Tick()
-        for name in (
-            "_ensure_config_loaded",
-            "_ensure_extensions_loaded",
-            "_ensure_pipeline_or_inner_loaded",
-            "_initialize_data_collection",
-            "_call_extension_hook_chain",
-        ):
-            setattr(agent, name, Mock(return_value=None))
-        for tick in range(21):
-            agent.run_step({}, float(tick))
+    agent = wrapped_agent(Tick())
+    for tick in range(21):
+        agent.run_step({}, float(tick))
     expect(received[-1], 1 if policy == "tcp" else 0.8, f"{policy} after sustained steer 0.8")
+
+
+# TCP and CILRS can accelerate and brake at once, and each has its own rule for
+# when one ends the other: TCP drops the throttle above a brake of 0.5, CILRS the
+# brake below the throttle. The wrapper dropped the throttle at any brake above 0.
+@pytest.mark.parametrize("policy,network,driven", [
+    ("tcp", {"ctrl_ctrl": (0.0, 0.07), "ctrl_traj": (0.75, 0.0)}, (0.525, 0.021)),
+    ("tcp", {"ctrl_ctrl": (0.6, 0.0), "ctrl_traj": (0.0, 1.0)}, (0.0, 0.7)),
+    ("cilrs", {"cilrs_pred": (0.3, 0.4)}, (0.3, 0.4)),
+    ("cilrs", {"cilrs_pred": (0.4, 0.3)}, (0.4, 0.0)),
+])
+def test_throttle_follows_the_agents_own_rule(policy, network, driven):
+    pytest.importorskip("numpy")
+    from team_code.cilrs.modules import CILRSControl
+    from team_code.pipeline_modules import TCPBlendControl
+
+    last_step = TCPBlendControl if policy == "tcp" else CILRSControl
+    step = last_step(**config(policy)[last_step.__name__])
+
+    class Tick:
+        def run(self, context):
+            context["turning_status"] = 0
+            for key, (throttle, brake) in network.items():
+                context[key] = {"steer": 0.0, "throttle": throttle, "brake": brake}
+            return step.run(context)
+
+    control = wrapped_agent(Tick()).run_step({}, 0.0)
+    expect((control.throttle, control.brake), pytest.approx(driven), f"{policy}'s throttle and brake")
 
 
 # Each agent has to drive with the controller settings of its own code. TCP had
