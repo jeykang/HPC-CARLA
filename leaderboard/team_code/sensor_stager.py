@@ -34,6 +34,7 @@ a fresh agent (hence a fresh stager) per route. Shard numbering and the manifest
 therefore continue from whatever is already in the dir instead of restarting at
 0, which would overwrite the earlier routes' shards. carla_watchdog.sh depends on
 it too: it counts files, and a route that only replaces some looks like a stall.
+It counts the files in the stage as well, by the path that _safe_name() gives.
 Unpack with `tools/unpack_shards.py` (reconstructs the original per-frame layout).
 """
 
@@ -70,10 +71,22 @@ def storage_error_note(final_dir, stage_root=None):
 
 
 def discard_partial_stage(path):
-    if os.path.exists(os.path.join(path, ".unpublished")):
-        os.rename(path, path + ".recovery-" + uuid.uuid4().hex)
-    else:
+    """Clear away a stage that no stager will publish any more.
+
+    If its last shard was not written, the stage is renamed instead of deleted, so
+    that its frames can be recovered. Returns the new path and the I/O error that
+    kept the shard from being written; the error is "" if the writer was killed in
+    the middle of a shard, and both are "" if nothing was kept.
+    """
+    marker = os.path.join(path, ".unpublished")
+    if not os.path.exists(marker):
         shutil.rmtree(path, ignore_errors=True)
+        return "", ""
+    with open(marker) as f:
+        error = f.read()
+    kept = path + ".recovery-" + uuid.uuid4().hex
+    os.rename(path, kept)
+    return kept, error
 
 
 class SensorStager:
@@ -159,6 +172,16 @@ class SensorStager:
                 pass
             if final:
                 raise
+            # The next roll tries again and clears the marker if it succeeds. If
+            # the evaluator is killed before that, the marker is what tells the
+            # scheduler that storage was the cause (discard_partial_stage). Only
+            # the first error is written: a full stage could not take another.
+            try:
+                if not os.path.getsize(marker):
+                    with open(marker, "w") as f:
+                        f.write(str(exc))
+            except OSError:
+                pass
             return
         for f in files:
             try:

@@ -114,6 +114,28 @@ def test_routes_shorter_than_the_first_count_as_progress(watched):
     expect(watched.flag.exists(), False, "server restart requested")
 
 
+# With a full dataset disk no shard is written, but the drive goes on and its frames
+# wait on the node. A drive that really stops is still noticed.
+def test_frames_waiting_on_the_node_count_as_progress(watched):
+    from team_code.sensor_stager import SensorStager
+
+    watched.attempt("first")
+    watched.directory.mkdir(parents=True)
+    stager = SensorStager(str(watched.directory), stage_root=os.environ["HPC_CARLA_STAGE_ROOT"], shard_size=2)
+    (watched.directory / "shards").rmdir()
+    (watched.directory / "shards").touch()       # every shard fails
+    watched.start()
+    for tick in range(35):                       # 3.5 s, well past WATCHDOG_STALL=1
+        (Path(stager.dir_for("rgb_front")) / f"{tick:06d}.png").touch()
+        stager.after_tick()
+        time.sleep(0.1)
+    expect(watched.kills.exists(), False, "kill issued while the drive went on")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not watched.flag.exists():
+        time.sleep(0.05)
+    expect(watched.flag.exists(), True, "server restart requested once the drive stood still")
+
+
 def test_a_stalled_job_is_still_recycled(watched):
     watched.attempt("first")
     watched.write_frames(5)

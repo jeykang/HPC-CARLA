@@ -465,8 +465,11 @@ class ContinuousManager:
         except Exception:
             return 0
 
-    def _purge_sensor_stage(self, save_path: str) -> None:
+    def _purge_sensor_stage(self, save_path: str) -> str:
         """Remove a finished job's node-local sensor staging dir (best-effort).
+
+        Returns the I/O error that kept its last frames from being written to the
+        dataset, "" if there was none. The frames are then kept on the node.
 
         Path layout mirrors leaderboard/team_code/sensor_stager.py
         (stage_root / _safe_name(save_path)).
@@ -478,9 +481,13 @@ class ContinuousManager:
                 from leaderboard.team_code.sensor_stager import discard_partial_stage
             root = os.environ.get('HPC_CARLA_STAGE_ROOT') or '/dev/shm/hpc_carla_stage'
             name = str(save_path).strip('/').replace('/', '__').replace(' ', '_') or 'route'
-            discard_partial_stage(os.path.join(root, name))
+            kept, error = discard_partial_stage(os.path.join(root, name))
+            if error:
+                print(f"[run] the last sensor frames could not be written to the dataset ({error}); "
+                      f"they are kept on {self.node_name} in {kept}", file=sys.stderr)
+            return error
         except Exception:
-            pass
+            return ''
 
     def _request_server_restart(self, gpu_id: int, reason: str) -> None:
         """Ask this GPU's worker to replace its CARLA server before the next job.
@@ -1722,12 +1729,12 @@ class ContinuousManager:
         # the agent's destroy(), so its last partial sensor shard is left in the
         # node-local staging dir. That dir defaults to /dev/shm -- RAM -- and is
         # otherwise only cleared if this same job reruns on this node.
-        self._purge_sensor_stage(save_path)
+        unpublished = self._purge_sensor_stage(save_path)
 
         # Sensor writes that failed with an I/O error. The agent keeps driving
         # through them (they are not the agent's failure), so the route records
         # stay truthful; the job itself is incomplete as a dataset.
-        storage_errors = _collect_storage_errors(save_path)
+        storage_errors = _collect_storage_errors(save_path, unpublished)
 
         complete, checkpoint = _attempt_checkpoint(save_path, job)
         evaluator_rc = rc
@@ -1995,17 +2002,21 @@ def _storage_note_paths(save_path):
         return None, None
 
 
-def _collect_storage_errors(save_path) -> int:
-    """Number of sensor writes the agent reported as failed for this job directory.
+def _collect_storage_errors(save_path, unpublished='') -> int:
+    """Number of sensor writes that failed for this job directory.
 
     The agent writes the note next to the data and, because the dataset
     filesystem is the one that is failing, also on node-local storage. The
     node-local copy is consumed here; the copy beside the data is kept as the
     record (and created from the node-local one when it could not be written).
+
+    A failed shard is not noted by the agent, because the next one can still
+    save its frames. `unpublished` is the error of one for which that did not
+    happen: the evaluator was killed before (see _purge_sensor_stage).
     """
     durable, local = _storage_note_paths(save_path)
     if durable is None:
-        return 0
+        return int(bool(unpublished))
     count = 0
     notes = {}
     for path in (durable, local):
@@ -2016,6 +2027,10 @@ def _collect_storage_errors(save_path) -> int:
                 count = max(count, int(data.get('errors') or 0))
             except (TypeError, ValueError):
                 count = max(count, 1)
+    if unpublished and not notes:
+        count = 1
+        error = {'message': f'writing a sensor shard: {unpublished}'}
+        notes[local] = {'errors': 1, 'first_error': error, 'last_error': error['message']}
     if local in notes:
         if durable not in notes and durable.parent.is_dir():
             try:

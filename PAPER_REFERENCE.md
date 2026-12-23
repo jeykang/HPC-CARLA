@@ -1543,6 +1543,15 @@ agent's `run_step` (where the leaderboard recorded it as `Agent crashed`). The a
 keeps driving and writes `storage_errors.json` next to the data; the scheduler records the job as
 failed with `failure_kind` `storage` and does not retry it.
 
+*Shards (2026-12-23).* A shard that cannot be written is not such an error yet, because the next one
+takes its frames along. On a disk that stayed full, though, the dataset directory gained no file, the
+watchdog killed the drive after `WATCHDOG_STALL`, and nothing recorded the reason: the job was driven
+three times and ended as `killed` or `no_result`. The stager now writes the error into its
+`.unpublished` marker, which the scheduler reads when the evaluator was killed, and the watchdog counts
+the frames waiting on the node as progress. These frames take up node-local memory (`/dev/shm`) until
+the route ends, and those that could not be written stay there afterwards, as before
+(`*.recovery-*` and `final-*` under `HPC_CARLA_STAGE_ROOT`).
+
 **Agent memory.** The route indexer keeps every route's configuration for the whole route file,
 and each configuration kept its route's agent, so the models of all finished routes stayed
 allocated. The GPU memory trace of job 1562 (CILRS, `routes_town07_short.xml`, weather 15, 14

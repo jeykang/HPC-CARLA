@@ -10,7 +10,8 @@
 #
 # What it does:
 #   Monitors whether new sensor data is still being written for the job that is
-#   currently running on THIS GPU. If nothing new appears for WATCHDOG_STALL
+#   currently running on THIS GPU, to its dataset directory or to its stage on
+#   this node (sensor_stager.py). If nothing new appears for WATCHDOG_STALL
 #   seconds, it kills the stuck Leaderboard client and CARLA server for this
 #   GPU's port and writes the restart flag that persistent_carla_worker.sh
 #   already consumes, which brings up a fresh server and moves on.
@@ -94,8 +95,16 @@ for j in sorted(mine, key=lambda j: str(j.get('start_time') or ''))[-1:]:
 PY
 }
 
-# Count files under a directory (0 if missing).
-_count() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
+# The node-local directory where a job's frames wait to be packed into a shard.
+# Same name as _safe_name() in leaderboard/team_code/sensor_stager.py gives.
+_stage() {
+  echo "${HPC_CARLA_STAGE_ROOT:-/dev/shm/hpc_carla_stage}/$(sed 's#^/*##; s#/*$##; s#/#__#g; s# #_#g' <<<"$1")"
+}
+
+# Count a job's files (0 if there are none yet). The frames that wait on the node
+# belong to it: with a full dataset disk no shard is written, which is a storage
+# failure and not a stalled drive.
+_count() { find "$1" "$(_stage "$1")" -type f 2>/dev/null | wc -l | tr -d ' '; }
 
 echo "[watchdog] start node=$NODE_NAME gpu=$GPU_ID rpc=$RPC_PORT interval=${WATCHDOG_INTERVAL}s stall=${WATCHDOG_STALL}s" | tee -a "$log"
 

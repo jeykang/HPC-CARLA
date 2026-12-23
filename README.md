@@ -115,7 +115,7 @@ A failed attempt records why it failed in the job's `failure_kind`:
 | `killed` | the evaluator died from a signal after recording routes | requeued as above |
 | `launch` | the evaluator exited within `LAUNCH_FAIL_SEC` (default 120 s) without recording a route | handed back without using an attempt, up to `JOB_MAX_LAUNCH_FAILURES` (default 3) times |
 | `agent` | the agent's code or configuration failed | final. If it failed within `LAUNCH_FAIL_SEC` and no route was driven, it is handed back like `launch` |
-| `storage` | sensor writes failed with an I/O error; the route records are intact, the saved sensor data is not | final; fix the storage, then `retry` |
+| `storage` | sensor writes failed with an I/O error; the route records are intact, the saved sensor data is not. Frames that could not be written to a full dataset disk are kept on the node, and the worker log names the directory | final; fix the storage, then `retry` |
 | `incomplete`, `evaluator`, `interrupted` | anything else | final |
 
 A requeued job starts its route file from the first route. Set `RESTART_SERVER_ON_SIM_FAILURE=0`
@@ -482,6 +482,26 @@ listed in [`tests/README.md`](tests/README.md#what-the-tests-cannot-show).
   scheduler process then takes; if it finds the lock failing it warns and goes on, or stops the
   job with `FS_PREFLIGHT=strict`; `FS_PREFLIGHT=off` skips it. This check has only run against a
   stand-in for `srun`.
+
+Fixes made on 2026-12-23, after another code review. Again they are covered by tests and local
+reproductions only; **none of them has run on a cluster yet**.
+
+- **One broken agent ended the run.** The jobs of an agent that cannot be set up fail within
+  seconds and do not count towards its illumination quota, so its next job always came first. Every
+  worker then met its limit for quick failures and stopped, with the other agents' jobs still
+  pending. Such an agent now waits `AGENT_REST_SEC` while other agents have jobs (see above).
+- **Full dataset disk.** Sensor frames wait on the node until a shard is written. When the disk was
+  full, no new file appeared in the dataset, the watchdog ended the drive as stalled, and the job was
+  driven three times and recorded as `killed` or `no_result`. The watchdog now also counts the frames
+  waiting on the node, so the drive goes on, and the job is recorded as `storage` after one attempt.
+  If the disk has room again before the route ends, the waiting frames are written and nothing is
+  lost.
+- **Evaluations left running by `stop`.** The next run started its jobs on the same CARLA servers at
+  once, so that two evaluators changed one simulation. A GPU now waits for such an evaluation. Its
+  job was also recorded as completed when sensor writes had failed; it is now `failed` with
+  `failure_kind` `storage`.
+- **`retry`.** It skipped jobs with three or more attempts, which is what a job has used up when an
+  outage fails it. It now takes every failed job unless `--max-attempts` is given.
 
 ---
 

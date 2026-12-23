@@ -116,6 +116,69 @@ def test_job_that_outlived_its_worker_keeps_its_storage_failure(manager, where):
     expect([row["failure_kind"] for row in read_jobs(manager.completed_file)], ["storage"], "attempt history")
 
 
+def killed_after_shards(monkeypatch, outcomes):
+    """Evaluator whose agent stages frames through the real stager and is then killed.
+
+    One entry of `outcomes` per shard: an error to fail it with, or None.
+    """
+    import tarfile
+
+    from team_code.sensor_stager import SensorStager
+
+    write_shard = tarfile.open
+
+    def run(checkpoint_path):
+        stager = SensorStager(os.path.dirname(checkpoint_path), stage_root=os.environ["HPC_CARLA_STAGE_ROOT"], shard_size=1)
+        for number, error in enumerate(outcomes):
+            (Path(stager.dir_for("rgb_front")) / f"{number:06d}.png").write_text("frame")
+            with monkeypatch.context() as disk:
+                disk.setattr(tarfile, "open", Mock(side_effect=error) if error else write_shard)
+                try:
+                    stager.after_tick()
+                except KeyboardInterrupt:        # the kill came in the middle of this shard
+                    break
+        return -9
+
+    return run
+
+
+def kept_frames(tmp_path):
+    return sorted(path.name for path in (tmp_path / "stage").glob("*.recovery-*/rgb_front/*"))
+
+
+# A shard that cannot be written is tried again with the next one, so the agent
+# does not report it. When the disk stays full no new file appears, the watchdog
+# kills the drive, and the job was driven three times over and ended as `killed`
+# or `no_result`, with no sign of the reason.
+def test_drive_killed_while_the_dataset_disk_is_full(manager, tmp_path, monkeypatch, capsys):
+    quota = OSError(errno.EDQUOT, "Disk quota exceeded")
+    assert evaluate(manager, killed_after_shards(monkeypatch, [None, quota, FULL])) == -9
+    (job,) = read_jobs(manager.queue_file)
+    expect(
+        (job["status"], job.get("failure_kind"), job.get("storage_errors"), job["attempts"]),
+        ("failed", "storage", 1, 1),
+        "job killed while no shard could be written",
+    )
+    note = json.loads((save_dir(tmp_path) / "storage_errors.json").read_text())
+    assert note["errors"] == 1 and "Disk quota exceeded" in note["first_error"]["message"]
+    expect(kept_frames(tmp_path), ["000001.png", "000002.png"], "frames kept on the node")
+    assert "they are kept on node-A in" in capsys.readouterr().err
+    expect((manager.state_dir / "restart" / "node-A_gpu0.restart").exists(), False, "server restart requested")
+
+
+# A shard that failed for a moment loses nothing: the next one takes its frames.
+# A kill in the middle of a shard is not the storage's fault either.
+@pytest.mark.parametrize("outcomes,kept", [([FULL, None], []), ([None, KeyboardInterrupt], ["000001.png"])],
+                         ids=["storage-came-back", "killed-while-writing"])
+def test_other_kills_are_still_retried(manager, tmp_path, monkeypatch, outcomes, kept):
+    monkeypatch.setenv("LAUNCH_FAIL_SEC", "0")
+    assert evaluate(manager, killed_after_shards(monkeypatch, outcomes)) == -9
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job.get("failure_kind"), job.get("storage_errors")), ("pending", "no_result", None), "job")
+    expect((save_dir(tmp_path) / "storage_errors.json").exists(), False, "note beside the data")
+    expect(kept_frames(tmp_path), kept, "frames kept on the node")
+
+
 # A note left on the node by an attempt whose scheduler process died must not
 # be charged to the next attempt of the same job.
 def test_stale_node_local_note_is_dropped_before_a_new_attempt(manager, tmp_path):
