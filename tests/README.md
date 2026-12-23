@@ -58,20 +58,25 @@ stand-ins for the programs it calls.
 | `test_lock_overlap.py` | the scheduler lock with real processes, `tools/fs_lock_selftest.py` | two holders inside the lock are recorded and stop the run, contention on a working lock is not taken for an overlap, state writes on a filesystem without `fsync`, the optional pause after taking the lock, the self-test reports missing updates, stale reads and whether the lock passed between hosts |
 | `test_fs_preflight.py` | `tools/fs_preflight.py` with a stand-in `srun` that starts every node's tasks on this host, the scheduler, a generated job script | the check a multi-node job makes of the shared filesystem before it starts: what it concludes from a measurement (clean, stale reads, a lock that does not exclude, nothing), the pause it stores for stale reads and tries in a second run, that only one exit status of a strict check stops a job and no fault of the check does, that the scheduler takes the stored pause and `status` reports it |
 | `test_health_status.py` | `carla_health_manager.py` | workers that paused or stopped stay visible in the health table |
+| `test_policy.py` | the agent wrapper and the pipelines' planning and control steps with stand-ins for the networks | each agent uses its own controller settings and its own rule for throttle and brake; TCP recognises turns; LAV's network gets the route target in front of the car and the command of a turn until the turn ends |
+| `test_collection.py` | the agent wrapper, the Leaderboard's sensor setup and `sensor_stager.py` | which LiDAR reaches the simulator, with and without settings in the YAML; frames survive a failed shard write; only frames that were saved are counted |
+| `test_analysis.py` | the analysis tools on made-up campaigns | the failure model tells an effect of darkness from the general failure rate, and its comparison predicts that rate; infraction rates, boot counts and route geometry |
 
-Of the 355 tests added with these files (and to `test_pipeline_engine.py` and
+Of the 355 tests added on 2026-12-22 (here and in `test_pipeline_engine.py` and
 `test_config_schema.py`), 307 fail on the code as it was before the fixes, 7 cannot be collected
 there because they import a function that did not exist, and 41 pass on both: those check
 behaviour that was meant to stay the same, or something the earlier code could not get wrong
-(a job script without a filesystem check is not stopped by one).
+(a job script without a filesystem check is not stopped by one). Of the 71 added on 2026-12-23, 55
+fail on the code as it was before that day's fixes and 16 pass on both.
 
 **Python versions.** The whole suite was run with Python 3.13. Many files in `tests/audit/`
 use parenthesised `with` blocks, which Python 3.8 does not support (those tests fail there with
 `AttributeError: __enter__`), so run the suite with a newer Python than the one the code itself
 needs. The code that runs inside the container (`consolidated_agent.py`, `pipeline_engine.py`,
-`sensor_stager.py`, `leaderboard_evaluator.py`) has to work on the container's Python 3.7: the
-tests that exercise it (`test_pipeline_engine.py`, `test_sensor_stager.py`,
-`test_config_schema.py`, `audit/test_model_release.py` and the agent half of
+`pipeline_modules.py`, `sensor_stager.py`, `leaderboard_evaluator.py`) has to work on the
+container's Python 3.7: the tests that exercise it (`test_pipeline_engine.py`,
+`test_sensor_stager.py`, `test_config_schema.py`, `audit/test_model_release.py`,
+`audit/test_policy.py`, `audit/test_collection.py` and the agent half of
 `audit/test_storage_errors.py`) were also run with Python 3.7.12 and pass there.
 
 ### What the tests cannot show
@@ -107,6 +112,12 @@ ones do is only settled on a cluster:
 - **`scancel` output.** `stop` treats a job as already over when `scancel` reports an invalid or
   completed job id. The wording was not checked against the cluster's Slurm version; with a
   different wording `stop` reports an error for such a job and still cancels the others.
+- **How the agents drive.** The changes to LAV, TCP, CILRS and the LiDAR were checked against the
+  original agents' code with made-up network output. What they do to the scores only new runs show.
+- **A full dataset disk.** Tried on a small RAM disk, not with a project quota or on a shared
+  filesystem.
+- **Waiting for an earlier evaluation.** The scheduler finds it in the host's process list. The tests
+  use a stand-in process there, not an evaluator inside a real container.
 - **Node-local storage note.** The agent writes a second copy of its storage-error note to the
   sensor staging root (`/dev/shm` by default) in case the copy next to the data cannot be
   written either. The scheduler reads it on the host, which only works if the container and the

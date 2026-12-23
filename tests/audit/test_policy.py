@@ -71,7 +71,7 @@ def test_previous_steering_reaches_policy(policy):
             context.update(speed=1.0, compass=0.0, gps_raw=np.zeros(2))
             consumer.run(context)
             received.append(
-                context[consumer.out_key] if policy == "tcp" else consumer._ekf.step.call_args.args[1]
+                context[consumer.out_key] if policy == "tcp" else consumer._ekf.step.call_args[0][1]
             )
             context["control"] = {"steer": 0.8, "throttle": 0.0, "brake": 0.0}
             return context
@@ -216,7 +216,7 @@ class LavDrive:
         with patch.dict(sys.modules, self.modules):
             for step in self.steps:
                 step.run(context)
-        command, target = self.network.infer.call_args.args[2:]
+        command, target = self.network.infer.call_args[0][2:]
         return command, target.value, context
 
 

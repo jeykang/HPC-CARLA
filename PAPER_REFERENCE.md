@@ -1207,7 +1207,12 @@ Per-agent mean `score_composed` from the canonical harvest (n = 13,059):
 | Roach | 3,304 | 61.8 | 87.5 | strong; RL-coached |
 | InterFuser | 1,238 | 56.6 | 71.8 | camera+LiDAR fusion (fewest evals — slow, times out more) |
 | NEAT | 1,860 | 55.1 | 79.4 | neural attention fields |
-| CILRS | 4,142 | 24.6 | 54.1 | genuine weak baseline (audited — not an integration bug, §5.4) |
+| CILRS | 4,142 | 24.6 | 54.1 | weak baseline (audited, with one open question, §5.4) |
+
+> **Note (2026-12-23).** The TCP and CILRS rows are scores of this pipeline's versions of the two
+> agents, whose control differed from the originals (§5.1, §5.4). The effect on the scores has not been
+> measured. TCP's throttle was cut whenever it braked at all, so part of the "cautious control" that
+> the text below credits to TCP may be the pipeline's.
 
 **The numbers dropped ~30 points and re-ranked versus the 1,648-eval harvest** (which had InterFuser
 top at 88.7, all four non-CILRS clustered 86–89). This is not a regression — it is the balanced,

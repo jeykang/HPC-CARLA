@@ -88,6 +88,10 @@ built from the 13k harvest and was full-sweep all along.)*
 | NEAT | 1,860 | 55.1 | 79.4 | 66.1% | 24.0% |
 | CILRS | 4,142 | 24.6 | 54.1 | 21.0% | 29.9% |
 
+> **Note (2026-12-23).** The control of TCP and CILRS differed from the original agents' in this sweep;
+> what that did to their scores has not been measured. See *Changes to how the agents drive* in
+> [`README.md`](README.md#changes-since-the-paper).
+
 *(The two completion metrics are deliberately distinct and DIVERGE — e.g. TCP drives 80.8% of
 the distance but only 53.4% of routes reach `Completed` status because it times out 38% of the
 time.)*

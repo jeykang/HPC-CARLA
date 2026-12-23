@@ -274,6 +274,13 @@ CILRS had the lowest mean driving score. We checked channel order, normalization
 brake gating, and checkpoint loading and found no integration error that explained its low score.
 See the [CILRS audit in §5.4](PAPER_REFERENCE.md) for the implementation checks.
 
+**TCP and CILRS did not drive exactly like the original agents in this campaign.** TCP never
+recognised a turn, steered with too high a gain and lost its throttle at the slightest braking. CILRS
+lost its throttle whenever its brake was at least as large, which the audit had missed. All of this is
+corrected now (see *Changes to how the agents drive* under
+[Changes since the paper](#changes-since-the-paper)); how much it changed the scores has not been
+measured.
+
 Full figures and tables: [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
 
 ## L40S cross-hardware run
@@ -310,9 +317,12 @@ In the four-route illumination comparison, NEAT's mean L40S driving scores at no
 and night were 75.9, 69.2, and 71.7, respectively. Its noon-to-night change was −4.2 points on
 L40S and −27.0 on A100. LAV's L40S means were 32.3, 33.7, and 29.5 (−2.8 points); **they were very
 probably driven with faulty route inputs** and say little about LAV (see *LAV's route inputs* under
-[Changes since the paper](#changes-since-the-paper)). A separate model of episode failure fitted to the full campaigns gave NEAT a darkness weight of 0.58 on
-A100 and 0.50 on L40S. That model had no constant term, and **its darkness weights do not show an
-effect of darkness** (see *Darkness weights* under [Changes since the paper](#changes-since-the-paper)).
+[Changes since the paper](#changes-since-the-paper)).
+
+A separate model of episode failure fitted to the full campaigns gave NEAT a darkness weight of 0.58
+on A100 and 0.50 on L40S. That model had no constant term, and **its darkness weights do not show an
+effect of darkness** (see *Darkness weights* under
+[Changes since the paper](#changes-since-the-paper)).
 
 Watchdog stall restarts on L40S: LAV 388, TCP 1, NEAT 0.
 

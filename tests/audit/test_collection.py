@@ -111,7 +111,7 @@ def lidar_attributes(sensor_types, config, **changes):
     sensors = agent._build_sensors_from_config(None, [{**spec, **changes}])
     blueprint = provider.get_world.return_value.get_blueprint_library.return_value.find.return_value
     wrapper(SimpleNamespace(sensors=lambda: sensors, sensor_interface=Mock())).setup_sensors(Mock())
-    return {name: float(value) for name, value in (c.args for c in blueprint.set_attribute.call_args_list)}
+    return {name: float(value) for name, value in (call[0] for call in blueprint.set_attribute.call_args_list)}
 
 
 # Audit #18: spawn sensors with their configured physical parameters.
