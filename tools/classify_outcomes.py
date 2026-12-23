@@ -23,6 +23,10 @@ Data sources (per run dir <agent>/weather_N/map_NN/<route>/):
   run_summary.json fallback when results.json is absent: global_steps
                    (>0 = the agent ticked; <=0/empty = never ran = infra)
 
+A job that ran more than once left one such directory per attempt: the latest at
+that path, the others under .previous_attempts/. Each of its routes is counted
+once, with the record that record_rank() prefers.
+
 Usage:
   python3 tools/classify_outcomes.py [--dataset DIR] [--json OUT]
   python3 tools/classify_outcomes.py --paths results/simulation_results.2n16g.json
@@ -35,9 +39,9 @@ import sys
 from collections import Counter, defaultdict
 
 try:
-    from .attempt_history import queue_record, stamp, written_before_queue
+    from .attempt_history import epoch, queue_record, stamp, written_before_queue
 except ImportError:  # direct script invocation
-    from attempt_history import queue_record, stamp, written_before_queue
+    from attempt_history import epoch, queue_record, stamp, written_before_queue
 
 CATEGORIES = ("valid_pass", "valid_fail", "agent_error", "infra_fail", "ran_no_metrics")
 
@@ -84,6 +88,39 @@ def is_driving_outcome(status):
     return classify_route(status) in ("valid_pass", "valid_fail")
 
 
+def record_rank(status, routes_done, records):
+    """Which record of a route to keep when several attempts have one: the highest.
+
+    A route that was driven comes before one that was not. A setup error or a
+    simulator crash says nothing about the driving, however many routes its
+    attempt went through. Otherwise the attempt that went through more routes
+    comes first, so that one attempt speaks for as many routes as possible.
+    """
+    return is_driving_outcome(status), routes_done, records
+
+
+def merge_results(attempts):
+    """One results.json dict from those of a job's attempts (newest first)."""
+    best, total, entries = {}, 0, []
+    for results in attempts:
+        cp = results.get("_checkpoint") or {}
+        records = cp.get("records") or []
+        progress = cp.get("progress") or []
+        done, expected = progress if len(progress) == 2 else (len(records), len(records))
+        total = max(total, expected)
+        entries.append((results.get("entry_status") or "").strip())
+        for record in records:
+            route = record.get("route_id"), record.get("index")
+            rank = record_rank(record.get("status"), done, len(records))
+            if route not in best or rank > best[route][0]:
+                best[route] = rank, record
+    return {
+        # "Rejected" speaks for every route of the job: only if no attempt got past it.
+        "entry_status": next((entry for entry in entries if entry != "Rejected"), "Rejected"),
+        "_checkpoint": {"progress": [len(best), total], "records": [record for _, record in best.values()]},
+    }
+
+
 def classify_results(results):
     """Classify a parsed results.json dict.
 
@@ -120,25 +157,30 @@ def classify_results(results):
             "expected": expected, "recorded": len(records)}
 
 
-def classify_run_dir(run_dir):
-    """Classify one run directory, preferring results.json, falling back to
-    run_summary.json (coarse ran-vs-infra) when the leaderboard wrote no checkpoint.
+def classify_run(attempts):
+    """Classify one job by the directories of its attempts (newest first),
+    preferring results.json, falling back to run_summary.json (coarse
+    ran-vs-infra) when the leaderboard wrote no checkpoint in any of them.
     """
-    results = _read_json(os.path.join(run_dir, "results.json"))
-    if results is not None:
-        info = classify_results(results)
+    def read_all(name):
+        contents = (_read_json(os.path.join(directory, name)) for directory in attempts)
+        return [data for data in contents if isinstance(data, dict)]
+
+    results = read_all("results.json")
+    if results:
+        info = classify_results(results[0] if len(results) == 1 else merge_results(results))
         info["source"] = "results.json"
         return info
 
     # Degraded mode: no leaderboard checkpoint. Use run_summary global_steps.
-    summary = _read_json(os.path.join(run_dir, "run_summary.json"))
+    summaries = read_all("run_summary.json")
     out = Counter()
-    if summary is None:
+    if not summaries:
         out["infra_fail"] += 1
         return {"outcomes": out, "scores": [], "entry_status": "no_output",
                 "expected": 1, "recorded": 0, "source": "none"}
-    gs = summary.get("global_steps", -1)
-    if isinstance(gs, int) and gs > 0:
+    steps = [summary.get("global_steps", -1) for summary in summaries]
+    if any(isinstance(gs, int) and gs > 0 for gs in steps):
         out["ran_no_metrics"] += 1            # agent ticked but no scored result
     else:
         out["infra_fail"] += 1                # never ticked => infra
@@ -153,12 +195,21 @@ def _agent_of(run_dir, dataset_root):
     return parts[0] if parts and parts[0] != ".." else "unknown"
 
 
-# What the latest discover_run_dirs() call left out, for the callers' reports.
+# What the latest discover_runs() call left out, for the callers' reports.
 LAST_SCAN = {"campaign_id": None, "other_campaign": 0, "first_start": None, "older": 0}
 
 
-def discover_run_dirs(dataset_root, all_campaigns=False):
-    """Bounded glob of <agent>/weather_*/map_*/<route>/ dirs holding output.
+def _written_by(manifest):
+    """Which campaign's job a manifest belongs to. Job ids restart at every `reset`."""
+    return manifest.get("campaign_id") or ("no campaign id", manifest.get("job_id"))
+
+
+def discover_runs(dataset_root, all_campaigns=False):
+    """{run directory: directories of the job's attempts, newest first}.
+
+    A bounded glob of the <agent>/weather_*/map_*/<route>/ dirs holding output
+    and of the archive. An attempt moves what it finds at its path to
+    .previous_attempts/<its attempt id>/<that path>.
 
     The dataset tree outlives a queue `reset`, so it can hold directories that
     the current campaign never wrote: an earlier campaign's runs, a smoke run.
@@ -166,10 +217,11 @@ def discover_run_dirs(dataset_root, all_campaigns=False):
     after it. When the queue has one, only directories whose manifest carries
     the same id are returned. A queue built before the id existed is judged by
     time: directories whose output was written before its first attempt on
-    record are left out (attempt_history.written_before_queue). Everything is
-    returned with `all_campaigns=True`, and when no queue is found.
+    record are left out (attempt_history.written_before_queue). With
+    `all_campaigns=True`, and when no queue is found, every run directory is
+    returned, with the attempts of the campaign that ran the job last.
     """
-    dirs, skipped, older, manifests, placed = set(), set(), set(), {}, {}
+    found, skipped, older = defaultdict(list), 0, 0
     queue_path = os.path.join(os.environ.get("STATE_DIR", os.path.join(
         os.environ.get("PROJECT_ROOT", os.getcwd()), "collection_state")), "job_queue.json")
     queue = _read_json(queue_path) or {}
@@ -180,36 +232,37 @@ def discover_run_dirs(dataset_root, all_campaigns=False):
     live = {j.get("attempt_id") for j in jobs if isinstance(j, dict) and j.get("status") == "running"}
     record = None if all_campaigns or campaign else queue_record(queue_path)
 
-    def manifest_of(run_dir):
-        if run_dir not in manifests:
-            data = _read_json(os.path.join(run_dir, "manifest.json"))
-            manifests[run_dir] = data if isinstance(data, dict) else {}
-        return manifests[run_dir]
-
-    def from_before_the_queue(run_dir):
-        if run_dir not in placed:
-            outputs = [os.path.join(run_dir, name) for name in ("results.json", "run_summary.json")]
-            checkpoint = next((path for path in outputs if os.path.exists(path)), None)
-            placed[run_dir] = written_before_queue(record, manifest_of(run_dir), checkpoint) is not None
-        return placed[run_dir]
-
-    for name in ("results.json", "run_summary.json", "manifest.json"):
-        for p in glob.glob(os.path.join(dataset_root, "*", "weather_*", "map_*", "*", name)):
-            run_dir = os.path.dirname(p)
-            if campaign and manifest_of(run_dir).get("campaign_id") != campaign:
-                skipped.add(run_dir)
+    for archived in (False, True):
+        root = os.path.join(dataset_root, ".previous_attempts", "*") if archived else dataset_root
+        for directory in glob.glob(os.path.join(root, "*", "weather_*", "map_*", "*")):
+            files = [path for path in (os.path.join(directory, name) for name in (
+                "results.json", "run_summary.json", "manifest.json")) if os.path.exists(path)]
+            if not files:
                 continue
-            if record is not None and from_before_the_queue(run_dir):
-                older.add(run_dir)
+            manifest = _read_json(os.path.join(directory, "manifest.json"))
+            manifest = manifest if isinstance(manifest, dict) else {}
+            only_manifest = files[0].endswith("manifest.json")
+            if campaign and manifest.get("campaign_id") != campaign:
+                skipped += not archived
                 continue
-            if name == "manifest.json" and live:
-                manifest = manifest_of(run_dir)
-                if manifest.get("attempt_id") and manifest["attempt_id"] in live:
-                    continue
-            dirs.add(run_dir)
-    LAST_SCAN.update(campaign_id=campaign, other_campaign=len(skipped), older=len(older),
+            if written_before_queue(record, manifest, None if only_manifest else files[0]) is not None:
+                older += not archived
+                continue
+            if only_manifest and manifest.get("attempt_id") and manifest["attempt_id"] in live:
+                continue     # just started: nothing to report yet
+            run_dir = os.path.join(dataset_root, *directory.split(os.sep)[-4:])
+            newest_first = (archived, -(epoch(manifest.get("created_at")) or 0.0))
+            found[run_dir].append((newest_first, directory, manifest))
+    LAST_SCAN.update(campaign_id=campaign, other_campaign=skipped, older=older,
                      first_start=record.first_start if record is not None else None)
-    return sorted(dirs)
+
+    runs = {}
+    for run_dir in sorted(found):
+        attempts = sorted(found[run_dir], key=lambda attempt: attempt[:2])
+        latest = next((_written_by(manifest) for _, _, manifest in attempts if manifest), None)
+        runs[run_dir] = [directory for _, directory, manifest in attempts
+                         if not manifest or _written_by(manifest) == latest]
+    return runs
 
 
 def campaign_note():
@@ -229,9 +282,9 @@ def campaign_note():
 def aggregate(dataset_root, all_campaigns=False):
     """Classify every run dir under dataset_root; return per-agent aggregates."""
     per_agent = defaultdict(lambda: {"outcomes": Counter(), "scores": [], "runs": 0})
-    for run_dir in discover_run_dirs(dataset_root, all_campaigns=all_campaigns):
+    for run_dir, attempts in discover_runs(dataset_root, all_campaigns=all_campaigns).items():
         agent = _agent_of(run_dir, dataset_root)
-        info = classify_run_dir(run_dir)
+        info = classify_run(attempts)
         per_agent[agent]["outcomes"] += info["outcomes"]
         per_agent[agent]["scores"].extend(info["scores"])
         per_agent[agent]["runs"] += 1

@@ -95,6 +95,8 @@ because of a time limit or an error, the records already written can still be ha
 `per_route_results.csv`, one row per saved route evaluation. A row can describe a completed drive,
 a driving failure, or a simulator crash. The queue records the outcome of the enclosing job
 separately; for a job that ran more than once, its rows carry the status of the latest attempt.
+Such a job still has one row per route: of the attempts that drove the route, the one that got
+through the most routes is used, and a setup error or simulator crash only where no attempt drove it.
 
 If an allocation ends while jobs are running, the next `start` puts those jobs back in the queue.
 The exception is a job whose `results.json` shows that its whole route file had already been
@@ -510,6 +512,14 @@ reproductions only; **none of them has run on a cluster yet**.
   `$STATE_DIR`.
 - **`retry`.** It skipped jobs with three or more attempts, which is what a job has used up when an
   outage fails it. It now takes every failed job unless `--max-attempts` is given.
+- **Results of jobs that ran more than once.** `classify_outcomes.py`, `verification_report.py` and
+  `paper_artifacts.py` read only the latest attempt, so routes that an earlier attempt had finished
+  counted as infrastructure failures. `harvest_results.py` did read all attempts, but an attempt in
+  which the agent could not be set up replaced the routes that others had driven. All four now count
+  each route once and by the same rule (see
+  [How route evaluations are saved](#how-route-evaluations-are-saved)). This matters most since
+  2026-12-22, when crashed and killed jobs began to be repeated automatically. The final campaign's
+  harvest is not affected: it holds no setup errors, and each job had one directory.
 
 ---
 

@@ -899,6 +899,13 @@ worker. `manage_continuous.py reclaim` (run by the coordinator at start-up) reco
 job is a later attempt: it starts the route file from the first route and replaces the job
 directory. `tools/harvest_results.py` labels each job with the status of its latest attempt.
 
+**Several attempts, one result per route (2026-12-23).** The harvest and the outcome tables
+(`classify_outcomes.py`, `verification_report.py`, `paper_artifacts.py`) read the job directory and
+the attempts archived under `.previous_attempts/`, and keep one record per route
+(`classify_outcomes.record_rank`): first a record of the route being driven (completed, or failed by
+driving) over a setup error, an agent crash or a simulator crash, then the record from the attempt
+that got through the most routes. Neither choice looks at the score.
+
 **Output from before the queue.** `reset` restarts job ids at 0 and keeps the dataset tree, so
 a job's path can hold what an earlier queue wrote. A queue now carries a campaign id that every
 manifest repeats, and the result tools match on it. A queue from before that is scoped by time

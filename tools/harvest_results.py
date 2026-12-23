@@ -106,6 +106,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
 from attempt_history import CLOCK_SLACK_SEC, epoch, queue_record, stamp, written_before_queue  # noqa: E402
+from classify_outcomes import record_rank  # noqa: E402
 from route_geometry import geometry_ids
 
 
@@ -404,10 +405,12 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
 
     Dedupe key: (agent, weather, town, route_file, route_id, route_index, repeat). When the
     same route-eval recurs across resumes/retries (same condition -> same file,
-    or a retry that overwrote the file), keep the record from the
+    or a retry that overwrote the file), keep a record of the route being driven
+    over a setup error or simulator crash, then the record from the
     FURTHEST-PROGRESSED file (largest ``_checkpoint.progress[0]``), tie-broken by
-    more records. ``repeat`` is None except for repeat-variance jobs, whose
-    repeats are distinct evals and must not collapse into one.
+    more records (classify_outcomes.record_rank). ``repeat`` is None except for
+    repeat-variance jobs, whose repeats are distinct evals and must not collapse
+    into one.
 
     Output that an earlier queue left in the dataset tree is not this queue's
     result. A queue with a campaign id is matched against each manifest's. One
@@ -436,7 +439,7 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
     # Parse each unique path once (several jobs can map to one condition/path).
     parse_cache = {}   # abs path -> (rows, progress_done, n_records, manifest) | None(corrupt/missing)
 
-    by_key = {}        # dedupe key -> {"progress": int, "nrec": int, "row": row}
+    by_key = {}        # dedupe key -> {"rank": record_rank(...), "row": row}
 
     taken, recovered = set(), set()
 
@@ -571,17 +574,12 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
 
             key = (row["agent"], str(row["weather"]), str(row["town"]),
                    row["route_file"], row["route_id"], row["route_index"], job.get("repeat"))
-            prev = by_key.get(key)
-            if prev is None:
-                by_key[key] = {"progress": progress_done, "nrec": n_rec, "row": row}
-            else:
-                # Keep the furthest-progressed file (more done routes = more
-                # authoritative); tie-break on record count.
-                better = (progress_done > prev["progress"] or
-                          (progress_done == prev["progress"] and n_rec > prev["nrec"]))
+            rank = record_rank(row["status"], progress_done, n_rec)
+            if key in by_key:
                 counters.dupes_dropped += 1
-                if better:
-                    by_key[key] = {"progress": progress_done, "nrec": n_rec, "row": row}
+                if rank <= by_key[key]["rank"]:
+                    continue
+            by_key[key] = {"rank": rank, "row": row}
 
     counters.paths_taken, counters.paths_taken_found = len(taken), len(recovered)
     older = [(before, n_rec) for before, _, n_rec in doubted.values() if before is not None]

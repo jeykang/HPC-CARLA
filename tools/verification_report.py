@@ -56,11 +56,11 @@ def collect_rows(dataset_root, all_campaigns=False):
     """One row per run dir: dims + classified outcomes + valid-route scores.
 
     Only the current campaign's directories unless all_campaigns is set (see
-    classify_outcomes.discover_run_dirs)."""
+    classify_outcomes.discover_runs)."""
     rows = []
-    for run_dir in co.discover_run_dirs(dataset_root, all_campaigns=all_campaigns):
+    for run_dir, attempts in co.discover_runs(dataset_root, all_campaigns=all_campaigns).items():
         agent, town, weather, rtype, stem = _dims_from_path(run_dir, dataset_root)
-        info = co.classify_run_dir(run_dir)
+        info = co.classify_run(attempts)
         rows.append({
             "agent": agent, "town": town, "weather": weather,
             "weather_bucket": _weather_bucket(weather),

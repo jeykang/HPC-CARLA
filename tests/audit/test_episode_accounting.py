@@ -72,6 +72,94 @@ def test_retry_prefixes_preserve_the_union_of_issued_episodes(tmp_path, monkeypa
     expect(mismatches, [], "issued episode ledger after each attempt, seed 3180796")
 
 
+def crashed(done, total):
+    """The simulator crashed during route `done`: that route has a record, but does not count as processed."""
+    data = checkpoint(done, total)
+    data["entry_status"] = "Crashed"
+    data["_checkpoint"]["records"].append(
+        {"index": done, "route_id": f"RouteScenario_{done}", "status": "Failed - Simulation crashed", "scores": {}})
+    return data
+
+
+def setup_failed(total):
+    """The agent could not be loaded, which the leaderboard finds out again for each route."""
+    data = checkpoint(total, total)
+    data["entry_status"] = "Finished with agent errors"
+    for record in data["_checkpoint"]["records"]:
+        record.update(status="Failed - Agent couldn't be set up", scores={"score_composed": 0.0})
+    return data
+
+
+def rejected(total):
+    """The agent asked for sensors that are not allowed: the run ends at the first route."""
+    data = crashed(0, total)
+    data["entry_status"] = "Rejected"
+    data["_checkpoint"]["records"][0]["status"] = "Failed - Agent's sensors were invalid"
+    return data
+
+
+# A job that crashed is repeated from its first route, and each attempt moves the
+# directory of the one before aside. The outcome tables read the latest directory
+# only: ten routes of which six had been finished came out as one valid route and
+# nine infrastructure failures. The harvest did look at every attempt, but took
+# ten failed set-ups for more progress than eight routes driven.
+@pytest.mark.parametrize("attempts,outcomes,attempts_used", [
+    ([crashed(6, 10), crashed(2, 10), crashed(1, 10)], {"valid_pass": 6, "infra_fail": 4}, 1),
+    ([crashed(6, 10), None], {"valid_pass": 6, "infra_fail": 4}, 1),
+    ([crashed(6, 10), crashed(8, 10), setup_failed(10), crashed(7, 10)], {"valid_pass": 8, "agent_error": 2}, 2),
+    ([setup_failed(10), checkpoint(10, 10)], {"valid_pass": 10}, 1),
+    ([crashed(6, 10), rejected(10)], {"valid_pass": 6, "infra_fail": 4}, 1),
+    ([rejected(10), rejected(10)], {"agent_error": 10}, 1),
+], ids=["crashes", "no checkpoint", "set-up failed once", "set-up repaired", "rejected later", "always rejected"])
+def test_every_route_counts_once_over_all_attempts(manager, tmp_path, attempts, outcomes, attempts_used):
+    from tools import classify_outcomes, verification_report
+
+    dataset = tmp_path / "dataset"
+    for result in attempts:
+        if read_jobs(manager.queue_file)[0]["status"] == "failed":
+            manager.retry_failed()
+        evaluate(manager, result, rc=0 if result == checkpoint(10, 10) else 1)
+    table, (report,) = classify_outcomes.aggregate(dataset)["tcp"], verification_report.collect_rows(dataset)
+    rows = harvest(manager, dataset)
+    expect((dict(table["outcomes"]), table["runs"]), (outcomes, 1), "outcome table and number of runs")
+    expect(dict(report["outcomes"]), outcomes, "outcomes in the verification report")
+    scores = [20 * route for route in range(outcomes.get("valid_pass", 0))]
+    expect((sorted(table["scores"]), sorted(report["scores"])), (scores, scores), "scores of the valid routes")
+    driven = [row for row in rows if classify_outcomes.is_driving_outcome(row["status"])]
+    expect(sorted(row["score_composed"] for row in driven), scores, "driven routes in the harvest")
+    expect(len({row["attempt_id"] for row in rows}), attempts_used, "attempts the harvested rows come from")
+
+
+# An attempt can die after it moved the previous directory and before it wrote a
+# manifest of its own. The routes of the attempts before it are still there.
+def test_routes_of_earlier_attempts_survive_an_attempt_without_a_manifest(manager, tmp_path):
+    from tools import classify_outcomes
+
+    dataset = tmp_path / "dataset"
+    latest = dataset / "tcp" / "weather_0" / "map_07" / "routes_town07_tiny"
+    evaluate(manager, crashed(6, 10), rc=1)
+    evaluate(manager, None, rc=1, after_save=lambda: (latest / "manifest.json").unlink())
+    evaluate(manager, crashed(1, 10), rc=1)
+    expect(dict(classify_outcomes.aggregate(dataset)["tcp"]["outcomes"]), {"valid_pass": 6, "infra_fail": 4}, "outcomes")
+
+
+# The archive also holds what an earlier campaign had left at the same path.
+@pytest.mark.parametrize("scope", ["current campaign", "all campaigns", "no queue"])
+def test_attempts_of_an_earlier_campaign_are_not_mixed_in(manager, tmp_path, scope):
+    from tools import classify_outcomes
+
+    dataset = tmp_path / "dataset"
+    evaluate(manager, checkpoint(3, 3))
+    manager.reset_queue(["tcp"], [0], [ROUTE])
+    evaluate(manager, crashed(2, 3), rc=1)
+    evaluate(manager, crashed(1, 3), rc=1)
+    if scope == "no queue":
+        manager.queue_file.unlink()
+    table = classify_outcomes.aggregate(dataset, all_campaigns=scope == "all campaigns")["tcp"]
+    expect((dict(table["outcomes"]), table["runs"]), ({"valid_pass": 2, "infra_fail": 1}, 1), "outcomes and runs")
+    expect(classify_outcomes.campaign_note(), "", "note about output left out")
+
+
 # Audit #1: a first-attempt checkpoint disappears across worker death and reclaim.
 def test_checkpoint_visibility_across_worker_death(manager, tmp_path):
     def crash():
