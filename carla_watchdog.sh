@@ -64,7 +64,9 @@ if (( collect_off )); then
 fi
 
 # Print "<SAVE_PATH><TAB><attempt id>" of the job currently running on THIS
-# node+GPU, or nothing. Path layout mirrors manage_continuous.py:
+# node+GPU, or nothing. A job whose worker died can still be listed as running
+# next to the current one, which is the one that started last. Path layout
+# mirrors manage_continuous.py:
 #   <DATASET>/<agent>/weather_<w>/map_<NN>/<route_stem>[_rep<NN>]
 _current_job() {
   python3 - "$QUEUE_FILE" "$NODE_NAME" "$GPU_ID" "$DATASET_DIR" <<'PY'
@@ -74,11 +76,9 @@ try:
     q = json.load(open(qf))
 except Exception:
     sys.exit(0)
-for j in q.get('jobs', []):
-    if j.get('status') != 'running':
-        continue
-    if str(j.get('node')) != node or str(j.get('gpu')) != str(gpu):
-        continue
+mine = [j for j in q.get('jobs', []) if j.get('status') == 'running'
+        and str(j.get('node')) == node and str(j.get('gpu')) == str(gpu)]
+for j in sorted(mine, key=lambda j: str(j.get('start_time') or ''))[-1:]:
     agent = str(j.get('agent', ''))
     route = str(j.get('route', ''))
     stem = route[:-4] if route.endswith('.xml') else route
@@ -91,7 +91,6 @@ for j in q.get('jobs', []):
         try:    path = "%s_rep%02d" % (path, int(j['repeat']))
         except Exception: pass
     print("%s\t%s" % (path, j.get('attempt_id') or ''))
-    break
 PY
 }
 

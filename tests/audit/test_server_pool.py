@@ -10,16 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from audit_support import expect
+from audit_support import expect, spawn
 
 SLEEPER = "import time; time.sleep(120)"
-
-
-def spawn(argv):
-    """A process of this test's own, in its own session (as the scheduler starts evaluators)."""
-    return subprocess.Popen(
-        argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
 
 
 def evaluator(port, spelling="split"):
@@ -408,6 +401,18 @@ def test_evaluators_are_matched_by_their_own_rpc_port(server):
         expect(matched, ["equals", "split"], "processes taken for the evaluator on port 2000")
     finally:
         reap(children.values())
+
+
+# A new run finds the server of an evaluation that is still going on. It stays up,
+# and the log says why this GPU takes no job for now.
+def test_a_server_with_an_evaluator_is_kept_and_reported(server, monkeypatch, capsys):
+    monkeypatch.setattr(server, "is_port_open", lambda *_: True)
+    monkeypatch.setattr(server, "_wedged_pid_on_port", lambda rpc: None)
+    monkeypatch.setattr(server, "ensure", lambda *_: pytest.fail("the server was started again"))
+    monkeypatch.setattr(server, "_evaluator_pids_on_port", lambda rpc: [41] if rpc == 2000 else [])
+    started = server.start_pool([0, 1], 2000, 100, 5000)
+    expect([started[gpu].get("in_use_by") for gpu in "01"], [[41], None], "evaluators reported per GPU")
+    assert "gpu0: evaluator pid(s) [41] of an earlier run" in capsys.readouterr().out
 
 
 @pytest.fixture

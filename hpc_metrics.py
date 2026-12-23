@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # hpc_metrics.py
 import fcntl
-import os, re, sys, json, time, subprocess, socket
+import os, re, sys, json, time, signal, subprocess, socket
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -75,6 +75,51 @@ def visible_gpu_device(ordinal, env=None):
     if 0 <= ordinal < len(entries):
         return entries[ordinal]
     return str(ordinal)
+
+
+def evaluators_on_port(rpc):
+    """{pid: argv} of the leaderboard evaluators on this node that use this RPC port.
+
+    Matched on argv: a token naming leaderboard_evaluator plus `--port <rpc>`
+    as separate tokens (or `--port=<rpc>`). The shell wrappers around the
+    evaluator carry the whole command as ONE token, so only the evaluator
+    process itself matches.
+    """
+    want = str(rpc)
+    found = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return found
+    for name in names:
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                argv = [os.fsdecode(arg) for arg in f.read().split(b"\0")]
+        except OSError:
+            continue
+        if not any("leaderboard_evaluator" in arg for arg in argv):
+            continue
+        for i, arg in enumerate(argv):
+            if arg == "--port=" + want or (arg == "--port" and argv[i + 1:i + 2] == [want]):
+                found[int(name)] = argv
+                break
+    return found
+
+
+def kill_evaluators(pids):
+    """SIGKILL each evaluator's process group (the scheduler starts every
+    evaluator in a session of its own), never the caller's own group."""
+    for pid in pids:
+        try:
+            group = os.getpgid(pid)
+            if group != os.getpgrp():
+                os.killpg(group, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
 
 
 def find_gpucomp():

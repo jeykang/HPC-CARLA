@@ -27,12 +27,13 @@ class Watched:
         fake.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> {self.kills}\n')
         fake.chmod(0o755)
 
-    def attempt(self, attempt_id):
+    def attempt(self, attempt_id, *others):
         """The scheduler reserved the job for a (new) attempt on this GPU."""
         job = {"id": 3, "status": "running", "node": NODE, "gpu": 0, "agent": "tcp", "weather": 0,
-               "town": "07", "route": "routes_town07_tiny.xml", "attempt_id": attempt_id}
+               "town": "07", "route": "routes_town07_tiny.xml", "attempt_id": attempt_id,
+               "start_time": "2026-12-22T10:00:00.5Z"}
         scratch = self.state / "job_queue.json.new"
-        scratch.write_text(json.dumps({"jobs": [job]}))
+        scratch.write_text(json.dumps({"jobs": [dict(job, **other) for other in others] + [job]}))
         os.replace(scratch, self.state / "job_queue.json")
 
     def write_frames(self, count):
@@ -137,3 +138,15 @@ def test_progress_resets_the_clock(watched):
         time.sleep(0.25)
     watched.stop()
     expect(watched.kills.exists(), False, "kill issued while frames kept arriving")
+
+
+# A job whose worker died can still be marked as running on this GPU. It was the
+# first one in the queue, so its directory was watched, which does not change any
+# more, and the job that really ran was killed.
+def test_the_job_that_started_last_is_the_one_watched(watched):
+    watched.attempt("current", {"id": 2, "weather": 14, "attempt_id": "left over", "start_time": "2026-12-22T09:00:00Z"})
+    watched.start()
+    for _ in range(12):
+        watched.write_frames(1)
+        time.sleep(0.25)
+    expect(watched.kills.exists(), False, "kill issued against a run that was writing frames")

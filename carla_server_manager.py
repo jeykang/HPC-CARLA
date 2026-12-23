@@ -12,7 +12,7 @@ Commands:
 """
 
 import fcntl
-from hpc_metrics import append_event, find_gpucomp, iso_now, visible_gpu_device
+from hpc_metrics import append_event, evaluators_on_port, find_gpucomp, iso_now, kill_evaluators, visible_gpu_device
 import os, sys, json, time, socket, signal, subprocess, argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -443,6 +443,14 @@ def start_pool(gpus: List[int], base: int, spacing: int, tm_off: int) -> Dict[st
         if is_port_open("127.0.0.1", rpc) and _wedged_pid_on_port(rpc) is None:
             _clear_park(gid)
             started[str(gid)] = {"rpc_port": rpc, "tm_port": tm, "pid": None, "already_running": True}
+            clients = _evaluator_pids_on_port(rpc)
+            if clients:
+                # Left by an earlier run (a plain `stop` lets running evaluations
+                # finish). The server stays theirs; the scheduler starts no job on
+                # it until they have ended (manage_continuous.py: _server_in_use).
+                started[str(gid)]["in_use_by"] = clients
+                print(f"[server_manager] gpu{gid}: evaluator pid(s) {clients} of an earlier run still "
+                      f"drive on rpc {rpc}; new jobs on this GPU wait for them", flush=True)
         else:
             rc = ensure(gid, base, spacing, tm_off)
             rec = _read_state().get("servers", {}).get(str(gid), {})
@@ -450,49 +458,8 @@ def start_pool(gpus: List[int], base: int, spacing: int, tm_off: int) -> Dict[st
     return started
 
 def _evaluator_pids_on_port(rpc: int) -> List[int]:
-    """PIDs of leaderboard evaluators that were started against this RPC port.
-
-    Matched on argv: a token naming leaderboard_evaluator plus `--port <rpc>`
-    as separate tokens (or `--port=<rpc>`). The shell wrappers around the
-    evaluator carry the whole command as ONE token, so only the evaluator
-    process itself matches.
-    """
-    want = str(rpc).encode()
-    me = os.getpid()
-    pids = []
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return pids
-    for name in names:
-        if not name.isdigit() or int(name) == me:
-            continue
-        try:
-            with open(f"/proc/{name}/cmdline", "rb") as f:
-                argv = f.read().split(b"\0")
-        except OSError:
-            continue
-        if not any(b"leaderboard_evaluator" in arg for arg in argv):
-            continue
-        for i, arg in enumerate(argv):
-            if arg == b"--port=" + want or (arg == b"--port" and argv[i + 1:i + 2] == [want]):
-                pids.append(int(name))
-                break
-    return pids
-
-
-def _kill_evaluators(pids: List[int]) -> None:
-    """SIGKILL each evaluator's process group (the scheduler starts every
-    evaluator in a session of its own), never the caller's own group."""
-    for pid in pids:
-        try:
-            group = os.getpgid(pid)
-            if group != os.getpgrp():
-                os.killpg(group, signal.SIGKILL)
-            else:
-                os.kill(pid, signal.SIGKILL)
-        except Exception:
-            pass
+    """PIDs of leaderboard evaluators that were started against this RPC port."""
+    return list(evaluators_on_port(rpc))
 
 
 def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> None:
@@ -512,7 +479,7 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> None:
             clients = _evaluator_pids_on_port(rpc) if (idle_only or kill_clients) else []
             if clients and kill_clients:
                 print(f"[server_manager] gpu{gpu}: ending evaluator pid(s) {clients} on rpc {rpc}", flush=True)
-                _kill_evaluators(clients)
+                kill_evaluators(clients)
                 clients = []
             if clients:
                 print(f"[server_manager] gpu{gpu}: evaluator pid(s) {clients} still running on rpc {rpc}; "

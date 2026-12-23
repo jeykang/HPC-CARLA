@@ -11,14 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from audit_support import ROUTE, expect, read_jobs
+from audit_support import ROOT, ROUTE, expect, read_jobs, spawn
 
 SLEEPER = "import time; time.sleep(120)"
-
-
-def spawn(argv):
-    """A process of this test's own, leader of its own session."""
-    return subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def reap(*children):
@@ -369,9 +364,26 @@ def test_failure_handling_knobs_reach_the_compute_nodes(cli, monkeypatch):
     knobs = {"JOB_MAX_LAUNCH_FAILURES": "5", "LAUNCH_FAIL_SEC": "30", "RESTART_SERVER_ON_SIM_FAILURE": "0",
              "FAST_FAIL_LIMIT": "4", "FAST_FAIL_SEC": "90", "FAST_FAIL_BACKOFF_SEC": "10",
              "FAST_FAIL_BACKOFF_MAX_SEC": "100", "FAST_FAIL_MAX_BACKOFFS": "3", "CARLA_HOME_MODE": "bind",
-             "COORDINATOR_POLL_SEC": "5"}
+             "COORDINATOR_POLL_SEC": "5", "AGENT_REST_SEC": "60"}
     for name, value in knobs.items():
         monkeypatch.setenv(name, value)
     script = cli.generate_slurm_script(SLURMConfig()).read_text()
     missing = [name for name, value in knobs.items() if f"export {name}={value}\n" not in script]
     expect(missing, [], "knobs not carried into the generated job script")
+
+
+# `retry` used to pass a limit of three attempts of its own accord, which is what
+# a job has used up when an outage fails it.
+@pytest.mark.parametrize("arguments,expected", [([], ["pending"] * 2), (["--max-attempts", "3"], ["pending", "failed"])])
+def test_retry_resets_every_failed_job_unless_limited(tmp_path, arguments, expected):
+    from manage_continuous import ContinuousManager
+
+    manager = ContinuousManager(tmp_path / "state")
+    assert manager.reset_queue(["tcp"], [0, 1], [ROUTE]) == 2
+    jobs = read_jobs(manager.queue_file)
+    for job, attempts in zip(jobs, (1, 3)):
+        job.update(status="failed", attempts=attempts)
+    for script in ("continuous_cli.py", "manage_continuous.py"):
+        manager.queue_file.write_text(json.dumps({"jobs": jobs}))
+        subprocess.run([sys.executable, str(ROOT / script), "retry", *arguments], check=True, capture_output=True)
+        expect([job["status"] for job in read_jobs(manager.queue_file)], expected, f"queue after {script} retry")

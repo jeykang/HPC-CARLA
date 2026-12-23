@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from audit_support import checkpoint, evaluate, expect, read_jobs
+from audit_support import checkpoint, evaluate, expect, fork_and_join, read_jobs
 
 FULL = OSError(errno.ENOSPC, "No space left on device")
 
@@ -93,6 +93,27 @@ def test_storage_failure_is_not_retried_by_itself(manager, monkeypatch):
         ("failed", "storage"),
         "job that crashed out with failed writes on record",
     )
+
+
+# A plain local `stop` ends the workers and lets running evaluations finish. The
+# next start settles their jobs from the files, and took one whose sensor writes
+# had failed for completed.
+@pytest.mark.parametrize("where", [{"durable": True}, {"durable": False, "local": True}], ids=["beside-data", "on-node"])
+def test_job_that_outlived_its_worker_keeps_its_storage_failure(manager, where):
+    drive = completes_with_note({"errors": 7}, **where)
+
+    def worker():
+        evaluate(manager, lambda path: drive(path) or None, after_save=lambda: os._exit(75))
+
+    fork_and_join(worker, expected_exit=75)
+    expect(manager.reclaim_stale(0), (0, 0), "jobs reclaimed as completed and as pending")
+    (job,) = read_jobs(manager.queue_file)
+    expect(
+        (job["status"], job.get("failure_kind"), job.get("storage_errors"), job["route_statuses"]),
+        ("failed", "storage", 7, ["Completed"]),
+        "job settled by the next start",
+    )
+    expect([row["failure_kind"] for row in read_jobs(manager.completed_file)], ["storage"], "attempt history")
 
 
 # A note left on the node by an attempt whose scheduler process died must not

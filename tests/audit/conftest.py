@@ -25,6 +25,11 @@ def isolated_campaign(monkeypatch, tmp_path):
         "SLURMD_NODENAME": "node-A",
     }.items():
         monkeypatch.setenv(key, str(value))
+    # The scheduler looks for evaluators on its CARLA port, 2000 by default. Tests
+    # must not see one that really runs there; test_busy_server.py uses its own port.
+    import manage_continuous
+
+    monkeypatch.setattr(manage_continuous, "evaluators_on_port", lambda port: {})
 
 
 @pytest.fixture

@@ -23,7 +23,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Tuple
 
-from hpc_metrics import append_event, find_gpucomp, visible_gpu_device
+from hpc_metrics import append_event, evaluators_on_port, find_gpucomp, kill_evaluators, visible_gpu_device
 from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
 
@@ -709,14 +709,28 @@ class ContinuousManager:
                                f"({exc}). Nothing was changed.")
         return target
     
-    def reclaim_stale(self, stale_hours: float = 6.0):
+    def _output_dir(self, job) -> str:
+        """The dataset directory that a queue row's attempts write to."""
+        def _label(prefix, value, fmt="%d"):
+            try: return prefix + fmt % int(value)
+            except (TypeError, ValueError): return prefix + str(value or 'unknown')
+
+        path = os.path.join(os.environ.get('DATASET_DIR', str(self.project_root / 'dataset')), job['agent'],
+                            _label('weather_', job.get('weather', 0)), _label('map_', job.get('town', ''), "%02d"),
+                            Path(job['route']).stem)
+        if job.get('repeat') is not None:  # same suffix run_next_job applies
+            path = '%s_rep%02d' % (path, int(job['repeat']))
+        return path
+
+    def reclaim_stale(self, stale_hours: float = 6.0, gpu: Optional[int] = None):
         """Recover jobs stuck in 'running' state whose workers are no longer alive.
 
         A job is considered stale once it has been 'running' for longer than
         `stale_hours`. For each stale job:
           - If its results.json shows the leaderboard evaluated the whole route
-            file, the evaluation finished but _finish() never recorded it: mark
-            the job completed and add an entry to completed_jobs.json.
+            file, the evaluation finished but _finish() never recorded it: settle
+            the job as _finish() would have (completed, or failed if the agent
+            failed or sensor data was lost) and add an entry to completed_jobs.json.
           - Otherwise reset it to pending so it is retried. (The retry starts the
             route file from its first route again and, being a later attempt,
             archives the previous output before starting a fresh job directory.)
@@ -724,21 +738,13 @@ class ContinuousManager:
         run_summary.json is deliberately not the completion signal: the agent
         writes it at the end of every route (and only when data collection is
         on), so it exists as soon as a single route has finished.
+
+        With `gpu`, only jobs of that GPU on this node are considered.
         """
-        def _label_weather(idx):
-            try: return f"weather_{int(idx)}"
-            except: return f"weather_{idx}"
-
-        def _label_map(tn):
-            try: return f"map_{int(tn):02d}"
-            except: return f"map_{tn or 'unknown'}"
-
         def _reclaim():
             with open(self.queue_file, 'r') as f:
                 q = json.load(f)
 
-            dataset_dir = os.environ.get('DATASET_DIR',
-                str(self.project_root / 'dataset'))
             now = datetime.utcnow()
             terminal = []
             # A pre-journal worker may already have published its final queue row.
@@ -752,6 +758,8 @@ class ContinuousManager:
             for job in q['jobs']:
                 if job.get('status') != 'running':
                     continue
+                if gpu is not None and (job.get('node'), job.get('gpu')) != (self.node_name, gpu):
+                    continue
                 if self._attempt_is_live(job):
                     continue
                 start = job.get('start_time')
@@ -763,18 +771,21 @@ class ContinuousManager:
                     except Exception:
                         pass  # unparseable timestamp — treat as stale
 
-                route_stem  = Path(job['route']).stem
-                weather_lbl = _label_weather(job.get('weather', 0))
-                map_lbl     = _label_map(job.get('town', ''))
-                save_path   = os.path.join(dataset_dir, job['agent'], weather_lbl, map_lbl, route_stem)
-                if job.get('repeat') is not None:  # same suffix run_next_job applies
-                    save_path = '%s_rep%02d' % (save_path, int(job['repeat']))
-
+                save_path = self._output_dir(job)
                 whole_file_done, cp = _attempt_checkpoint(save_path, job)
                 changed.append(job)
                 if whole_file_done:
-                    # The evaluation finished — mark completed and archive it.
-                    job['status']   = 'failed' if _policy_error(cp) else 'completed'
+                    # The evaluation finished — settle and archive it. (The note
+                    # of failed sensor writes has a copy beside the data and one
+                    # on the node that ran the job; from another node only the
+                    # first can be read.)
+                    storage_errors = _collect_storage_errors(save_path)
+                    kind = 'storage' if storage_errors else 'agent' if _policy_error(cp) else None
+                    job['status']   = 'failed' if kind else 'completed'
+                    if kind:
+                        job['failure_kind'] = kind
+                    if storage_errors:
+                        job['storage_errors'] = storage_errors
                     job['end_time'] = job.get('end_time') or now.isoformat() + 'Z'
                     try:
                         with open(Path(save_path) / 'run_summary.json') as sf:
@@ -803,24 +814,38 @@ class ContinuousManager:
                 _atomic_write_json(self.queue_file, q)
 
             reclaimed_complete = sum(j["status"] == "completed" for j in terminal)
-            print(f"Reclaimed {reclaimed_complete} completed + {reclaimed_pending} pending (was stale-running)")
+            reclaimed_failed = sum(j["status"] == "failed" for j in changed)
+            print(f"Reclaimed {reclaimed_complete} completed + {reclaimed_pending} pending"
+                  + (f" + {reclaimed_failed} failed" if reclaimed_failed else "") + " (was stale-running)")
             return reclaimed_complete, reclaimed_pending
 
         return self._with_lock(_reclaim)
 
-    def retry_failed(self, max_attempts: int = 3):
-        """Reset failed jobs for retry"""
+    def retry_failed(self, max_attempts: Optional[int] = None):
+        """Reset failed jobs for retry: all of them, or those below `max_attempts`.
+
+        There is no limit by default. Failures of the infrastructure are repeated
+        automatically until JOB_MAX_ATTEMPTS is used up, so the jobs an outage hit
+        are the ones with many attempts.
+        """
         def _retry():
             with open(self.queue_file, 'r') as f:
                 queue_data = json.load(f)
-            retry_count = 0
+            retry_count = skipped = 0
             for job in queue_data['jobs']:
-                if job['status'] == 'failed' and job['attempts'] < max_attempts:
-                    job['status'] = 'pending'
-                    job.pop('launch_failures', None)   # an operator retry starts a fresh launch budget
-                    retry_count += 1
+                if job['status'] != 'failed':
+                    continue
+                if max_attempts is not None and job['attempts'] >= max_attempts:
+                    skipped += 1
+                    continue
+                job['status'] = 'pending'
+                job.pop('launch_failures', None)   # an operator retry starts a fresh launch budget
+                retry_count += 1
             _atomic_write_json(self.queue_file, queue_data)
             print(f"Reset {retry_count} failed jobs for retry")
+            if skipped:
+                print(f"Left {skipped} failed jobs as they are: they have had {max_attempts} or more "
+                      f"attempts (--max-attempts)")
             return retry_count
         return self._with_lock(_retry)
     
@@ -1176,7 +1201,8 @@ class ContinuousManager:
         """
         Pop the next pending job from the queue and execute it via the CARLA leaderboard evaluator.
         Returns process return code (0 on success), 2 if no pending jobs, 3 if
-        the CARLA server is unreachable, 4 if the scheduler is halted.
+        the CARLA server is unreachable or an earlier evaluation still uses it,
+        4 if the scheduler is halted.
         """
         # A lock acquisition found two holders at once (see _with_lock): the
         # queue cannot be trusted to have a single writer. Take no job.
@@ -1189,7 +1215,62 @@ class ContinuousManager:
         with ExitStack() as leases:
             return self._run_with_lease(leases, host, port, tm_port)
 
+    def _server_in_use(self, host, port, tm_port) -> bool:
+        """Whether an evaluation started earlier still drives on this GPU's CARLA server.
+
+        An evaluation outlives its worker: a plain `stop` lets the running ones
+        finish, and a worker can die on its own. The server then answers like an
+        idle one, but a second evaluator would load its own map into the running
+        simulation and tick it too, which spoils both drives.
+
+        Nobody enforces JOB_TIMEOUT_SEC on such an evaluation any more, so that
+        happens here. Once it has ended its job is settled.
+        """
+        gpu = self._derive_gpu_id(port)
+        # The worker that started it would have ended it within 90 s of the limit.
+        limit = int(os.environ.get('JOB_TIMEOUT_SEC', '3600')) + 120
+
+        def _rows():
+            return [j for j in self._read_queue()['jobs'] if j.get('status') == 'running'
+                    and (j.get('node'), j.get('gpu')) == (self.node_name, gpu)]
+
+        def _late(j):
+            age = _seconds_since(j.get('start_time'))
+            return age is None or age > limit
+
+        local = str(host) in ('127.0.0.1', 'localhost', '::1')
+        evaluators = evaluators_on_port(port) if local else {}
+        rows = _rows()
+        if rows and not evaluators:
+            self.reclaim_stale(0, gpu=gpu)
+            # What is left holds its job's lock. That is reason enough to wait, but
+            # not for ever: a lock can outlive its evaluation (a failed node).
+            rows = [j for j in _rows() if not _late(j)]
+        if not rows and not evaluators:
+            return False
+
+        jobs = ', '.join(f"job {j['id']}" for j in rows) or 'none of this queue\'s jobs'
+        print(f"[run] an earlier evaluation still drives on the CARLA server at port {port} ({jobs}, "
+              f"evaluator pid(s) {sorted(evaluators) or 'not visible'}); no job is started on it until it ends")
+        for j in filter(_late, rows):
+            checkpoint = os.path.join(self._output_dir(j), 'results.json')
+            late = [pid for pid, argv in evaluators.items() if checkpoint in argv]
+            if late:
+                print(f"[run] job {j['id']} has run beyond JOB_TIMEOUT_SEC (since {j.get('start_time')}) and "
+                      f"its worker is gone; ending evaluator pid(s) {sorted(late)}", file=sys.stderr)
+                kill_evaluators(late)
+        self._write_health(gpu_id=gpu, status="busy",
+                           message=f"waiting for an earlier evaluation on port {port} to end ({jobs})",
+                           rpc_port=int(port), tm_port=int(tm_port),
+                           current_job=rows[0]['id'] if rows else None)
+        return True
+
     def _run_with_lease(self, leases, host, port, tm_port):
+
+        if self._server_in_use(host, port, tm_port):
+            # Not a dead server: no restart is requested, and no job is taken.
+            time.sleep(float(os.environ.get('DEAD_SERVER_BACKOFF_SEC', '20')))
+            return 3
 
         _runtime_estimates = []   # loaded once; see _estimate_sec
 
@@ -1257,10 +1338,15 @@ class ContinuousManager:
                 return missing
             route_scores.update((name, recovered_scores[name]) for name in missing)
 
+            resting = _resting_agents(q['jobs'])
+
             def _sort_key(j):
                 c = _cov.get((j.get('agent', ''), _illum_bin(j)), 0)
                 under = _quota > 0 and c < _quota
                 return (
+                    # an agent that could not drive its last job waits while the
+                    # others have work, whatever its own jobs' priority
+                    j.get('agent') in resting,
                     # fewest attempts first (fair retries). A launch that never
                     # started does not spend an attempt, but it does send the job
                     # to the back so the same worker is not handed it straight away.
@@ -1348,6 +1434,8 @@ class ContinuousManager:
                         j['end_time'] = datetime.utcnow().isoformat() + 'Z'
                         j['duration'] = 0
                         j['exit_code'] = 1
+                        if not (agent_cfg.exists() and agent_code.exists()):
+                            j['failure_kind'] = 'agent'
                         self._commit_terminal(q, [j], [j])
                         break
                 lease.close()
@@ -1714,6 +1802,8 @@ class ContinuousManager:
                     j['status'] = 'pending'
                     j['attempts'] = max(0, int(j.get('attempts', 1)) - 1)
                     j['start_time'] = None
+                    j['end_time'] = now
+                    j['failure_kind'] = kind
                     _atomic_write_json(self.queue_file, q)
                     _release(f"job {job['id']} failed to launch (rc={rc}); requeued")
                     return
@@ -1777,6 +1867,50 @@ def _launch_fail_sec() -> float:
         return float(os.environ.get('LAUNCH_FAIL_SEC', '120'))
     except ValueError:
         return 120.0
+
+
+def _agent_rest_sec() -> float:
+    try:
+        return float(os.environ.get('AGENT_REST_SEC', '600'))
+    except ValueError:
+        return 600.0
+
+
+def _seconds_since(stamp) -> Optional[float]:
+    """Seconds since a UTC time stamp of the queue; None when it cannot be read."""
+    try:
+        return (datetime.utcnow() - datetime.fromisoformat(stamp.rstrip('Z'))).total_seconds()
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _could_not_drive(job) -> bool:
+    """The job's last attempt failed at launch or in the agent, and drove no route."""
+    not_driven = _SETUP_FAILURES + ("Failed - Agent crashed",)
+    return (job.get('failure_kind') in ('launch', 'agent')
+            and all(status in not_driven for status in job.get('route_statuses') or ()))
+
+
+def _resting_agents(jobs) -> set:
+    """Agents that could not drive the job they ended last, less than AGENT_REST_SEC ago.
+
+    Their next job waits while other agents have any. An agent that cannot be set
+    up fails within seconds, and a worker stops after several such failures in a
+    row (see the back-off in persistent_carla_worker.sh). Given its jobs one after
+    the other, every worker would stop and leave the other agents' jobs pending.
+    After the rest the agent is tried again, so a repaired one comes back by itself.
+    """
+    last = {}
+    for job in jobs:
+        ended = job.get('end_time')
+        if ended and ended > (last.get(job.get('agent')) or {}).get('end_time', ''):
+            last[job.get('agent')] = job
+    resting = set()
+    for agent, job in last.items():
+        age = _seconds_since(job['end_time'])
+        if age is not None and abs(age) < _agent_rest_sec() and _could_not_drive(job):
+            resting.add(agent)
+    return resting
 
 
 def _never_drove(checkpoint) -> bool:
@@ -2134,7 +2268,8 @@ def main():
                               help='Cap total jobs, interleaved across agents')
     
     retry_parser = subparsers.add_parser('retry', help='Retry failed jobs')
-    retry_parser.add_argument('--max-attempts', type=int, default=3, help='Maximum attempts')
+    retry_parser.add_argument('--max-attempts', type=int, default=None,
+                              help='Only jobs with fewer attempts than this (default: every failed job)')
     
     add_parser = subparsers.add_parser('add', help='Add new jobs')
     add_parser.add_argument('agent', help='Agent name')

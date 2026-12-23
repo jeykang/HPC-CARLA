@@ -2,9 +2,11 @@
 spend an attempt, which are retried, and when the CARLA server is replaced."""
 
 import json
+import os
+from datetime import datetime, timedelta
 
 import pytest
-from audit_support import ROUTE, checkpoint, evaluate, expect, read_jobs
+from audit_support import ROUTE, checkpoint, evaluate, expect, fork_and_join, read_jobs, write_jobs
 
 SIM_CRASH = "Failed - Simulation crashed"
 AGENT_CRASH = "Failed - Agent crashed"
@@ -248,3 +250,145 @@ def test_a_retry_starts_without_the_last_failure(manager, slow):
         ("completed", 2, None),
         "job that completed on its second attempt",
     )
+
+
+# An evaluation that finished after its worker had gone is settled from its files.
+def test_agent_failure_settled_by_reclaim_is_named(manager):
+    crashed = routes(["Completed", AGENT_CRASH], entry_status="Finished with agent errors")
+    fork_and_join(lambda: evaluate(manager, crashed, after_save=lambda: os._exit(75)), expected_exit=75)
+    manager.reclaim_stale(0)
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job.get("failure_kind")), ("failed", "agent"), "job settled by reclaim")
+
+
+# ------------------------------------------------- an agent that cannot drive
+
+
+class Campaign:
+    """Two agents on the same conditions; `broken` never drives a route."""
+
+    def __init__(self, tmp_path, broken="cilrs", weather=range(12), how=None):
+        from manage_continuous import ContinuousManager
+
+        self.manager, self.broken = ContinuousManager(tmp_path / "state"), broken
+        self.how = how or (routes([NO_SETUP], entry_status="Finished with agent errors"), 1)
+        assert self.manager.reset_queue([broken, "tcp"], list(weather), [ROUTE]) == 2 * len(weather)
+
+    def turn(self):
+        """The agent whose job the next free worker is given, after running it."""
+        from leaderboard.utils.checkpoint_tools import save_dict
+
+        seen = []
+
+        def drive(path):
+            seen.append(path.split("/dataset/")[1].split("/")[0])
+            result, rc = self.how if seen[0] == self.broken else (checkpoint(1, 1), 0)
+            if result is not None:
+                save_dict(path, result)
+            return rc
+
+        evaluate(self.manager, drive)
+        return seen[0]
+
+    def let_time_pass(self, seconds):
+        jobs = read_jobs(self.manager.queue_file)
+        for job in jobs:
+            if job.get("end_time"):
+                ended = datetime.fromisoformat(job["end_time"].rstrip("Z")) - timedelta(seconds=seconds)
+                job["end_time"] = ended.isoformat() + "Z"
+        write_jobs(self.manager.queue_file, jobs)
+
+
+# An agent without running or completed jobs is below its illumination quota, so
+# its next job always came first. When its jobs fail within seconds, every worker
+# gets several of them in a row and stops (FAST_FAIL_LIMIT), and the run ends with
+# the other agents' jobs still pending.
+@pytest.mark.parametrize("how", [
+    (routes([NO_SETUP], entry_status="Finished with agent errors"), 1),
+    (routes([AGENT_CRASH], entry_status="Finished with agent errors"), 1),
+    (None, 1),
+], ids=["setup-fails", "crashes-in-the-first-tick", "evaluator-exits"])
+def test_a_broken_agent_does_not_get_every_turn(tmp_path, how):
+    campaign = Campaign(tmp_path, how=how)
+    turns = [campaign.turn() for _ in range(13)]
+    expect(turns, ["cilrs"] + ["tcp"] * 12, "agents in the order their jobs were started")
+    expect(campaign.turn(), "cilrs", "agent started when only its jobs are left")
+
+
+def test_an_agent_without_its_config_file_does_not_get_every_turn(tmp_path):
+    campaign = Campaign(tmp_path, broken="absent_agent", weather=range(4))
+    evaluate(campaign.manager, None)                  # ends before an evaluator is launched
+    (failed,) = [job for job in read_jobs(campaign.manager.queue_file) if job["status"] == "failed"]
+    expect((failed["agent"], failed.get("failure_kind")), ("absent_agent", "agent"), "job without a config file")
+    expect([campaign.turn() for _ in range(4)], ["tcp"] * 4, "agents of the next jobs")
+
+
+# Retries wait behind untried jobs. Those of a healthy agent must not wait behind
+# hundreds of untried jobs that cannot run.
+def test_retries_of_other_agents_go_before_a_broken_agent(tmp_path):
+    campaign = Campaign(tmp_path, weather=range(3))
+    campaign.turn()
+    jobs = read_jobs(campaign.manager.queue_file)
+    for job in jobs:
+        if job["agent"] == "tcp":
+            job["attempts"] = 2
+    write_jobs(campaign.manager.queue_file, jobs)
+    expect([campaign.turn() for _ in range(3)], ["tcp"] * 3, "agents of the next jobs")
+
+
+def test_a_broken_agent_is_tried_again_after_a_while(tmp_path):
+    campaign = Campaign(tmp_path)
+    expect([campaign.turn() for _ in range(2)], ["cilrs", "tcp"], "first jobs")
+    campaign.let_time_pass(601)
+    expect([campaign.turn() for _ in range(2)], ["cilrs", "tcp"], "jobs ten minutes later")
+    campaign.let_time_pass(601)
+    campaign.how = (checkpoint(1, 1), 0)              # repaired
+    turns = [campaign.turn() for _ in range(6)]
+    assert turns.count("cilrs") >= 3, f"turns of the repaired agent: {turns}"
+
+
+def test_the_rest_can_be_switched_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_REST_SEC", "0")
+    campaign = Campaign(tmp_path)
+    turns = [campaign.turn() for _ in range(6)]
+    assert turns.count("cilrs") >= 3, f"turns with AGENT_REST_SEC=0: {turns}"
+
+
+# A crash after other routes were driven, or a failure of the simulator, says
+# nothing about whether the agent can drive.
+@pytest.mark.parametrize("statuses,rc", [(["Completed", AGENT_CRASH], 1), ([SIM_CRASH], 255)])
+def test_other_failures_do_not_hold_an_agent_back(tmp_path, slow, statuses, rc):
+    campaign = Campaign(tmp_path, how=(routes(statuses), rc))
+    turns = [campaign.turn() for _ in range(4)]
+    assert turns.count("cilrs") >= 2, f"turns of the agent: {turns}"
+
+
+# When every agent fails (no container, no weights at all) the order is the usual one.
+def test_all_agents_resting_changes_nothing(tmp_path):
+    campaign = Campaign(tmp_path)
+    jobs = read_jobs(campaign.manager.queue_file)
+    now = datetime.utcnow().isoformat() + "Z"
+    for agent in ("cilrs", "tcp"):
+        job = next(job for job in jobs if job["agent"] == agent)
+        job.update(status="failed", failure_kind="agent", end_time=now, attempts=1)
+    write_jobs(campaign.manager.queue_file, jobs)
+    expect(sorted(campaign.turn() for _ in range(2)), ["cilrs", "tcp"], "agents of the next two jobs")
+
+
+# ---------------------------------------------------------- operator retries
+
+
+# Failures of the infrastructure are repeated until the attempts are used up, so
+# after an outage the jobs to repeat are the ones with many attempts. `retry` left
+# exactly those alone, without saying so.
+def test_retry_takes_jobs_that_used_up_their_attempts(manager, slow, capsys):
+    for _ in range(3):
+        evaluate(manager, routes([SIM_CRASH]), rc=255)
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job["attempts"]), ("failed", 3), "job after the outage")
+    expect(manager.retry_failed(max_attempts=3), 0, "jobs reset with an explicit limit")
+    assert "Left 1 failed jobs as they are" in capsys.readouterr().out
+    expect(manager.retry_failed(), 1, "jobs reset without a limit")
+    assert evaluate(manager, checkpoint(1, 1)) == 0
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job["attempts"]), ("completed", 4), "job after the repair")

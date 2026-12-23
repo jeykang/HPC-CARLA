@@ -928,9 +928,12 @@ aside.
 `_reserve_next` sorts pending jobs by this key (ascending) and the worker takes the first:
 
 ```
-(attempts, coverage_deficit, coverage_count, −difficulty_score, route, weather, agent, −estimated_runtime_s)
+(agent_resting, attempts, coverage_deficit, coverage_count, −difficulty_score, route, weather, agent, −estimated_runtime_s)
 ```
 
+0. **Broken agents last** (added 2026-12-23; not in the final campaign) — `1` for `AGENT_REST_SEC`
+   (default 600) after a job that the agent could not drive: it was handed back, or the agent failed
+   without finishing a route. See *Failure handling* in §9.
 1. **Fewest attempts first** — retries deprioritised relative to fresh jobs.
 2. **Illumination coverage first** — `0` while the job's `(agent, illumination-bin)` is below
    `COVERAGE_QUOTA` running or completed jobs, else `1` (see *Illumination-stratified coverage* below).
@@ -1521,6 +1524,19 @@ back-off and stops after `FAST_FAIL_MAX_BACKOFFS` pauses (defaults in `README.md
 one broken worker took a job every few seconds and marked the queue failed while the other workers
 were still on their first jobs. When no worker is left on any node of an allocation and jobs are
 pending, the coordinator ends the run instead of idling to the time limit.
+
+**Agent that cannot drive (2026-12-23).** The rule above let one broken agent end a run. Its jobs fail
+within seconds and do not count towards its coverage quota, so its next job always came first and
+every worker met its limit. In a simulation with the scheduler's own code (five agents, one that
+cannot be set up, eight workers), all workers had stopped after 83 of its jobs, with 13 other jobs
+completed and 2,822 pending. An agent that could not drive its last job now waits `AGENT_REST_SEC`
+while other agents have jobs.
+
+**Evaluation that outlives its worker (2026-12-23).** `stop` leaves running evaluations of a local run
+to finish. A new run used to start its jobs on the same servers at once, because the servers' ports
+answered, and two evaluators then loaded maps into one simulation and ticked it. The scheduler now
+takes no job for a GPU while an evaluator uses its port, ends that evaluator at `JOB_TIMEOUT_SEC`
+(its own worker is gone), and settles its job before it starts the next.
 
 **Storage failures.** An I/O error while writing sensor data no longer propagates out of the
 agent's `run_step` (where the leaderboard recorded it as `Agent crashed`). The agent counts it,

@@ -341,7 +341,7 @@ class ContinuousCLI:
             # server restart after a simulator failure, per-GPU HOME mode.
             'JOB_MAX_LAUNCH_FAILURES', 'LAUNCH_FAIL_SEC', 'RESTART_SERVER_ON_SIM_FAILURE',
             'FAST_FAIL_LIMIT', 'FAST_FAIL_SEC', 'FAST_FAIL_BACKOFF_SEC', 'FAST_FAIL_BACKOFF_MAX_SEC',
-            'FAST_FAIL_MAX_BACKOFFS', 'CARLA_HOME_MODE', 'CARLA_HOME_CHECK_TIMEOUT_SEC',
+            'FAST_FAIL_MAX_BACKOFFS', 'AGENT_REST_SEC', 'CARLA_HOME_MODE', 'CARLA_HOME_CHECK_TIMEOUT_SEC',
             'COORDINATOR_POLL_SEC', 'KEEP_CARLA_SERVERS',
             # Pause after taking the scheduler lock, for filesystems whose
             # clients see a replaced file late (see tools/fs_lock_selftest.py),
@@ -1032,10 +1032,10 @@ class ContinuousCLI:
         print(f"✓ wrote {out}")
         return self.validate_config(str(out))
     
-    def retry(self, max_attempts: int = 3):
+    def retry(self, max_attempts: Optional[int] = None):
         """Retry failed jobs"""
-        subprocess.run(['python3', str(self.manager_script), 'retry',
-                       '--max-attempts', str(max_attempts)])
+        limit = [] if max_attempts is None else ['--max-attempts', str(max_attempts)]
+        subprocess.run(['python3', str(self.manager_script), 'retry', *limit])
     
     def add_jobs(self, agent: str, weather: list = None, routes: list = None):
         """Add new jobs"""
@@ -1403,7 +1403,8 @@ Examples:
     
     # Retry command
     retry_parser = subparsers.add_parser('retry', help='Retry failed')
-    retry_parser.add_argument('--max-attempts', type=int, default=3)
+    retry_parser.add_argument('--max-attempts', type=int, default=None,
+                              help='Only jobs with fewer attempts than this (default: every failed job)')
     
     # Add command
     add_parser = subparsers.add_parser('add', help='Add jobs')

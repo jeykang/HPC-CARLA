@@ -98,9 +98,10 @@ separately; for a job that ran more than once, its rows carry the status of the 
 
 If an allocation ends while jobs are running, the next `start` puts those jobs back in the queue.
 The exception is a job whose `results.json` shows that its whole route file had already been
-evaluated, which is recorded as completed. A requeued job starts its route file from the first
-route again. Each attempt writes a fresh job directory. When the worker finds previous output,
-it moves the directory intact under `DATASET_DIR/.previous_attempts/` before starting the evaluator.
+evaluated: it is recorded as completed, or as failed if its agent failed or sensor data was lost.
+A requeued job starts its route file from the first route again. Each attempt writes a fresh job
+directory. When the worker finds previous output, it moves the directory intact under
+`DATASET_DIR/.previous_attempts/` before starting the evaluator.
 A worker holds an exclusive file lock through evaluation, so another allocation can reclaim only
 abandoned attempts. Finish any allocation running the older worker before upgrading a shared queue.
 
@@ -129,6 +130,11 @@ has no worker left and jobs are still pending, the coordinator ends the run with
 intact. The health table shows such a worker as `degraded` while it pauses and `failed` once it
 has stopped.
 
+An agent that cannot drive (its weights are missing, or it crashes in its first tick) fails as
+quickly, on every worker. After such a job the agent's next one waits `AGENT_REST_SEC` (600 s)
+while other agents have jobs, so that one broken agent does not stop the workers for the rest.
+It is tried again after each rest and at the end of the queue. `AGENT_REST_SEC=0` turns this off.
+
 The harvester reads each attempt's seed from its manifest or queue entry. Older results without a
 recorded seed have a blank CSV field. The CSV also includes `route_geometry_id`, a hash of the town
 and ordered XYZ waypoints. The difficulty model comparison holds a geometry in one fold across
@@ -136,8 +142,10 @@ route IDs, agents, weather conditions, and repeats.
 
 ### Scheduling — job-first, hardest-first, coverage-aware
 `manage_continuous.py` sorts pending jobs by
-`(attempts, coverage_deficit, coverage_count, −difficulty, agent, −est)`:
+`(agent_resting, attempts, coverage_deficit, coverage_count, −difficulty, agent, −est)`:
 
+- **Broken agents last.** `agent_resting` is 1 for an agent that could not drive its last job, for
+  `AGENT_REST_SEC` after it ended (see above).
 - **Job-first / agent-interleaved.** Difficulty is *agent-independent* (`route + scenario +
   weather`), so all agents' jobs for a `(route, weather)` tie and the `agent` field interleaves them
   — the queue drains as `[all agents × condition 1], [all agents × condition 2], …`, so an early
@@ -204,7 +212,11 @@ still accepted and has no effect.
   signals the coordinator only if the recorded PID still is that process on this host. A local
   run stops its idle CARLA servers and its metrics daemon when it ends; a server whose evaluation
   is still running is left up, and `stop --force` ends those too. `KEEP_CARLA_SERVERS=1` keeps
-  the servers for the next local run.
+  the servers for the next local run. If a new run starts while such an evaluation is still going
+  on, that GPU takes no job until it has ended; `JOB_TIMEOUT_SEC` still applies to it.
+- **Retrying.** `continuous_cli.py retry` puts every failed job back in the queue, for example after
+  an outage that used up the automatic attempts. `--max-attempts N` leaves out jobs that have had N
+  or more. A job beyond `JOB_MAX_ATTEMPTS` runs once per `retry`.
 
 **After / during a run — read the results:**
 ```bash

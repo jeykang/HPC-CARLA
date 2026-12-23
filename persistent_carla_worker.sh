@@ -143,8 +143,9 @@ while true; do
         sleep 15
         ;;
     3)  # Server unreachable: the job went back to the queue unspent and a
-        # restart was requested; the top of the loop handles it.
-        echo "[worker] CARLA unreachable (rc=3); continuing..." | tee -a "$log" ;;
+        # restart was requested; the top of the loop handles it. Or an earlier
+        # evaluation still drives on the server: no job was taken.
+        echo "[worker] CARLA unreachable or still in use (rc=3); continuing..." | tee -a "$log" ;;
     4)  # The scheduler found its lock held by two processes at once and takes
         # no more jobs (see _with_lock in manage_continuous.py). The reason is
         # in the log just above; the coordinator ends the run on the same record.

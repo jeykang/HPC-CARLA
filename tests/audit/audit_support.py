@@ -1,6 +1,9 @@
 """Oracles and offline evaluator boundary shared by the audit regression tests."""
 
 import json
+import os
+import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,6 +15,21 @@ ROUTE = "routes_town07_tiny.xml"
 def expect(actual, expected, description):
     if actual != expected:
         raise AssertionError(f"{description}: expected {expected!r}, observed {actual!r}")
+
+
+def spawn(argv):
+    """A process of the test's own, leader of its own session.
+
+    Popen can return just before the new command line shows up in /proc, and the
+    code under test tells processes apart by it, so this waits until it is there.
+    """
+    child = subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wanted, deadline = "\0".join(argv).encode(), time.monotonic() + 10
+    while wanted not in Path(f"/proc/{child.pid}/cmdline").read_bytes():
+        if child.poll() is not None or time.monotonic() > deadline:
+            raise AssertionError(f"fixture process did not start: {argv}")
+        time.sleep(0.001)
+    return child
 
 
 def read_jobs(path):
