@@ -208,6 +208,7 @@ self-test.
 | `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits; `stop` cancels each job listed |
 | `collection_state/gave_up/<allocation>.<node>` | The node has no worker left and jobs are still pending (§9, "Failure handling") |
 | `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling |
+| `collection_state/coordinator_<node>.ending` | That node's coordinator is shutting down (its PID); `start --local` waits for it instead of refusing. The next coordinator removes it |
 | `collection_state/lock_violation.json` | Written when the scheduler lock was found held twice; halts the run until removed |
 | `collection_state/previous_queues/<UTC time>/` | `job_queue.json` and `completed_jobs.json` of a queue that `reset` replaced, kept when one of its jobs was ever started. Nothing reads them by itself; `tools/harvest_results.py --queue` takes them |
 
@@ -1588,8 +1589,9 @@ while other agents have jobs.
 **Evaluation that outlives its worker (2026-12-23).** `stop` leaves running evaluations of a local run
 to finish. A new run used to start its jobs on the same servers at once, because the servers' ports
 answered, and two evaluators then loaded maps into one simulation and ticked it. The scheduler now
-takes no job for a GPU while an evaluator uses its port, ends that evaluator at `JOB_TIMEOUT_SEC`
-(its own worker is gone), and settles its job before it starts the next.
+takes no job for a GPU while an evaluator uses its port, ends that evaluator at the `JOB_TIMEOUT_SEC`
+it was started with (its own worker is gone), and settles its job before it starts the next. The
+worker leaves a restart request for that GPU until the evaluation has ended.
 
 **Storage failures.** An I/O error while writing sensor data no longer propagates out of the
 agent's `run_step` (where the leaderboard recorded it as `Agent crashed`). The agent counts it,
@@ -1597,13 +1599,13 @@ keeps driving and writes `storage_errors.json` next to the data; the scheduler r
 failed with `failure_kind` `storage` and does not retry it.
 
 *Shards (2026-12-23).* A shard that cannot be written is not such an error yet, because the next one
-takes its frames along. On a disk that stayed full, though, the dataset directory gained no file, the
-watchdog killed the drive after `WATCHDOG_STALL`, and nothing recorded the reason: the job was driven
-three times and ended as `killed` or `no_result`. The stager now writes the error into its
-`.unpublished` marker, which the scheduler reads when the evaluator was killed, and the watchdog counts
-the frames waiting on the node as progress. These frames take up node-local memory (`/dev/shm`) until
-the route ends, and those that could not be written stay there afterwards, as before
-(`*.recovery-*` and `final-*` under `HPC_CARLA_STAGE_ROOT`).
+takes its frames along. On a disk that stayed full, though, the dataset directory gained no file,
+the watchdog killed the drive after `WATCHDOG_STALL`, and nothing recorded the reason: the job was
+driven three times and ended as `killed` or `no_result`. After two failed shards in a row the stager
+now writes the error into its `.unpublished` marker, which the scheduler reads when the evaluator
+was killed, and the watchdog counts the frames waiting on the node as progress. These frames take up
+node-local memory (`/dev/shm`) until the route ends, and those that could not be written stay there
+afterwards, as before (`*.recovery-*` and `final-*` under `HPC_CARLA_STAGE_ROOT`).
 
 **Agent memory.** The route indexer keeps every route's configuration for the whole route file,
 and each configuration kept its route's agent, so the models of all finished routes stayed
