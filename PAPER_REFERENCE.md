@@ -1505,6 +1505,12 @@ the whole duration better than the duration less the 16 minutes without new file
 on files with more than two routes, 5 completed, and 12,534 of the 199,920 route evaluations planned
 in the six towns that loaded were recorded (6.3%).
 
+Crashed servers do not explain these ends. By the evaluator's code, a server that dies or hangs during
+a drive ends the evaluator with a `RuntimeError` within the 600 s client timeout, before the watchdog
+acts. The sweep's logs hold 528 of them, and 525 belong to the Town06/Town10 crash records. The
+segfaults of this run fit server start-up (*Cluster reliability* above): after 526 of 2,308 failed jobs
+the next job started after about 40 s instead of 18 s, as it would after a second launch.
+
 The accounts of these failures in §8 and in `METRICS_REFRESH_RESULTS_2026-07-21.md` (server segfaults,
 job timeout) were written before this was known. On L40S the watchdog restarted TCP once and NEAT
 never, so those runs did not have this problem. Whether LAV's 388 restarts there had this cause has
