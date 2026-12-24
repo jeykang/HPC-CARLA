@@ -35,6 +35,9 @@ import carla
 from agents.navigation.global_route_planner import GlobalRoutePlanner
 from agents.navigation.global_route_planner_dao import GlobalRoutePlannerDAO
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from given_paths import directory  # noqa: E402
+
 XODR_DIR = "carla_maps/OpenDrive"
 
 
@@ -127,8 +130,8 @@ def metrics_for_route(grp, locs, town=None, annotations=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scenarios-dir", default="leaderboard/data/scenarios")
-    ap.add_argument("--routes-dir", default="leaderboard/data/training_routes")
+    ap.add_argument("--scenarios-dir", type=directory, default="leaderboard/data/scenarios")
+    ap.add_argument("--routes-dir", type=directory, default="leaderboard/data/training_routes")
     ap.add_argument("--out", default="paper_artifacts/route_map_density.csv")
     ap.add_argument("--resolution", type=float, default=1.0)
     a = ap.parse_args()
@@ -138,38 +141,36 @@ def main():
     for rf, rid, town, locs in parse_routes(a.routes_dir):
         by_town.setdefault(town, []).append((rf, rid, locs))
 
-    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     cols = ["town", "route_file", "route_id", "n_interp_wps", "path_len_m",
             "n_junction_wps", "n_distinct_junctions", "junctions_per_km",
             "heading_change_deg", "heading_deg_per_km", "scenario_exposure"]
-    n_written = 0
+    rows = []
+    for town in sorted(by_town):
+        xp = xodr_path_for(town)
+        if not xp:
+            print("[skip] no .xodr for %s" % town, file=sys.stderr)
+            continue
+        cmap = carla.Map(town, open(xp).read())  # OFFLINE — no server
+        grp = GlobalRoutePlanner(GlobalRoutePlannerDAO(cmap, a.resolution))
+        grp.setup()
+        from leaderboard.utils.route_parser import RouteParser
+        number = "".join(c for c in town if c.isdigit()).zfill(2)
+        annotation_file = os.path.join(a.scenarios_dir, f"town{number}_all_scenarios.json")
+        annotations = RouteParser.parse_annotations_file(annotation_file)
+        n_town = len(rows)
+        for rf, rid, locs in by_town[town]:
+            m = metrics_for_route(grp, locs, town, annotations)
+            if m is not None:
+                rows.append({"town": town, "route_file": rf, "route_id": rid, **m})
+        print("[%s] %d routes -> density (xodr=%s)" % (town, len(rows) - n_town, os.path.basename(xp)))
+    if not rows:
+        sys.exit("error: no routes in %s whose town has a map in %s; %s was not written" % (a.routes_dir, XODR_DIR, a.out))
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     with open(a.out, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols)
         w.writeheader()
-        for town in sorted(by_town):
-            xp = xodr_path_for(town)
-            if not xp:
-                print("[skip] no .xodr for %s" % town, file=sys.stderr)
-                continue
-            cmap = carla.Map(town, open(xp).read())  # OFFLINE — no server
-            grp = GlobalRoutePlanner(GlobalRoutePlannerDAO(cmap, a.resolution))
-            grp.setup()
-            from leaderboard.utils.route_parser import RouteParser
-            number = "".join(c for c in town if c.isdigit()).zfill(2)
-            annotation_file = os.path.join(a.scenarios_dir, f"town{number}_all_scenarios.json")
-            annotations = RouteParser.parse_annotations_file(annotation_file)
-            n_town = 0
-            for rf, rid, locs in by_town[town]:
-                m = metrics_for_route(grp, locs, town, annotations)
-                if m is None:
-                    continue
-                row = {"town": town, "route_file": rf, "route_id": rid}
-                row.update(m)
-                w.writerow(row)
-                n_written += 1
-                n_town += 1
-            print("[%s] %d routes -> density (xodr=%s)" % (town, n_town, os.path.basename(xp)))
-    print("wrote %d per-route density rows to %s" % (n_written, a.out))
+        w.writerows(rows)
+    print("wrote %d per-route density rows to %s" % (len(rows), a.out))
 
 
 if __name__ == "__main__":

@@ -16,7 +16,8 @@ Usage:
   python3 tools/figure_data_export.py [--out paper_figures_data] \
       [--state collection_state] [--logs logs] [--harvest paper_artifacts/per_route_results.csv]
 
---state and --logs default to $STATE_DIR and $LOG_DIR where these are set.
+--state and --logs default to $STATE_DIR and $LOG_DIR where these are set. Each table of the bundle
+comes from one of the three inputs, so all of them have to be there.
 
 If the harvest CSV is missing, run `python3 tools/harvest_results.py` first
 (it writes paper_artifacts/per_route_results.csv).
@@ -49,8 +50,10 @@ def _hour_floor(dt):
 
 try:
     from .attempt_history import attempt_key
+    from .given_paths import directory, state_root
 except ImportError:  # direct script invocation
     from attempt_history import attempt_key
+    from given_paths import directory, state_root
 
 
 def load_terminal_jobs(state_dir):
@@ -429,8 +432,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--allocation", help="SLURM allocation for the current boot table")
     ap.add_argument("--out", default="paper_figures_data")
-    ap.add_argument("--state", default=os.environ.get("STATE_DIR") or "collection_state")
-    ap.add_argument("--logs", default=os.environ.get("LOG_DIR") or "logs")
+    ap.add_argument("--state", type=state_root, default=os.environ.get("STATE_DIR") or "collection_state")
+    ap.add_argument("--logs", type=directory, default=os.environ.get("LOG_DIR") or "logs")
     ap.add_argument("--harvest", default="paper_artifacts/per_route_results.csv")
     a = ap.parse_args()
 

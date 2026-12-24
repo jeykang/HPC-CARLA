@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes
 from route_geometry import geometry_ids
 from classify_outcomes import is_driving_outcome
+from given_paths import directory, file
 from route_difficulty import DifficultyModel, _WEATHER_DIFF
 from sensitivity_matrix import fit_noisy_or, WX_AXES, reconstruction_table, reconstruction_sample, episode_axes, describe_reconstruction
 
@@ -172,11 +173,11 @@ def evaluate(rows, label):
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    proj = os.environ.get("PROJECT_ROOT", os.getcwd())
-    ap.add_argument("--route-features", help="Per-episode route_map_density.csv (default: sibling of harvest)")
+    data = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().parents[1]) / "leaderboard/data"
+    ap.add_argument("--route-features", type=file, help="Per-episode route_map_density.csv (default: sibling of harvest)")
     ap.add_argument("--csv", default="paper_artifacts/per_route_results.csv")
-    ap.add_argument("--routes-dir", default=os.path.join(proj, "leaderboard/data/training_routes"))
-    ap.add_argument("--scenarios-dir", default=os.path.join(proj, "leaderboard/data/scenarios"))
+    ap.add_argument("--routes-dir", type=directory, default=str(data / "training_routes"))
+    ap.add_argument("--scenarios-dir", type=directory, default=str(data / "scenarios"))
     ap.add_argument("--min-n", type=int, default=40)
     ap.add_argument("--count-crashes-as-failures", action="store_true",
                     help="count every non-Completed record as a failure, including simulator "
@@ -188,7 +189,11 @@ def main(argv):
 
     model = DifficultyModel(args.routes_dir, args.scenarios_dir)
     stats = {}
-    rows = load(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats, features_path=args.route_features)
+    try:
+        rows = load(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats, features_path=args.route_features)
+    except OSError as error:
+        print(f"error: {error}. Name the campaign's directories with --routes-dir and --scenarios-dir.", file=sys.stderr)
+        return 1
     print(describe_reconstruction(stats))
     if stats["missing_geometry"]:
         print(f"Excluded {stats['missing_geometry']} rows without matching route geometry.", file=sys.stderr)

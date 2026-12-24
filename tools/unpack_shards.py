@@ -124,15 +124,17 @@ def main():
                     help="delete the tar shards after successful expansion")
     a = ap.parse_args()
 
-    routes = []
-    if a.recursive:
-        for root, dirs, _files in os.walk(a.path):
-            if ".previous_attempts" in dirs:
-                dirs.remove(".previous_attempts")
-            if "shards" in dirs:
-                routes.append(root)
-    else:
-        routes.append(a.path)
+    if not os.path.isdir(a.path):
+        ap.error("there is no directory %s" % a.path)
+    routes, unpacked_before = [], False
+    for root, dirs, files in os.walk(a.path):
+        if ".previous_attempts" in dirs:
+            dirs.remove(".previous_attempts")
+        if "shards" in dirs:
+            routes.append(root)
+        unpacked_before |= "shard_manifest.json" in files       # --purge leaves it
+        if not a.recursive:
+            break
 
     total_files, total_routes, refused = 0, 0, 0
     for r in routes:
@@ -146,6 +148,10 @@ def main():
           % (total_routes, total_files, " (shards purged)" if a.purge else ""))
     if refused:
         print("%d not unpacked, their shards are kept (see --help)" % refused)
+    elif not total_routes and not unpacked_before:
+        where = "below %s" if a.recursive else "in %s; --recursive searches below it"
+        print("error: no shards " + where % a.path, file=sys.stderr)
+        return 1
     return 1 if refused else 0
 
 

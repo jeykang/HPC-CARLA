@@ -59,6 +59,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
 from classify_outcomes import is_driving_outcome  # noqa: E402
+from given_paths import directory, file  # noqa: E402
 from route_difficulty import DifficultyModel  # noqa: E402
 from route_geometry import geometry_ids  # noqa: E402
 
@@ -122,10 +123,11 @@ def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=No
     Rows that are not driving outcomes (simulator crash, agent error, unknown
     status) are skipped unless count_crashes is set, in which case every
     non-Completed row is a failure (the pre-fix behaviour). If a `stats` dict is
-    given, stats["excluded_non_driving"] receives the number skipped.
+    given, stats["excluded_non_driving"] receives the number skipped, and
+    stats["unknown_routes"] that of the rows whose route is in no route file.
     """
     rows = []
-    excluded = 0
+    excluded = unknown = 0
     table = reconstruction_table(csv_path, features_path)
     with open(csv_path, newline="") as f:
         for r in csv.DictReader(f):
@@ -152,12 +154,14 @@ def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=No
             fail = 0.0 if status.startswith("completed") else 1.0
             # Route files have the same route under several numbers.
             name = r.get("route_file") or "", r.get("route_id")
-            route = r.get("route_geometry_id") or geometry_ids(Path(model.routes_dir) / name[0]).get(name[1], name)
+            route = r.get("route_geometry_id") or geometry_ids(Path(model.routes_dir) / name[0]).get(name[1])
+            unknown += route is None
             rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail, "reconstruction": source,
                          "route": route, "weather": r.get("weather")})
     rows = reconstruction_sample(rows, stats, features_path is not None or bool(table))
     if stats is not None:
         stats["excluded_non_driving"] = excluded
+        stats["unknown_routes"] = unknown
     return rows
 
 
@@ -462,12 +466,12 @@ def render(results, out_path=None, sample_note=None):
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    proj = os.environ.get("PROJECT_ROOT", os.getcwd())
-    ap.add_argument("--route-features", help="Per-episode route_map_density.csv (default: sibling of harvest)")
+    data = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().parents[1]) / "leaderboard/data"
+    ap.add_argument("--route-features", type=file, help="Per-episode route_map_density.csv (default: sibling of harvest)")
     ap.add_argument("--csv", default="paper_artifacts/per_route_results.csv",
                     help="harvested per-route CSV (tools/harvest_results.py output)")
-    ap.add_argument("--routes-dir", default=os.path.join(proj, "leaderboard/data/training_routes"))
-    ap.add_argument("--scenarios-dir", default=os.path.join(proj, "leaderboard/data/scenarios"))
+    ap.add_argument("--routes-dir", type=directory, default=str(data / "training_routes"))
+    ap.add_argument("--scenarios-dir", type=directory, default=str(data / "scenarios"))
     ap.add_argument("--out", default="paper_artifacts/sensitivity_matrix.md",
                     help="markdown output (default: paper_artifacts/sensitivity_matrix.md)")
     ap.add_argument("--min-n", type=int, default=20,
@@ -484,13 +488,21 @@ def main(argv):
 
     model = DifficultyModel(args.routes_dir, args.scenarios_dir)
     stats = {}
-    rows = load_rows(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats, features_path=args.route_features)
+    try:
+        rows = load_rows(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats, features_path=args.route_features)
+    except OSError as error:
+        print(f"error: {error}. Name the campaign's directories with --routes-dir and --scenarios-dir.", file=sys.stderr)
+        return 1
     if stats.get("excluded_non_driving"):
         print(f"Excluded {stats['excluded_non_driving']} route-evals that are not driving outcomes "
               f"(simulator crash / agent error); --count-crashes-as-failures counts them as failures.",
               file=sys.stderr)
     if not rows:
         print("No usable rows in the CSV.", file=sys.stderr)
+        return 1
+    if stats["unknown_routes"]:     # the intervals allow for the same route driven several times
+        print(f"error: {args.routes_dir} does not have the routes of {stats['unknown_routes']} results. "
+              f"Name the campaign's directory with --routes-dir.", file=sys.stderr)
         return 1
     normalize_geom(rows)
 

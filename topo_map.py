@@ -158,13 +158,15 @@ def main():
 
     df = walk_results(args.dataset_root)
     if df.empty:
-        raise SystemExit("No results.json files with usable scores were found.")
+        raise SystemExit(f"No results.json files with usable scores were found under {args.dataset_root}.")
 
     # Optional filters
     if args.agent:
         df = df[df["agent"].str.lower() == args.agent.lower()]
     if args.town:
         df = df[df["town"].str.lower() == args.town.lower()]
+    if df.empty:
+        raise SystemExit(f"No scores of {args.agent or 'any agent'} in {args.town or 'any town'}; nothing was written.")
 
     # Save the raw table of scores
     csv_path = args.outdir / "topology_scores.csv"
@@ -172,16 +174,16 @@ def main():
 
     # Build a surface per (agent, town) group
     grp = df.groupby(["agent", "town"])
-    made_any = False
+    drawn = []
     for (agent, town), sub in grp:
         if len(sub) < args.min_runs:
             continue
         title = f"Topology: score vs weather/route — {agent} · {town}"
         out_png = args.outdir / f"topology_{agent}_{town}.png"
         plot_surface(sub, out_png, title=title)
-        made_any = True
+        drawn.append(out_png)
 
-    if not made_any:
+    if not drawn:
         # As a fallback, aggregate across towns per agent (use route names as-is)
         for agent, sub in df.groupby("agent"):
             if len(sub) < args.min_runs:
@@ -189,9 +191,10 @@ def main():
             title = f"Topology: score vs weather/route — {agent} (all towns)"
             out_png = args.outdir / f"topology_{agent}_alltowns.png"
             plot_surface(sub, out_png, title=title)
+            drawn.append(out_png)
 
     print(f"[OK] Wrote: {csv_path}")
-    for p in sorted(args.outdir.glob("topology_*.png")):
+    for p in drawn:
         print(f"[OK] Wrote: {p}")
 
 if __name__ == "__main__":

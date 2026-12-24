@@ -616,12 +616,20 @@ agents. **None of them has run on a cluster yet.**
   infrastructure failures. `paper_artifacts.py` took GPU load and simulation speed from every campaign
   on the disk, and `--state-root` did not choose the campaign. Both are corrected. The simulation speed now
   comes from the route records, so the option `--logs` is gone.
-- **Tools without data.** With a mistyped path, several tools replaced the files of an earlier run by empty
-  ones and reported success, `harvest_results.py` among them. They now end with an error and leave these
-  files as they were. `figure_data_export.py --out paper_artifacts` emptied the harvest that it copies.
+- **Wrong paths and tools without data.** With a mistyped path, several tools replaced the files of an
+  earlier run by empty ones and reported success, `harvest_results.py` among them. A path that is named on
+  the command line now has to exist; otherwise the tool ends with an error and leaves these files as they
+  were. `figure_data_export.py --out paper_artifacts` emptied the harvest that it copies.
   `run_cluster.sh export` no longer mixes the files of two campaigns in one bundle.
+- **Statistics from another directory.** `difficulty_validation.py`, `difficulty_model_comparison.py` and
+  `sensitivity_matrix.py` looked for the route files in the directory in which they were started. Elsewhere
+  they took every route for one without junctions and scenarios, and said nothing. For the final campaign
+  without its simulator crashes, the first of them then gave a correlation of −0.08 (p = 0.002) instead of
+  +0.23 (p = 0.50). They now use the files of the checkout that they belong to, and end with an error if a
+  route is missing.
 - **GPU hours.** `gpu_hours_audit.py` cuts each attempt at the time limit on its record, not at that of the
-  shell in which the tool runs.
+  shell in which the tool runs. Without `--completed` it added the attempts of the campaign of July 2026 to
+  those of any queue; now it reads the `completed_jobs.json` beside the queue.
 - **Figures.** `genfig.py` looked for durations, images and scores under names that nothing writes. Its
   throughput figure showed one job of an hour for any number of GPUs, and the sensor mosaic and the
   topology map were empty. These three images are removed from `paper_figures/`. A figure without data is
@@ -723,12 +731,13 @@ these two towns have their own scenarios (see *Headlights* and *Town07 and Town1
   steering one tick late. The networks were asked on the first tick and the car set off, where the
   original only reads its sensors. On a tick without a compass (the simulator gives NaN now and then) the
   pipeline aimed at the route as if the compass read 0, where the original lets the car roll. On synthetic
-  drives, LAV now gets the original agent's network inputs and gives its controls on every tick. The new step `LidarWithPreviousTick` replaces the argument
-  `concat_with_prev` of `TemporalLidarAccumulator`. A copy of `lav.yaml` that still names the argument
-  stops at the start with a message that says so; take over the new steps then, because without them LAV
-  gets only half of its points. LAV's LiDAR network should also run faster: PyTorch 1.10.1, which the
-  containers use, lacks an operation, and its replacement looped over thousands of cells per frame. The
-  new one gave the same result in 0.31 s instead of 5.5 s on a CPU; on a GPU it has not been timed.
+  drives, LAV now gets the original agent's network inputs and gives its controls on every tick. The new
+  step `LidarWithPreviousTick` replaces the argument `concat_with_prev` of `TemporalLidarAccumulator`. A
+  copy of `lav.yaml` that still names the argument stops at the start with a message that says so; take
+  over the new steps then, because without them LAV gets only half of its points. LAV's LiDAR network
+  should also run faster: PyTorch 1.10.1, which the containers use, lacks an operation, and its
+  replacement looped over thousands of cells per frame. The new one gave the same result in 0.31 s instead
+  of 5.5 s on a CPU; on a GPU it has not been timed.
 - **TCP's steering gain (2026-12-23).** The controller that follows TCP's planned path had
   InterFuser's gain (`turn_KP` 1.25) instead of TCP's own (0.75), which steers a third harder in a
   steady curve. The TCP scores above were driven with it.

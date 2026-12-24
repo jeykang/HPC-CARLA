@@ -42,8 +42,10 @@ from collections import Counter, defaultdict
 
 try:
     from .attempt_history import epoch, queue_record, stamp, written_before_queue
+    from .given_paths import state_root
 except ImportError:  # direct script invocation
     from attempt_history import epoch, queue_record, stamp, written_before_queue
+    from given_paths import state_root
 
 CATEGORIES = ("valid_pass", "valid_fail", "agent_error", "infra_fail", "ran_no_metrics")
 
@@ -363,9 +365,6 @@ def print_report(per_agent):
     print("VERIFICATION OUTCOMES  (agent metrics computed over VALID evals only; "
           "infra/ran_no_metrics excluded)")
     print("=" * 110)
-    if not per_agent:
-        print("No run output found.")
-        return
     for agent in sorted(per_agent):
         print(_fmt_agent(agent, per_agent[agent]))
     # System-health rollup
@@ -386,8 +385,8 @@ def main(argv):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default=os.environ.get("DATASET_DIR", "dataset"),
                     help="dataset root to scan (default: $DATASET_DIR or ./dataset)")
-    ap.add_argument("--state-root", help="directory of the campaign's job_queue.json (default: $STATE_DIR or "
-                                         "./collection_state)")
+    ap.add_argument("--state-root", type=state_root,
+                    help="directory of the campaign's job_queue.json (default: $STATE_DIR or ./collection_state)")
     ap.add_argument("--paths", nargs="+", help="classify specific results.json files instead")
     ap.add_argument("--json", help="write the per-agent summary as JSON to this path")
     ap.add_argument("--all-campaigns", action="store_true",
@@ -397,19 +396,25 @@ def main(argv):
 
     if args.paths:
         # Ad-hoc: classify explicit results.json files (e.g. results/ archives).
+        unreadable = 0
         for p in args.paths:
             r = _read_json(p)
             if r is None:
-                print(f"{p}: unreadable"); continue
+                print(f"{p}: unreadable")
+                unreadable += 1
+                continue
             info = classify_results(r)
             o = info["outcomes"]
             print(f"{p}: entry={info['entry_status']!r} expected={info['expected']} "
                   f"recorded={info['recorded']} -> " +
                   ", ".join(f"{k}={o.get(k,0)}" for k in CATEGORIES if o.get(k)))
-        return 0
+        return 1 if unreadable else 0
 
     per_agent = aggregate(args.dataset, args.all_campaigns, args.state_root)
-    print_report(per_agent)
+    if per_agent:
+        print_report(per_agent)
+    else:
+        print(f"No run output found under {args.dataset}")
     if campaign_note():
         print(campaign_note())
     if args.json and per_agent:

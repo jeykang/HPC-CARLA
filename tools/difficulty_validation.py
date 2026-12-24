@@ -33,6 +33,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from given_paths import directory  # noqa: E402
 from route_difficulty import DifficultyModel  # noqa: E402
 from classify_outcomes import is_driving_outcome  # noqa: E402
 
@@ -557,17 +558,15 @@ def main(argv):
     ap = argparse.ArgumentParser(
         description="Validate difficulty-score vs agent-performance correlation.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    default_root = os.environ.get("PROJECT_ROOT", os.getcwd())
-    ap.add_argument("--project-root", default=default_root,
-                    help="repo root (mirrors ContinuousManager PROJECT_ROOT)")
+    ap.add_argument("--project-root", type=directory, default=os.environ.get("PROJECT_ROOT"),
+                    help="checkout of the campaign (default: $PROJECT_ROOT, or the one that this tool is in)")
     ap.add_argument("--state-root", default=None,
-                    help="collection_state dir (default: $STATE_DIR or <project-root>/collection_state)")
-    ap.add_argument("--routes-dir", default=None,
-                    help="override routes dir (default mirrors manager: "
-                         "<project-root>/leaderboard/data/training_routes)")
-    ap.add_argument("--scenarios-dir", default=None,
-                    help="override scenarios dir (default mirrors manager: "
-                         "<project-root>/leaderboard/data/scenarios)")
+                    help="collection_state dir (default: $STATE_DIR, <project-root>/collection_state if a "
+                         "project root is given, or ./collection_state)")
+    ap.add_argument("--routes-dir", type=directory, default=None,
+                    help="default: <project-root>/leaderboard/data/training_routes")
+    ap.add_argument("--scenarios-dir", type=directory, default=None,
+                    help="default: <project-root>/leaderboard/data/scenarios")
     ap.add_argument("--outdir", default="paper_artifacts",
                     help="where to write the .md report / .png (default paper_artifacts)")
     ap.add_argument("--per-route", default=None, metavar="CSV",
@@ -582,10 +581,10 @@ def main(argv):
                     help="print the report only; do not write files")
     args = ap.parse_args(argv)
 
-    proj = Path(args.project_root)
-    state_root = args.state_root or os.environ.get("STATE_DIR") or str(proj / "collection_state")
-    routes_dir = args.routes_dir or str(proj / "leaderboard/data/training_routes")
-    scenarios_dir = args.scenarios_dir or str(proj / "leaderboard/data/scenarios")
+    state_root = args.state_root or os.environ.get("STATE_DIR") or os.path.join(args.project_root or "", "collection_state")
+    data = Path(args.project_root or Path(__file__).resolve().parents[1]) / "leaderboard/data"
+    routes_dir = args.routes_dir or str(data / "training_routes")
+    scenarios_dir = args.scenarios_dir or str(data / "scenarios")
 
     model = DifficultyModel(routes_dir, scenarios_dir)
     # Default: one point per completed FILE-level job. With --per-route: one
@@ -598,7 +597,11 @@ def main(argv):
     else:
         jobs = load_completed(state_root)
         granularity = "completed file-level job"
-    recs = build_records(jobs, model)
+    try:
+        recs = build_records(jobs, model)
+    except OSError as error:
+        print(f"error: {error}. Name the campaign's directories with --routes-dir and --scenarios-dir.", file=sys.stderr)
+        return 1
     if not recs:
         print(f"error: no {granularity} with a score in {args.per_route or state_root}", file=sys.stderr)
         return 1

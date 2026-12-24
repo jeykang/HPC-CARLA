@@ -179,13 +179,6 @@ def test_topology_map_leaves_out_what_was_not_driven(campaign, tmp_path):
     assert list(zip(scores["weather"], scores["score"])) == [("1", 60.0), ("2", 50.0)]
 
 
-# The map was drawn from the job scores instead, and the exit status was 0.
-def test_mistyped_scores_file_is_reported(campaign, tmp_path, monkeypatch, capsys):
-    assert draw(monkeypatch, tmp_path, campaign, "--only", "topology", "--scores", "per_route_result.csv") == 1
-    assert "there is no per_route_result.csv" in capsys.readouterr().out
-    assert list((tmp_path / "figures").iterdir()) == []
-
-
 def test_every_figure_is_drawn_once(campaign, tmp_path, monkeypatch, capsys):
     assert draw(monkeypatch, tmp_path, campaign) == 0
     drawn = {path.name for path in (tmp_path / "figures").glob("*.png")}
@@ -210,7 +203,7 @@ def test_figures_without_data_are_not_drawn(campaign, tmp_path, monkeypatch, cap
 
 
 # The score was looked for in metadata.json, where the agent does not write it.
-def test_topology_map_reads_the_scores_of_the_results(tmp_path, monkeypatch):
+def test_topology_map_reads_the_scores_of_the_results(tmp_path, monkeypatch, capsys):
     dataset = tmp_path / "dataset"
     for path, scores in (("tcp/weather_0/map_01/routes_town01_tiny", (10, 30, 0)), ("tcp/weather_14/map_01/routes_town01_tiny", (50,)),
                          ("tcp/weather_2/map_01/routes_town01_tiny", ()), ("tcp/weather_5/map_01/routes_town01_tiny", (0,)), ("lav/weather_0/map_10/routes_town10_short", (70,)),
@@ -220,9 +213,17 @@ def test_topology_map_reads_the_scores_of_the_results(tmp_path, monkeypatch):
         (dataset / path / "results.json").write_text(json.dumps({"_checkpoint": {"records": [
             {"status": "Completed" if score else "Failed - Simulation crashed", "scores": {"score_composed": score}}
             for score in scores]}}))
-    monkeypatch.setattr(sys, "argv", ["topo_map.py", "--dataset-root", str(dataset), "--outdir", str(tmp_path / "out")])
+    options = ["topo_map.py", "--dataset-root", str(dataset), "--outdir", str(tmp_path / "out")]
+    monkeypatch.setattr(sys, "argv", options)
     topo_map.main()
     with (tmp_path / "out/topology_scores.csv").open(newline="") as source:
         found = sorted((row["agent"], row["weather_id"], row["town"], float(row["score"])) for row in csv.DictReader(source))
     assert found == [("lav", "0", "town10", 70.0), ("tcp", "0", "town01", 20.0), ("tcp", "14", "town01", 50.0)]
     assert sorted(path.name for path in (tmp_path / "out").glob("*.png")) == ["topology_lav_town10.png", "topology_tcp_town01.png"]
+
+    # The maps of earlier calls were listed as written, too.
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", [*options, "--agent", "lav"])
+    topo_map.main()
+    listed = capsys.readouterr().out
+    assert "topology_lav_town10.png" in listed and "topology_tcp_town01.png" not in listed

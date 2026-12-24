@@ -22,6 +22,7 @@ from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import classify_outcomes as co  # noqa: E402
+from given_paths import state_root  # noqa: E402
 
 ROUTE_TYPES = ("tiny", "short", "long", "smoke")
 
@@ -180,8 +181,8 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default=os.environ.get("DATASET_DIR", "dataset"))
-    ap.add_argument("--state-root", help="directory of the campaign's job_queue.json (default: $STATE_DIR or "
-                                         "./collection_state)")
+    ap.add_argument("--state-root", type=state_root,
+                    help="directory of the campaign's job_queue.json (default: $STATE_DIR or ./collection_state)")
     ap.add_argument("--outdir", default="report")
     ap.add_argument("--ts", default=None, help="timestamp tag for filenames")
     ap.add_argument("--all-campaigns", action="store_true",

@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import classify_outcomes as co          # noqa: E402
 import verification_report as vr         # noqa: E402
 from attempt_history import CLOCK_SLACK_SEC, epoch, metrics_root, queue_record  # noqa: E402
+from given_paths import state_root  # noqa: E402
 from metrics_streams import samples, streams  # noqa: E402
 
 CATS = ("valid_pass", "valid_fail", "agent_error", "infra_fail", "ran_no_metrics")
@@ -185,14 +186,15 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default=os.environ.get("DATASET_DIR", "dataset"))
-    ap.add_argument("--state-root", default=co.default_state_dir(),
+    ap.add_argument("--state-root", type=state_root,
                     help="directory of the campaign's job_queue.json (default: $STATE_DIR or ./collection_state)")
     ap.add_argument("--outdir", default="paper_artifacts")
     ap.add_argument("--all-campaigns", action="store_true",
                     help="include run directories that the current campaign did not write")
     args = ap.parse_args(argv)
 
-    rows = vr.collect_rows(args.dataset, args.all_campaigns, args.state_root)
+    state_dir = args.state_root or co.default_state_dir()
+    rows = vr.collect_rows(args.dataset, args.all_campaigns, state_dir)
     if co.campaign_note():
         print(co.campaign_note(), file=sys.stderr)
     if not rows:
@@ -207,8 +209,8 @@ def main(argv):
     t_outcomes(rows, args.outdir)
     t_agent_comparison(rows, args.outdir)
     summary["sim_ratio_routes"] = t_sim_ratio(rows, args.outdir)
-    summary["gpu_samples"] = t_gpu_util(args.state_root, args.outdir, args.all_campaigns)
-    summary["jobs_with_duration"] = t_job_durations(args.state_root, args.outdir)
+    summary["gpu_samples"] = t_gpu_util(state_dir, args.outdir, args.all_campaigns)
+    summary["jobs_with_duration"] = t_job_durations(state_dir, args.outdir)
     _write_index(args.outdir, summary)
 
     print(f"Wrote tables to {args.outdir}/  (run_dirs={summary['run_dirs']}, "

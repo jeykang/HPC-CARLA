@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from tools.attempt_history import CLOCK_SLACK_SEC, epoch, metrics_root, queue_record
 from tools.classify_outcomes import is_driving_outcome
+from tools.given_paths import directory, file
 
 # ---------------------------
 # Utilities
@@ -461,11 +462,9 @@ def table02_hardware_config(outdir: Path):
 # 3D topology – route×weather → score
 # ---------------------------
 
-def load_scores(scores_csv: Path, state_root: Path):
+def load_scores(scores_csv, state_root: Path):
     rows = []
     if scores_csv:
-        if not scores_csv.exists():
-            raise NoData(f"there is no {scores_csv}")
         df = pd.read_csv(scores_csv)
         if "status" in df:      # the 0 of a simulator crash is no driving score
             df = df[df["status"].map(is_driving_outcome)]
@@ -529,11 +528,11 @@ FIGS = {
 
 def main():
     ap = argparse.ArgumentParser(description="Generate HPC-CARLA paper figures (fast + cached)")
-    ap.add_argument("--state-root", type=Path, required=True, help="Path to collection_state/")
-    ap.add_argument("--dataset-root", type=Path, required=True, help="Path to dataset/")
+    ap.add_argument("--state-root", type=lambda path: Path(directory(path)), required=True, help="Path to collection_state/")
+    ap.add_argument("--dataset-root", type=lambda path: Path(directory(path)), required=True, help="Path to dataset/")
     ap.add_argument("--outdir", type=Path, default=Path("paper_figures"))
     ap.add_argument("--agents", nargs="*", default=[], help="Agent subfolders (default: all under dataset/)")
-    ap.add_argument("--scores", type=Path, default=None,
+    ap.add_argument("--scores", type=file, default=None,
                     help="CSV with the scores for the topology map: per_route_results.csv of tools/harvest_results.py, "
                          "or columns agent,weather,map,route,score (default: the job scores in completed_jobs.json, "
                          "in which a route counts as 0 if the simulator crashed)")

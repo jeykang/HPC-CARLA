@@ -8,16 +8,17 @@ wall-clock). This recomputes every number from the raw queue state with explicit
 definitions, so a caption can cite a defensible figure.
 
 Stdlib only. Run against the original-campaign backup (default) or any queue state:
-  python3 tools/gpu_hours_audit.py \
-      --queue collection_state/job_queue.prezerowsmoke_20260715.json \
-      --completed collection_state/completed_jobs.prezerowsmoke_20260715.json
+  python3 tools/gpu_hours_audit.py --queue collection_state/job_queue.json
+The attempts before the last one of each job come from the completed_jobs file beside the queue.
 """
-import argparse, collections, json, os, statistics
+import argparse, collections, json, os, statistics, sys
 from datetime import datetime
 try:
-    from .attempt_history import attempt_key
+    from .attempt_history import archive_of, attempt_key
+    from .given_paths import file
 except ImportError:
-    from attempt_history import attempt_key
+    from attempt_history import archive_of, attempt_key
+    from given_paths import file
 
 def _load(p):
     d = json.load(open(p))
@@ -34,7 +35,8 @@ def _parse(s):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--queue", default="collection_state/job_queue.prezerowsmoke_20260715.json")
-    ap.add_argument("--completed", default="collection_state/completed_jobs.prezerowsmoke_20260715.json")
+    ap.add_argument("--completed", type=file, help="the campaign's finished attempts (default: completed_jobs.json "
+                    "beside job_queue.json, completed_jobs.<tag>.json beside job_queue.<tag>.json)")
     ap.add_argument("--boots", type=int, help="Observed successful boots for the supplied campaign")
     ap.add_argument("--time-limit", type=int, default=int(os.environ.get("JOB_TIMEOUT_SEC") or 3600), metavar="SECONDS",
                     help="time limit of the attempts that have none on record (default: $JOB_TIMEOUT_SEC or 3600)")
@@ -47,11 +49,12 @@ def main():
 
     q = _load(a.queue)
     byid = {attempt_key(j): j for j in q}
-    try:
-        for j in _load(a.completed):
+    completed = a.completed or archive_of(a.queue)
+    if os.path.exists(completed):
+        for j in _load(completed):
             byid[attempt_key(j)] = j
-    except FileNotFoundError:
-        pass
+    else:
+        print("NOTE: there is no %s: of each job only the last attempt is counted" % completed, file=sys.stderr)
     allj = list(byid.values())
 
     status = collections.Counter(j["status"] for j in q)

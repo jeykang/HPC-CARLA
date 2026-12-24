@@ -115,13 +115,16 @@ def test_legacy_geometry_and_grouped_folds(tmp_path):
         for i, name in enumerate(names, 1):
             writer.writerow(dict(route_file=name, route_id=f"RouteScenario_{i}", status="Completed",
                                  weather=i, agent=f"agent{i}"))
-    rows = comparison.load(path, DifficultyModel(tmp_path, tmp_path))
+    rows = comparison.load(path, DifficultyModel(tmp_path, ROOT / "leaderboard/data/scenarios"))
     assert rows[0]["geometry"] == rows[1]["geometry"] != rows[2]["geometry"]
     assert rows[0]["fold"] == rows[1]["fold"]
 
     (tmp_path / "town07_all_scenarios.json").write_text(json.dumps({"available_scenarios": [{"Town02": []}]}))
     with pytest.raises(ValueError, match="no scenarios for Town07"):
         DifficultyModel(tmp_path, tmp_path, strict=True).route_terms(names[0])
+    assert DifficultyModel(tmp_path, tmp_path).scenario_difficulty(names[0]) == 0
+    with pytest.raises(FileNotFoundError):
+        DifficultyModel(tmp_path, tmp_path / "mistyped").scenario_difficulty(names[0])
     town03 = geometry_ids(ROOT / "leaderboard/data/training_routes/routes_town03_tiny.xml")
     assert (len(town03), len(set(town03.values()))) == (442, 104)
 

@@ -236,8 +236,11 @@ def validate_config(path, defined=None):
     """Return {ok, errors, notes, steps, sensors}."""
     if defined is None:
         defined = defined_classes()
-    with open(path) as f:
-        cfg = yaml.safe_load(f)
+    try:
+        with open(path) as f:
+            cfg = yaml.safe_load(f)
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        return {"ok": False, "errors": [f"cannot be read: {error}"], "notes": [], "steps": [], "sensors": 0}
     if not isinstance(cfg, dict):
         return {"ok": False, "errors": ["top-level YAML is not a mapping"], "notes": [],
                 "steps": [], "sensors": 0}

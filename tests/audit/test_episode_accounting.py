@@ -473,6 +473,7 @@ def test_hourly_throughput_counts_what_each_attempt_recorded(manager, tmp_path):
         rows = csv.writer(target)
         rows.writerow(["job_id", "attempt_id", "agent", "status"])
         rows.writerows([attempts[0]["id"], f"attempt-{number}", "tcp", "Completed"] for number in (0, 0, 0, 0, 0, 0, 1))
+    (tmp_path / "logs").mkdir()
     result = subprocess.run([sys.executable, str(ROOT / "tools/figure_data_export.py"), "--harvest", str(harvest),
                              "--logs", str(tmp_path / "logs"), "--out", str(tmp_path / "figures")],
                             capture_output=True, text=True, env=dict(os.environ, STATE_DIR=str(manager.state_dir)))

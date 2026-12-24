@@ -40,6 +40,8 @@ def main():
 
     print(f'Reading {args.input} ...')
     count = 0
+    if not os.path.isfile(args.input):
+        sys.exit(f'Input file not found: {args.input}')
     for obj in samples(args.input):
         ts_str = obj.get('ts')
         gpu_idx = obj.get('index')
@@ -63,6 +65,8 @@ def main():
 
     print(f'Total samples processed: {count}')
     print(f'Unique (gpu, bin) buckets: {len(buckets)}')
+    if not buckets:
+        sys.exit(f'No GPU utilization data in {args.input}; {args.output} was not written')
 
     # Aggregate each bucket (mean)
     rows = []

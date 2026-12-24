@@ -106,8 +106,9 @@ from pathlib import Path
 # so illumination can be analysed apart from precipitation/fog downstream.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
-from attempt_history import CLOCK_SLACK_SEC, epoch, queue_record, stamp, written_before_queue  # noqa: E402
+from attempt_history import CLOCK_SLACK_SEC, archive_of, epoch, queue_record, stamp, written_before_queue  # noqa: E402
 from classify_outcomes import record_rank  # noqa: E402
+from given_paths import directory  # noqa: E402
 from route_geometry import geometry_ids
 
 
@@ -189,7 +190,7 @@ def load_finished_jobs(queue_path):
       is that attempt's work, whatever the job has done since.
     """
     queue_path = Path(queue_path)
-    completed_path = queue_path.parent / "completed_jobs.json"
+    completed_path = archive_of(queue_path)
 
     by_id = {}
     attempts_by_job = {}
@@ -831,7 +832,7 @@ def main(argv):
                     help="output dir for per_route_results.csv/.json (default: paper_artifacts)")
     ap.add_argument("--dataset-dir", default=os.environ.get("DATASET_DIR", "dataset"),
                     help="dataset root where results.json live (default: dataset)")
-    ap.add_argument("--routes-dir", help="route XML directory for this campaign")
+    ap.add_argument("--routes-dir", type=directory, help="route XML directory for this campaign")
     ap.add_argument("--all-campaigns", action="store_true",
                     help="also harvest output that an earlier queue left at the same paths "
                          "(by default only what this queue's own attempts wrote is harvested)")
@@ -847,8 +848,9 @@ def main(argv):
         print(f"Wrote {listing} (the result files counted above as older than the queue, "
               f"or as holding more driving than their attempt lasted)")
     if not rows:
-        print(f"error: {args.queue} {'has no route results' if os.path.exists(args.queue) else 'does not exist'}; "
-              f"no harvest was written", file=sys.stderr)
+        reason = f"no route results of {args.queue} under {args.dataset_dir}" if os.path.exists(args.queue) \
+            else f"{args.queue} does not exist"
+        print(f"error: {reason}; no harvest was written", file=sys.stderr)
         return 1
     return 0
 

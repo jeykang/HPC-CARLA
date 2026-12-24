@@ -57,11 +57,19 @@ class QueueRecord:
         self.last_end = max(ends) if ends and not running else None      # None: not over yet
 
 
+def archive_of(queue_path):
+    """The finished attempts of a queue: `completed_jobs.json` beside `job_queue.json`, and
+    `completed_jobs.<tag>.json` beside a copy of a queue called `job_queue.<tag>.json`."""
+    queue_path = Path(queue_path)
+    tag = queue_path.name[len("job_queue"):] if queue_path.name.startswith("job_queue") else ".json"
+    return queue_path.with_name("completed_jobs" + tag)
+
+
 def queue_record(queue_path):
     """Read the record of `job_queue.json` and the `completed_jobs.json` beside it."""
     queue_path = Path(queue_path)
     rows, campaign, created = [], None, None
-    for path in (queue_path.parent / "completed_jobs.json", queue_path):
+    for path in (archive_of(queue_path), queue_path):
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
