@@ -51,6 +51,22 @@ def malformed_settings(env=os.environ) -> List[str]:
     return wrong
 
 
+def submission_environment(env=os.environ):
+    """What `sbatch` may hand on to the job that it submits.
+
+    It hands on every SLURM_* variable, whatever its --export says. Inside a job they describe
+    that one. SLURM replaces the ones that it sets for the new job, and `srun` takes the others
+    for its options there: with the SLURM_NTASKS=1 of an interactive job it starts one
+    coordinator for all nodes, and SLURM_MEM_PER_CPU contradicts --mem.
+    """
+    def of_another_job(name):
+        if 'SLURM_JOB_ID' in env and (name.startswith('SLURM_') or name == 'CUDA_VISIBLE_DEVICES'):
+            return name not in ('SLURM_CONF', 'SLURM_CLUSTERS', 'SLURM_JWT')       # how to reach SLURM
+        return name in ('SLURM_GPUS_PER_NODE', 'SLURM_GPUS_ON_NODE', 'SLURM_RESTART_COUNT')
+
+    return {name: value for name, value in env.items() if not of_another_job(name)}
+
+
 def _gpus_asked_for(value):
     """GPUs in "8", "gpu:8", "a100:4" or "gpu:3090:4". Without a number at the end SLURM gives one."""
     return sum(int(item.split(':')[-1]) if item.split(':')[-1].isdigit() else 1 for item in value.split(','))
@@ -491,7 +507,9 @@ class ContinuousCLI:
                 '',
                 f"export COORDINATOR_SCRIPT={shlex.quote(str(self.coordinator_script))}",
                 'echo "Launching per-node coordinators with srun..."',
-                'srun --nodes=$NUM_NODES --ntasks-per-node=1 bash -c \'',
+                '# (The number of tasks is said as well: srun would take it from SLURM_NTASKS, which can be',
+                '# that of the job from inside which this one was submitted.)',
+                'srun --nodes=$NUM_NODES --ntasks=$NUM_NODES --ntasks-per-node=1 bash -c \'',
                 '  set -e',
                 '  export NODE_ID=${SLURM_NODEID:-0}',
                 '  export NODE_NAME=${SLURMD_NODENAME:-$(hostname)}',
@@ -648,7 +666,7 @@ class ContinuousCLI:
             print("Initializing job queue...")
             ready = self.reset(agents, weather, routes, smoke=smoke, limit=limit)
         else:
-            ready = self._filters_match_queue(agents, weather, routes)
+            ready = self._records_are_readable() and self._filters_match_queue(agents, weather, routes)
         if not ready:
             if use_slurm:
                 script_to_submit.unlink()       # it would run on whatever queue there is
@@ -664,12 +682,9 @@ class ContinuousCLI:
                 print(f"  {directive}")
             print()
             
-            # Submit the job. Inside an interactive job the environment describes that one, and
-            # sbatch hands it on; SLURM replaces only what it sets for the new job.
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ('SLURM_GPUS_PER_NODE', 'SLURM_GPUS_ON_NODE', 'SLURM_RESTART_COUNT')}
+            # Submit the job
             result = subprocess.run(['sbatch', str(script_to_submit)], 
-                                  capture_output=True, text=True, env=env)
+                                  capture_output=True, text=True, env=submission_environment())
             if result.returncode == 0:
                 job_id = result.stdout.strip().split()[-1]
                 print(f"✓ Job submitted: {job_id}")
@@ -802,6 +817,19 @@ class ContinuousCLI:
                 print("Waiting for an earlier coordinator on this machine to end...", flush=True)
                 told = True
             time.sleep(0.05)
+
+    def _records_are_readable(self) -> bool:
+        """Refuse a start on a damaged queue or history. A job would end as soon as it has its nodes."""
+        from manage_continuous import ContinuousManager
+        manager = ContinuousManager(self.state_dir)
+        try:
+            manager._with_lock(lambda: (manager._read_queue(),
+                                        manager.completed_file.exists() and manager._read_history()))
+            return True
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"✗ Cannot start: {exc}\n  With --reset, `start` begins with a new queue and keeps the old "
+                  f"files.", file=sys.stderr)
+            return False
 
     def _filters_match_queue(self, agents, weather, routes) -> bool:
         """Refuse a start whose filters the existing queue would silently ignore.

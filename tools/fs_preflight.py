@@ -127,22 +127,19 @@ def stop(step):
 
 
 def measure(directory, nodes, tasks_per_node, rounds, timeout, launcher="srun", settle=None, timed=5,
-            no_lock=False, seconds=None, allocation=None):
+            no_lock=False, seconds=None):
     """Run the self-test in `directory` on `nodes` nodes. Returns what the tasks reported.
 
     `timed`: how many of a task's stale reads are followed until the file
     catches up (the task holds the lock meanwhile; none in a control run).
     `seconds`: a task starts no new round after that long, so a slow filesystem
     gives a shorter measurement and not a longer wait. `timeout` ends the step.
-    `allocation`: how many nodes the job has, when that can be more than `nodes`.
     """
     directory = os.path.abspath(str(directory))
     os.makedirs(directory)            # here, before any node looks the name up
-    # The step that starts the coordinators has this shape. On a part of the
-    # allocation the number of step tasks is said too, in case the job carries one.
-    step_shape = ["--nodes=%d" % nodes, "--ntasks-per-node=1"]
-    if allocation and nodes < allocation:
-        step_shape.insert(1, "--ntasks=%d" % nodes)
+    # The step that starts the coordinators has this shape. The number of tasks is
+    # said, because the environment of the job can carry another one.
+    step_shape = ["--nodes=%d" % nodes, "--ntasks=%d" % nodes, "--ntasks-per-node=1"]
     command = [launcher] + step_shape + [
         "bash", "-c", NODE_SCRIPT, "fs-check",
         os.path.abspath(selftest.__file__), directory, str(tasks_per_node), str(rounds),
@@ -405,7 +402,7 @@ def check(args):
             % (pause, tasks, nodes, rounds, int(tasks * rounds * pause)))
         again = measure(scratch / "paused", nodes, args.tasks_per_node, rounds,
                         max(args.timeout or 180.0, 3 * tasks * rounds * pause), args.launcher, settle=pause,
-                        timed=max(1, 20 // tasks), allocation=args.nodes)
+                        timed=max(1, 20 // tasks))
         second, second_reasons = assess(again, read_totals(scratch / "paused", again["rounds"], settle=pause),
                                         least_handoffs=3)
         record["run_with_pause"] = dict(again, pause_sec=pause, verdict=second, reasons=second_reasons)

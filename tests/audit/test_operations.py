@@ -33,18 +33,21 @@ def test_node_range(tmp_path, monkeypatch, request_nodes):
     cfg.nodes, cfg.gpus_per_node = request_nodes, 1
     script = cli.generate_slurm_script(cfg)
     # Execute the generated payload once per *requested* node in the grant.
+    # It takes the number of tasks from the environment unless it is told one, and needs no
+    # more nodes than tasks. The job was submitted from inside another one, which had one task.
     launcher = tmp_path / "srun"
     launcher.write_text(
-        "#!/bin/bash\nset -eu\nnodes=$SLURM_NNODES\n"
+        "#!/bin/bash\nset -eu\nnodes=$SLURM_NNODES tasks=$SLURM_NTASKS\n"
         "while [[ $1 == --* ]]; do\n"
-        '  case "$1" in --nodes=*) nodes=${1#*=} ;; --ntasks-per-node=1) ;; *) exit 91 ;; esac\n'
+        '  case "$1" in --nodes=*) nodes=${1#*=} ;; --ntasks=*) tasks=${1#*=} ;; --ntasks-per-node=1) ;; *) exit 91 ;; esac\n'
         "  shift\ndone\n"
-        'for ((n=0; n<nodes; n++)); do SLURM_NODEID=$n "$@"; done\n'
+        'for ((n=0; n<nodes && n<tasks; n++)); do SLURM_NODEID=$n "$@"; done\n'
     )
     launcher.chmod(0o755)
     env = dict(
         os.environ,
         SLURM_NNODES="2",
+        SLURM_NTASKS="1",
         SLURM_JOB_ID="101",
         SLURM_GPUS_PER_NODE="1",
         PATH=str(tmp_path) + ":" + os.environ["PATH"],

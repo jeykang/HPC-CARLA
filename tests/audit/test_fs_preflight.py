@@ -160,17 +160,17 @@ def test_no_argument_of_the_step_is_empty(tool, state, launcher, tmp_path, setti
     tool.measure(state / "run", nodes=2, tasks_per_node=2, rounds=5, timeout=60, launcher=recorder, **settings)
     count, *arguments = (tmp_path / "bin" / "arguments").read_text().split("\n")[:-1]
     script = arguments.index(tool.NODE_SCRIPT)
-    expect(arguments[:script], ["--nodes=2", "--ntasks-per-node=1", "bash", "-c"], "launcher options")
+    expect(arguments[:script], ["--nodes=2", "--ntasks=2", "--ntasks-per-node=1", "bash", "-c"], "launcher options")
     expect((int(count), len(arguments[script + 1:]), all(arguments[script + 1:])), (len(arguments), 9, True),
            f"arguments counted by the launcher, arguments after the script, none empty ({arguments[script + 1:]})")
 
 
-def test_step_on_a_part_of_the_allocation_names_its_tasks(tool, state, launcher, tmp_path):
-    tool.measure(state / "whole", nodes=3, tasks_per_node=1, rounds=2, timeout=60, launcher=launcher(), allocation=3)
-    expect((tmp_path / "bin" / "step_tasks").exists(), False, "--ntasks given for a step on every node")
-    found = tool.measure(state / "part", nodes=2, tasks_per_node=1, rounds=2, timeout=60, launcher=launcher(), allocation=3)
+# The environment of the job can carry the number of tasks of another one, and `srun` takes
+# it from there. The check then ran on one node, and compared nothing.
+def test_step_names_its_tasks(tool, state, launcher, tmp_path):
+    found = tool.measure(state / "run", nodes=2, tasks_per_node=1, rounds=2, timeout=60, launcher=launcher())
     expect(((tmp_path / "bin" / "step_tasks").read_text().strip(), found["hosts"]), ("2", ["node-1", "node-2"]),
-           "--ntasks and hosts of a step on two of three nodes")
+           "--ntasks and hosts of the step")
 
 
 # A slow filesystem gives a shorter measurement, not a longer wait before the job starts.
@@ -465,7 +465,7 @@ def staged(tool, state, monkeypatch, capsys):
         queue = list(runs)
 
         def measure(directory, nodes, tasks_per_node, rounds, timeout, launcher="srun", settle=None, timed=5,
-                    no_lock=False, seconds=None, allocation=None):
+                    no_lock=False, seconds=None):
             calls.append({"nodes": nodes, "rounds": rounds, "settle": settle, "timeout": timeout, "timed": timed})
             return queue[0][0]
 

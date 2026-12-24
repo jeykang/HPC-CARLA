@@ -615,6 +615,26 @@ def test_start_refuses_while_a_lock_overlap_is_on_record(queued, manager, capsys
     assert "fs_lock_selftest.py" in capsys.readouterr().err
 
 
+# A job on a damaged queue ends as soon as it has its nodes, for which it can have waited for
+# hours. `start` submitted it without a word.
+@pytest.mark.parametrize("name", ["job_queue.json", "completed_jobs.json", ".terminal-commit.json"])
+@pytest.mark.parametrize("use_slurm", [True, False])
+def test_start_refuses_damaged_records(queued, manager, monkeypatch, capsys, name, use_slurm):
+    monkeypatch.setattr("manage_continuous.time.sleep", lambda seconds: None)     # between two reads of the queue
+    (manager.state_dir / name).write_text('{"jobs": [')
+    with (
+        patch.object(queued, "check_prerequisites", return_value=True),
+        patch.object(queued, "_setup_eval_env"),
+        patch("continuous_cli.shutil.which", return_value="/usr/bin/sbatch"),
+        patch("continuous_cli.subprocess.run", side_effect=AssertionError("nothing may be submitted")),
+        patch("continuous_cli.subprocess.Popen", side_effect=AssertionError("nothing may be started")),
+    ):
+        expect(queued.start(use_slurm=use_slurm), False, "result of the start")
+    said = capsys.readouterr().err
+    assert str(manager.state_dir / name) in said and "--reset" in said, said
+    expect(list(queued.log_dir.glob("slurm_submission*")), [], "scripts left behind")
+
+
 def test_submission_is_recorded_for_stop(queued, manager):
     from continuous_cli import SLURMConfig
 
@@ -770,18 +790,29 @@ def test_job_starts_a_worker_for_each_gpu_it_asked_for(cli, slurm_says, workers)
     assert f"workers: {workers} of {workers}\n" in done.stdout, done.stdout + done.stderr
 
 
-def test_submitted_job_does_not_inherit_the_counts_of_the_one_around_it(cli, monkeypatch, tmp_path):
+# With the SLURM_NTASKS of the interactive job, `srun` started one coordinator for all nodes of
+# the new one, and SLURM_MEM_PER_CPU contradicts --mem. Outside of a job, such a variable is a
+# setting of the user or of the cluster.
+@pytest.mark.parametrize("inside_a_job", [True, False])
+def test_submitted_job_does_not_inherit_the_settings_of_the_one_around_it(cli, monkeypatch, tmp_path, inside_a_job):
     sbatch = tmp_path / "bin" / "sbatch"
     sbatch.parent.mkdir()
     sbatch.write_text('#!/bin/bash\nenv > "$STATE_DIR/environment"\necho "Submitted batch job 78"\n')
     sbatch.chmod(0o755)
     monkeypatch.setenv("PATH", f"{sbatch.parent}:{os.environ['PATH']}")
-    for name, value in dict(SLURM_GPUS_PER_NODE=1, SLURM_GPUS_ON_NODE=1, SLURM_RESTART_COUNT=2, SLURM_CONF="/etc/s").items():
+    of_the_job = dict(SLURM_GPUS_PER_NODE=1, SLURM_GPUS_ON_NODE=1, SLURM_RESTART_COUNT=2)
+    settings = dict(SLURM_NTASKS=1, SLURM_MEM_PER_CPU=4000, CUDA_VISIBLE_DEVICES=3)
+    how_to_reach_slurm = dict(SLURM_CONF="/etc/s", SLURM_CLUSTERS="c", SLURM_JWT="t")
+    for name, value in dict(of_the_job, **settings, **how_to_reach_slurm).items():
         monkeypatch.setenv(name, str(value))
+    if inside_a_job:
+        monkeypatch.setenv("SLURM_JOB_ID", "77")
     with patch.object(cli, "check_prerequisites", return_value=True), patch.object(cli, "reset", return_value=True):
         assert cli.start(use_slurm=True, slurm_config=slurm_options())
-    given = (cli.state_dir / "environment").read_text().splitlines()
-    expect([line for line in given if line.startswith("SLURM_")], ["SLURM_CONF=/etc/s"], "SLURM's variables")
+    given = dict(line.split("=", 1) for line in (cli.state_dir / "environment").read_text().splitlines() if "=" in line)
+    kept = how_to_reach_slurm if inside_a_job else dict(settings, **how_to_reach_slurm)
+    expect({name: value for name, value in given.items() if name.startswith(("SLURM_", "CUDA_"))},
+           {name: str(value) for name, value in kept.items()}, "SLURM's variables")
 
 
 # The queue had been replaced by then.
