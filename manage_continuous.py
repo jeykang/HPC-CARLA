@@ -565,12 +565,14 @@ class ContinuousManager:
         route_scores = self._route_scores(j['route'] for j in combinations)
 
         def _reset(combinations):
-            previous = None
             if self.queue_file.exists():
-                with self.queue_file.open() as f:
-                    previous = json.load(f)
-                existing = previous['jobs']
-                if any(j.get('status') == 'running' and self._attempt_is_live(j) for j in existing):
+                try:
+                    started = [j['id'] for j in self._read_queue()['jobs'] if j.get('status') == 'running']
+                except (RuntimeError, KeyError, TypeError, AttributeError) as exc:
+                    # A damaged queue can be replaced as well. Whoever works on a job holds its lock.
+                    print(f"The queue is damaged: {exc}")
+                    started = [int(lock.stem) for lock in (self.state_dir / 'worker_locks').glob('*.lock')]
+                if any(self._attempt_is_live({'id': job_id}) for job_id in started):
                     raise RuntimeError("Cannot reset while workers own running jobs")
             # Cap total jobs, interleaving by agent so a small limit stays balanced.
             if limit and limit > 0 and len(combinations) > limit:

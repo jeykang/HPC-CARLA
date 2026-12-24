@@ -70,7 +70,8 @@ comparison fair.
 > **`--gres` vs `--gpus-per-node`:** the CLI emits `--gpus-per-node=N`. If your SLURM
 > only accepts `--gres=gpu:N`, put `"--gres=gpu:$SLURM_GPUS_PER_NODE"` into `SLURM_EXTRA`
 > (for `continuous_cli.py start`: `--slurm-extra=--gres=gpu:8`). It then replaces the
-> `--gpus-per-node` line.
+> `--gpus-per-node` line. The same goes for a GPU type: `"--gres=gpu:a100:4"` or
+> `"--gpus-per-node=a100:4"`, with the number from the block.
 >
 > **From inside an interactive job** (`salloc`, `srun --pty bash`) the script ignores the
 > variables `SLURM_NODELIST` and `SLURM_GPUS_PER_NODE`, because SLURM sets them to what that

@@ -93,6 +93,7 @@ def test_command_line_follows_the_campaign_of_the_environment(tmp_path, monkeypa
 def test_checking_a_configuration_leaves_no_directories(tmp_path, monkeypatch):
     import continuous_cli
 
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")           # Python's own files do not count
     for name in ("STATE_DIR", "LOG_DIR", "DATASET_DIR", "PROJECT_ROOT"):
         monkeypatch.delenv(name, raising=False)
     project = tmp_path / "project"
@@ -664,18 +665,58 @@ def slurm_options(*given):
 
 
 # The cluster guide says to give --gres as an extra option to a SLURM that takes nothing
-# else. The script then asked for the GPUs twice, in both ways.
-@pytest.mark.parametrize("given, directive, workers", [
-    (["--slurm-gpus=4"], "--gpus-per-node=4", 4),
-    (["--slurm-gpus=4", "--slurm-extra=--gres=gpu:4"], "--gres=gpu:4", 4),
-    (["--slurm-extra=--gres=gpu:l40s:2"], "--gres=gpu:l40s:2", 2),
-    ([], "--gres=gpu:8", 8),
-])
-def test_gres_takes_the_place_of_our_own_request(cli, given, directive, workers):
+# else. The script then asked for the GPUs twice, in both ways. A type can consist of digits
+# (`start` ended with a TypeError), and SLURM reads only the last of several --gres lines.
+@pytest.mark.parametrize("given, directives, workers", [
+    (["--slurm-gpus=4"], ["--gpus-per-node=4"], 4),
+    (["--slurm-gpus=4", "--slurm-extra=--gres=gpu:4"], ["--gres=gpu:4"], 4),
+    (["--slurm-extra=--gres=gpu:l40s:2"], ["--gres=gpu:l40s:2"], 2),
+    (["--slurm-extra=--gres=gpu:3090:4"], ["--gres=gpu:3090:4"], 4),
+    (["--slurm-extra=--gres=gpu:a100"], ["--gres=gpu:a100"], 1),
+    (["--slurm-extra=--gres=gpu:a100:2,gpu:3090:1,nvme:9"], ["--gres=gpu:a100:2,gpu:3090:1,nvme:9"], 3),
+    (["--slurm-extra=--gres=gpu:4", "--slurm-extra=--gres=nvme:1"], ["--gres=gpu:4,nvme:1"], 4),
+    (["--slurm-extra=--gres=nvme:1"], ["--gres=nvme:1,gpu:8"], 8),
+    (["--slurm-gpus=4", "--slurm-extra=--gres=nvme:1"], ["--gres=nvme:1", "--gpus-per-node=4"], 4),
+    (["--slurm-extra=--gpus-per-node=3090:4"], ["--gpus-per-node=3090:4"], 4),
+    ([], ["--gres=gpu:8"], 8),
+], ids=lambda value: " ".join(value).replace("--slurm-", "").replace("extra=--", "") or "nothing" if isinstance(value, list) else "")
+def test_gpus_are_asked_for_once(cli, given, directives, workers):
     script = cli.generate_slurm_script(slurm_options(*given)).read_text()
-    asked = [line for line in script.splitlines() if line.startswith("#SBATCH") and "gpu" in line and "output" not in line]
-    expect(asked, [f"#SBATCH {directive}"], "GPUs asked for")
+    asked = [line for line in script.splitlines() if line.startswith(("#SBATCH --gres", "#SBATCH --gpus"))]
+    expect(asked, [f"#SBATCH {directive}" for directive in directives], "GPUs asked for")
     assert f"export GPUS_PER_NODE={workers}\n" in script
+
+
+# `start --slurm` typed in an interactive job with one GPU: that job's count arrived in the
+# new one, which has eight, and seven of them had no worker. (SLURM sets the variable anew
+# only for a job that asks with --gpus-per-node.)
+@pytest.mark.parametrize("slurm_says, workers", [
+    ({"SLURM_GPUS_PER_NODE": "1", "SLURM_GPUS_ON_NODE": "4"}, 4),
+    ({"SLURM_GPUS_PER_NODE": "1"}, 4),
+    ({"SLURM_GPUS_ON_NODE": "2"}, 2),            # submitted again by hand, with fewer
+    ({"SLURM_GPUS_ON_NODE": "8"}, 4),            # an exclusive node: all of its GPUs
+    ({"SLURM_GPUS_ON_NODE": ""}, 4),
+])
+def test_job_starts_a_worker_for_each_gpu_it_asked_for(cli, slurm_says, workers):
+    cli.coordinator_script.write_text('echo "workers: $GPUS_PER_NODE of $NUM_GPUS"\n')
+    script = cli.generate_slurm_script(slurm_options("--slurm-extra=--gres=gpu:4"))
+    done = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=dict(
+        os.environ, SLURM_JOB_ID="77", SLURM_NNODES="1", **slurm_says))
+    assert f"workers: {workers} of {workers}\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_submitted_job_does_not_inherit_the_counts_of_the_one_around_it(cli, monkeypatch, tmp_path):
+    sbatch = tmp_path / "bin" / "sbatch"
+    sbatch.parent.mkdir()
+    sbatch.write_text('#!/bin/bash\nenv > "$STATE_DIR/environment"\necho "Submitted batch job 78"\n')
+    sbatch.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{sbatch.parent}:{os.environ['PATH']}")
+    for name, value in dict(SLURM_GPUS_PER_NODE=1, SLURM_GPUS_ON_NODE=1, SLURM_RESTART_COUNT=2, SLURM_CONF="/etc/s").items():
+        monkeypatch.setenv(name, str(value))
+    with patch.object(cli, "check_prerequisites", return_value=True), patch.object(cli, "reset", return_value=True):
+        assert cli.start(use_slurm=True, slurm_config=slurm_options())
+    given = (cli.state_dir / "environment").read_text().splitlines()
+    expect([line for line in given if line.startswith("SLURM_")], ["SLURM_CONF=/etc/s"], "SLURM's variables")
 
 
 # The queue had been replaced by then.
@@ -685,7 +726,7 @@ def test_contradicting_requests_are_refused_before_a_reset(queued, manager, caps
             patch("continuous_cli.shutil.which", return_value="/usr/bin/sbatch"):
         assert not queued.start(use_slurm=True, reset_queue=True,
                                 slurm_config=slurm_options("--slurm-gpus=8", "--slurm-extra=--gres=gpu:4"))
-    assert "4 GPU(s) per node and --slurm-gpus for 8" in capsys.readouterr().err
+    assert "--slurm-gpus asks for 8 GPU(s) per node; --gres=gpu:4 asks for 4" in capsys.readouterr().err
     expect(manager.queue_file.read_text(), before, "the queue")
 
 

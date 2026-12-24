@@ -51,6 +51,11 @@ def malformed_settings(env=os.environ) -> List[str]:
     return wrong
 
 
+def _gpus_asked_for(value):
+    """GPUs in "8", "gpu:8", "a100:4" or "gpu:3090:4". Without a number at the end SLURM gives one."""
+    return sum(int(item.split(':')[-1]) if item.split(':')[-1].isdigit() else 1 for item in value.split(','))
+
+
 class SLURMConfig:
     """SLURM job configuration"""
     def __init__(self):
@@ -59,6 +64,7 @@ class SLURMConfig:
         self.nodelist = None
         self.exclude = None
         self.gpus_per_node = None
+        self.typed_gpus = None      # the value of a --gpus-per-node given as an extra option ("a100:4")
         self.gres = None
         self.time = None
         self.partition = None
@@ -89,8 +95,8 @@ class SLURMConfig:
             directives.append(f"#SBATCH --exclude={self.exclude}")
         if self.gres:
             directives.append(f"#SBATCH --gres={self.gres}")
-        elif self.gpus_per_node:
-            directives.append(f"#SBATCH --gpus-per-node={self.gpus_per_node}")
+        if self.typed_gpus or (self.gpus_per_node and not self.gpus_in_gres()):
+            directives.append(f"#SBATCH --gpus-per-node={self.typed_gpus or self.gpus_per_node}")
         if self.time:
             directives.append(f"#SBATCH --time={self.time}")
         if self.partition:
@@ -125,6 +131,19 @@ class SLURMConfig:
             directives.append(directive)
         
         return directives
+
+    def gpus_in_gres(self):
+        """The part of --gres that asks for GPUs; it can ask for other things too ("nvme:1,gpu:8")."""
+        return ','.join(item for item in (self.gres or '').split(',') if item.split(':')[0] == 'gpu')
+
+    def gpu_count(self):
+        """GPUs per node, or None if no option asks for any. Refuses options that contradict each other."""
+        asked = {"--slurm-gpus": str(self.gpus_per_node or ''), f"--gres={self.gres}": self.gpus_in_gres(),
+                 f"--gpus-per-node={self.typed_gpus}": self.typed_gpus}
+        counts = {option: _gpus_asked_for(value) for option, value in asked.items() if value}
+        if len(set(counts.values())) > 1 or 0 in counts.values():
+            raise ValueError("; ".join(f"{option} asks for {n} GPU(s) per node" for option, n in counts.items()))
+        return next(iter(counts.values()), None)
     
     @classmethod
     def from_args(cls, args):
@@ -159,12 +178,15 @@ class SLURMConfig:
         if hasattr(args, 'slurm_mail_user') and args.slurm_mail_user:
             config.mail_user = args.slurm_mail_user
         for option in getattr(args, 'slurm_extra', None) or ():
-            # For a SLURM that takes only --gres: in place of our --gpus-per-node, not beside it
-            gres = re.fullmatch(r'(?:#SBATCH\s+)?--gres=(\S*gpu\S*)', option.strip())
-            if gres:
-                config.gres = gres.group(1)
-            else:
+            # A request for GPUs, for a certain type or for a SLURM that takes only --gres, goes in
+            # place of our own, not beside it. Of two --gres lines SLURM would use only the last.
+            given = re.fullmatch(r'(?:#SBATCH\s+)?--(gres|gpus-per-node)=(\S+)', option.strip())
+            if not given:
                 config.extra_directives.append(option)
+            elif given.group(1) == 'gres':
+                config.gres = ','.join(filter(None, (config.gres, given.group(2))))
+            else:
+                config.typed_gpus = given.group(2)
         
         return config
 
@@ -245,20 +267,11 @@ class ContinuousCLI:
         if not slurm_config.time:
             slurm_config.time = "72:00:00"
         
-        # Default GPUs if not specified
-        if not slurm_config.gpus_per_node and not slurm_config.gres:
-            slurm_config.gres = "gpu:8"
-        
-        # Calculate GPU counts for environment setup
-        gpus_per_node = slurm_config.gpus_per_node
-        if slurm_config.gres:
-            # "gpu:8", or with a type "gpu:a100:8". Without a number SLURM gives one.
-            match = re.search(r'gpu(?::[^:,]*[^:,\d][^:,]*)?(?::(\d+))?(?=,|$)', slurm_config.gres)
-            wanted = int(match.group(1) or 1) if match else gpus_per_node
-            if gpus_per_node and wanted != gpus_per_node:
-                raise ValueError(f"--gres={slurm_config.gres} asks for {wanted} GPU(s) per node and "
-                                 f"--slurm-gpus for {gpus_per_node}")
-            gpus_per_node = wanted
+        # GPUs per node, 8 if not specified
+        gpus_per_node = slurm_config.gpu_count()
+        if gpus_per_node is None:
+            gpus_per_node = 8
+            slurm_config.gres = ','.join(filter(None, (slurm_config.gres, "gpu:8")))
         
         # Calculate number of nodes and total GPUs
         num_nodes = 1
@@ -348,9 +361,11 @@ class ContinuousCLI:
             '    if [ -n "$SLURM_NNODES" ]; then',
             '        export NUM_NODES=$SLURM_NNODES',
             '    fi',
-            '    if [ -n "$SLURM_GPUS_PER_NODE" ]; then',
-            '        # Parse SLURM GPU string (e.g., "gpu:8" or just "8")',
-            '        export GPUS_PER_NODE=$(echo $SLURM_GPUS_PER_NODE | grep -oE "[0-9]+$")',
+            '    # Fewer GPUs than asked for above, if the script was submitted again with other options.',
+            '    # (More are not ours to use: an exclusive node can come with all of its GPUs. And',
+            '    # SLURM_GPUS_PER_NODE can be that of the job from inside which this one was submitted.)',
+            '    if [[ "$SLURM_GPUS_ON_NODE" =~ ^[1-9][0-9]*$ ]] && (( SLURM_GPUS_ON_NODE < GPUS_PER_NODE )); then',
+            '        export GPUS_PER_NODE=$SLURM_GPUS_ON_NODE',
             '    fi',
             '    # Recalculate total GPUs based on actual SLURM allocation',
             '    export NUM_GPUS=$((GPUS_PER_NODE * NUM_NODES))',
@@ -649,9 +664,12 @@ class ContinuousCLI:
                 print(f"  {directive}")
             print()
             
-            # Submit the job
+            # Submit the job. Inside an interactive job the environment describes that one, and
+            # sbatch hands it on; SLURM replaces only what it sets for the new job.
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ('SLURM_GPUS_PER_NODE', 'SLURM_GPUS_ON_NODE', 'SLURM_RESTART_COUNT')}
             result = subprocess.run(['sbatch', str(script_to_submit)], 
-                                  capture_output=True, text=True)
+                                  capture_output=True, text=True, env=env)
             if result.returncode == 0:
                 job_id = result.stdout.strip().split()[-1]
                 print(f"✓ Job submitted: {job_id}")

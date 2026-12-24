@@ -190,6 +190,24 @@ def test_active_lease_blocks_reset_and_reclaim(tmp_path, monkeypatch):
     assert manager.reclaim_stale(0) == (0, 1)
 
 
+# A damaged queue ends every other command, and `reset` as well, which is there to replace it.
+@pytest.mark.parametrize("damaged", ['{"jobs": [', '{"jobs": [{"status": "running"}]}', '{}'])
+def test_a_damaged_queue_can_be_replaced(tmp_path, monkeypatch, damaged):
+    monkeypatch.setenv("PROJECT_ROOT", str(ROOT))
+    monkeypatch.setattr("manage_continuous.time.sleep", lambda seconds: None)    # between two reads of it
+    manager = ContinuousManager(tmp_path / "state")
+    manager.queue_file.write_text(damaged)
+    with manager._attempt_lock(7) as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="Cannot reset while workers own"):
+            manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"])
+        assert manager.queue_file.read_text() == damaged
+    assert manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"]) == 1
+    assert [job["status"] for job in json.loads(manager.queue_file.read_text())["jobs"]] == ["pending"]
+    kept, = (tmp_path / "state" / "previous_queues").iterdir()
+    assert (kept / "job_queue.json").read_text() == damaged
+
+
 def test_launcher_checks_selected_image_before_reset_and_propagates_failures(tmp_path):
     project = tmp_path / "project"
     project.mkdir()

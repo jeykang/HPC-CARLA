@@ -648,8 +648,10 @@ agents. **None of them has run on a cluster yet.**
   session in which an earlier `start --local` had ended, and did not find a job that SLURM had put back in
   its queue. `start` now refuses settings that are not numbers, and hands on those that used to stay on the
   login node, such as `COVERAGE_QUOTA` and `HPC_CARLA_COLLECT_DATA`. `--slurm-extra` takes options that begin
-  with a dash (`--slurm-extra=--constraint=v100`), and `--slurm-extra=--gres=gpu:8` replaces
-  `--gpus-per-node`.
+  with a dash (`--slurm-extra=--constraint=v100`). A request for GPUs given that way, such as
+  `--slurm-extra=--gres=gpu:8` or `--slurm-extra=--gpus-per-node=a100:4`, replaces the launcher's own.
+  Typed inside an interactive job, `start --slurm` took that job's number of GPUs for the new one, which
+  then used a single GPU of eight. `reset` can now also replace a damaged queue.
 - **Directories outside the project.** `DATASET_DIR` and `HPC_CARLA_STAGE_ROOT` are bound into the
   evaluator's container. Before, they were missing there unless the site binds them for every container.
 - **Metrics.** The GPU and system files are continued in a new file at `METRICS_ROTATE_MB` (100), and the old

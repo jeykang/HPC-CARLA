@@ -53,10 +53,15 @@ NUM_GPUS=0
 if [[ -n "${GPU_LIST}" ]]; then
   IFS=',' read -ra GARR <<< "$GPU_LIST"; NUM_GPUS="${#GARR[@]}"
 elif [[ -n "${SB[gpus-per-node]}" ]]; then
-  NUM_GPUS="${SB[gpus-per-node]}"
+  NUM_GPUS="${SB[gpus-per-node]##*:}"      # 4, or with a type a100:4
 elif [[ -n "${SB[gres]}" ]]; then
-  # expect forms like gpu:8 or gpu:a100:4
-  g="$(echo "${SB[gres]}" | awk -F: '{print $NF}')"; [[ "$g" =~ ^[0-9]+$ ]] && NUM_GPUS="$g" || NUM_GPUS=1
+  # gpu:8 or gpu:a100:4, perhaps with other things (nvme:1,gpu:8)
+  IFS=',' read -ra wanted <<< "${SB[gres]}"
+  for item in "${wanted[@]}"; do
+    if [[ "$item" =~ ^gpu(:|$) ]]; then
+      g="${item##*:}"; if [[ "$g" =~ ^[0-9]+$ ]]; then NUM_GPUS=$(( NUM_GPUS + g )); else NUM_GPUS=$(( NUM_GPUS + 1 )); fi
+    fi
+  done
 else
   NUM_GPUS=1
 fi
@@ -124,6 +129,7 @@ launch_one () {
     gpu_list="${gpu_list%,}"
   fi
   export SLURM_GPUS_PER_NODE="$NUM_GPUS"
+  export SLURM_GPUS_ON_NODE="$NUM_GPUS"
   export SLURM_GPU_LIST="$gpu_list"
   export NUM_GPUS="$NUM_GPUS"
   export PROCS_PER_GPU="$PROCS_PER_GPU"
