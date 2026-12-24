@@ -205,6 +205,15 @@ def test_a_full_log_disk_loses_no_outcome(manager, tmp_path, window, status, att
     expect(code, 5 if kind else 1, "exit status")
 
 
+# The heading of a job reached the log only at the end, behind everything the evaluator had said:
+# `continuous_cli.py logs --job` then showed the job after it.
+def test_the_heading_of_a_job_comes_first_in_the_log(manager, tmp_path):
+    run_with(tmp_path, f"cat {tmp_path}/log > {tmp_path}/seen; echo 'the evaluator speaks'; exit 1", tmp_path / "log")
+    assert "Starting Job #0" in (tmp_path / "seen").read_text()
+    log = (tmp_path / "log").read_text()
+    assert log.index("Starting Job #0") < log.index("the evaluator speaks"), log
+
+
 # A shared filesystem can show a truncated queue for a moment.
 def test_reclaim_reads_the_queue_again_after_a_bad_read(manager, monkeypatch):
     import manage_continuous

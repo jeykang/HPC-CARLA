@@ -18,6 +18,10 @@ class NVMLUnavailable(Exception): ...
 def iso_now():
     return datetime.now(timezone.utc).isoformat()
 
+def utc_now():
+    """The time in UTC without a time zone, as the queue and the history hold it."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
 def append_event(path, event):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as stream:

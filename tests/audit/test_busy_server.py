@@ -8,11 +8,12 @@ import socket
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
 from audit_support import ROOT, ROUTE, checkpoint, expect, goes_on, read_jobs, spawn, wait_until, write_jobs
+from hpc_metrics import utc_now
 
 EVALUATOR = """\
 import os, sys, time
@@ -65,7 +66,7 @@ class Node:
         jobs = read_jobs(self.manager.queue_file)
         for job in jobs:
             if job["id"] == started_job["id"]:
-                job["start_time"] = (datetime.utcnow() - timedelta(seconds=seconds_ago)).isoformat() + "Z"
+                job["start_time"] = (utc_now() - timedelta(seconds=seconds_ago)).isoformat() + "Z"
         write_jobs(self.manager.queue_file, jobs)
 
     def jobs(self):
@@ -190,7 +191,7 @@ def test_reclaim_does_not_end_the_next_attempt(node, monkeypatch):
         jobs = read_jobs(node.manager.queue_file)
         for job in jobs:
             if job["id"] == earlier["id"]:
-                job.update(attempt_id="the next one", start_time=datetime.utcnow().isoformat() + "Z")
+                job.update(attempt_id="the next one", start_time=utc_now().isoformat() + "Z")
         write_jobs(node.manager.queue_file, jobs)
         return look(job_dir)
 
@@ -273,7 +274,7 @@ def test_a_held_job_lock_is_enough_until_the_time_limit(node, monkeypatch):
 def test_rows_of_other_gpus_are_left_alone(node):
     jobs = read_jobs(node.manager.queue_file)
     jobs[0].update(status="running", node="node-B", gpu=0, attempt_id="b", attempts=1,
-                   start_time=datetime.utcnow().isoformat() + "Z")
+                   start_time=utc_now().isoformat() + "Z")
     write_jobs(node.manager.queue_file, jobs)
     node.finish()
     expect(node.manager.run_next_job(port=node.port), 0, "exit status of this GPU's job")

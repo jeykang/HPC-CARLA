@@ -688,6 +688,10 @@ agents. **None of them has run on a cluster yet.**
   given only those that say how to reach SLURM. A job on a damaged queue ended as soon as it had its nodes;
   `start` now refuses to submit it. `reset` replaces a damaged queue or history, also when the end of an
   attempt was cut off while it was being recorded, and keeps the old files.
+- **Logs.** What the scheduler and the evaluator had printed reached the log of the worker in blocks of
+  several thousand characters, or at their end. The heading of a job came after its messages, so that
+  `logs --job` showed the job after it, and a crash or the time limit took the last block with it. Each line
+  is now written at once. On Python 3.12 and later the log no longer fills with warnings about `utcnow()`.
 - **Directories outside the project.** `DATASET_DIR` and `HPC_CARLA_STAGE_ROOT` are bound into the
   evaluator's container. Before, they were missing there unless the site binds them for every container.
 - **Metrics.** The GPU and system files are continued in a new file at `METRICS_ROTATE_MB` (100), and the old

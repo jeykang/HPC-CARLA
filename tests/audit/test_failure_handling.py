@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from audit_support import ROUTE, checkpoint, evaluate, expect, fork_and_join, read_jobs, write_jobs
+from hpc_metrics import utc_now
 
 SIM_CRASH = "Failed - Simulation crashed"
 AGENT_CRASH = "Failed - Agent crashed"
@@ -193,7 +194,7 @@ def two_jobs(tmp_path, monkeypatch):
 
 
 def running_on(node, gpu, since=0):
-    start = datetime.utcnow() - timedelta(seconds=since)
+    start = utc_now() - timedelta(seconds=since)
     return dict(status="running", node=node, gpu=gpu, attempt_id="another", attempts=1, timeout_sec=600,
                 start_time=start.isoformat() + "Z")
 
@@ -575,7 +576,7 @@ def test_other_failures_do_not_hold_an_agent_back(tmp_path, slow, statuses, rc):
 def test_all_agents_resting_changes_nothing(tmp_path):
     campaign = Campaign(tmp_path)
     jobs = read_jobs(campaign.manager.queue_file)
-    now = datetime.utcnow().isoformat() + "Z"
+    now = utc_now().isoformat() + "Z"
     for agent in ("cilrs", "tcp"):
         job = next(job for job in jobs if job["agent"] == agent)
         job.update(status="failed", failure_kind="agent", end_time=now, attempts=1)

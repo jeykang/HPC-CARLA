@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from typing import List, Dict, Any
 
 from hpc_metrics import (CAMPAIGN_ENV, append_event, evaluators_of, evaluators_on_port, find_gpucomp,
-                         kill_evaluators, running_evaluators, setting as _setting, visible_gpu_device)
+                         kill_evaluators, running_evaluators, setting as _setting, utc_now, visible_gpu_device)
 from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
 try:
@@ -194,7 +194,7 @@ class ContinuousManager:
         try:
             if not self.lock_violation_file.exists():   # keep the first record
                 _atomic_write_json(self.lock_violation_file, {
-                    'detected_at': datetime.utcnow().isoformat() + 'Z',
+                    'detected_at': utc_now().isoformat() + 'Z',
                     'detected_by': token,
                     'other_holder': intruder,
                     'state_dir': str(self.state_dir),
@@ -481,7 +481,7 @@ class ContinuousManager:
             'attempt': job.get('attempts'),
             'attempt_id': job.get('attempt_id'),
             'allocation_id': job.get('allocation_id'),
-            'created_at': datetime.utcnow().isoformat() + 'Z',
+            'created_at': utc_now().isoformat() + 'Z',
             'checkpoint': os.path.join(run_dir, 'results.json'),
         }
         _atomic_write_json(Path(save_path) / 'manifest.json', manifest)
@@ -525,7 +525,7 @@ class ContinuousManager:
             restart_dir = self.state_dir / 'restart'
             restart_dir.mkdir(parents=True, exist_ok=True)
             (restart_dir / f"{self.node_name}_gpu{gpu_id}.restart").write_text(
-                datetime.utcnow().isoformat() + 'Z ' + reason + '\n')
+                utc_now().isoformat() + 'Z ' + reason + '\n')
         except Exception as exc:
             print(f"[run] could not request a server restart for gpu {gpu_id}: {exc}", file=sys.stderr)
 
@@ -545,7 +545,7 @@ class ContinuousManager:
             "rpc_port": rpc_port,
             "tm_port": tm_port,
             "current_job": current_job,
-            "last_heartbeat": datetime.utcnow().isoformat() + 'Z'
+            "last_heartbeat": utc_now().isoformat() + 'Z'
         })
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -655,7 +655,7 @@ class ContinuousManager:
 
             _atomic_write_json(self.queue_file, {'jobs': jobs, 'total': len(jobs), 'completed': 0,
                                                  'campaign_id': campaign_id,
-                                                 'created_at': datetime.utcnow().isoformat() + 'Z',
+                                                 'created_at': utc_now().isoformat() + 'Z',
                                                  'route_difficulty': route_scores})
             
             # IMPORTANT: write an EMPTY gpu status skeleton (no fake login-node rows)
@@ -726,7 +726,7 @@ class ContinuousManager:
                 started = True
         if not started:
             return None
-        base = self.state_dir / 'previous_queues' / datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+        base = self.state_dir / 'previous_queues' / utc_now().strftime('%Y%m%dT%H%M%SZ')
         target, number, made = base, 1, False
         try:
             while True:
@@ -823,7 +823,7 @@ class ContinuousManager:
         def _reclaim():
             q = self._read_queue()
 
-            now = datetime.utcnow()
+            now = utc_now()
             terminal = []
             # A pre-journal worker may already have published its final queue row.
             history = self._read_history() if self.completed_file.exists() else {"jobs": []}
@@ -1050,7 +1050,7 @@ class ContinuousManager:
                     return float('inf')
                 try:  # beats are naive-UTC isoformat + 'Z'
                     s = str(ts).replace('Z', '').replace('+00:00', '')
-                    return (datetime.utcnow() - datetime.fromisoformat(s)).total_seconds()
+                    return (utc_now() - datetime.fromisoformat(s)).total_seconds()
                 except Exception:
                     return float('inf')
             idle_gpus = set()
@@ -1086,7 +1086,7 @@ class ContinuousManager:
             results = {
                 'summary': {
                     'total_completed': len(completed),
-                    'export_time': datetime.utcnow().isoformat() + 'Z'
+                    'export_time': utc_now().isoformat() + 'Z'
                 },
                 'jobs': completed_data['jobs'],
                 'statistics': {}
@@ -1477,7 +1477,7 @@ class ContinuousManager:
             # ensure gpu id exists even if GPU_ID wasn't exported
             job['gpu'] = self._derive_gpu_id(port)
 
-            job['start_time'] = datetime.utcnow().isoformat() + 'Z'
+            job['start_time'] = utc_now().isoformat() + 'Z'
             job['timeout_sec'] = _job_timeout()
             _atomic_write_json(self.queue_file, q)
             self._job_event("start", job)
@@ -1553,7 +1553,7 @@ class ContinuousManager:
                 for j in q['jobs']:
                     if owns_attempt(j):
                         j['status'] = 'failed'
-                        j['end_time'] = datetime.utcnow().isoformat() + 'Z'
+                        j['end_time'] = utc_now().isoformat() + 'Z'
                         j['duration'] = 0
                         j['exit_code'] = 1
                         j['failure_kind'] = 'launch' if agent_cfg.exists() and agent_code.exists() else 'agent'
@@ -1757,7 +1757,7 @@ class ContinuousManager:
                 for j in q['jobs']:
                     if owns_attempt(j):
                         self._job_event("end", dict(j, status="requeued", exit_code=6,
-                                                    end_time=datetime.utcnow().isoformat() + "Z"))
+                                                    end_time=utc_now().isoformat() + "Z"))
                         j['status'] = 'pending'
                         j['attempts'] = max(0, int(j.get('attempts', 1)) - 1)
                         j['start_time'] = None
@@ -1926,7 +1926,7 @@ class ContinuousManager:
                     break
             else:
                 return
-            now = datetime.utcnow().isoformat() + 'Z'
+            now = utc_now().isoformat() + 'Z'
 
             def _release(message):
                 self._write_health(
@@ -2036,7 +2036,7 @@ def _dead_server_backoff() -> float:
 def _seconds_since(stamp) -> Optional[float]:
     """Seconds since a UTC time stamp of the queue; None when it cannot be read."""
     try:
-        return (datetime.utcnow() - datetime.fromisoformat(stamp.rstrip('Z'))).total_seconds()
+        return (utc_now() - datetime.fromisoformat(stamp.rstrip('Z'))).total_seconds()
     except (AttributeError, TypeError, ValueError):
         return None
 
@@ -2552,6 +2552,7 @@ def main():
         return
     
     if args.command in ('run', 'reclaim'):
+        sys.stdout.reconfigure(line_buffering=True)     # in the log at once, and before what the evaluator says
         sys.stdout, sys.stderr = LogStream(sys.stdout), LogStream(sys.stderr)
 
     manager = ContinuousManager(args.state_dir)

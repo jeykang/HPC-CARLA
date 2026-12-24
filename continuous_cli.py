@@ -1515,6 +1515,7 @@ def add_slurm_arguments(parser):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)     # in a file, too, before what the programs it starts say
     parser = argparse.ArgumentParser(
         description='Unified CLI for continuous data collection with dynamic SLURM support',
         formatter_class=argparse.RawDescriptionHelpFormatter,

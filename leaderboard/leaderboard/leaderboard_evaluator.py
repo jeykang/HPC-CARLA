@@ -478,6 +478,9 @@ def main():
                         help="Path to checkpoint used for saving statistics and resuming")
 
     arguments = parser.parse_args()
+    # Each line reaches the log at once. Otherwise it stays in memory until several thousand
+    # characters have come together, and is lost if the process is killed or crashes.
+    sys.stdout.reconfigure(line_buffering=True)
     sys.stdout, sys.stderr = LogStream(sys.stdout), LogStream(sys.stderr)
 
     statistics_manager = StatisticsManager()

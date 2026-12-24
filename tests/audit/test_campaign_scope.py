@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from audit_support import ROUTE, checkpoint, evaluate, expect, read_jobs
+from hpc_metrics import utc_now
 
 
 def harvest(manager, dataset, **options):
@@ -415,7 +416,7 @@ def test_reset_keeps_the_queue_it_replaces_and_its_attempt_records(manager, tmp_
 def test_two_resets_in_the_same_second_keep_both_queues(manager, tmp_path):
     kept_queues = tmp_path / "state" / "previous_queues"
     expect(evaluate(manager, checkpoint(2, 2)), 0, "job of the queue")
-    now = datetime.utcnow()
+    now = utc_now()
     taken = [kept_queues / (now + timedelta(seconds=later)).strftime("%Y%m%dT%H%M%SZ") for later in range(4)]
     for directory in taken:                                  # as if a reset had just kept a queue
         directory.mkdir(parents=True)
@@ -667,7 +668,7 @@ def test_paper_tables_are_about_the_campaign_in_the_state_root(manager, tmp_path
     node = manager.state_dir / "metrics/node/node-A"
     node.mkdir(parents=True, exist_ok=True)
     (node / "gpu.jsonl").write_text("".join(json.dumps({"ts": ts, "index": 0, "util_sm": load}) + "\n" for ts, load in (
-        ("2026-07-01T08:30:00+00:00", 10), ("2026-07-20T08:30:00+00:00", 50), (datetime.utcnow().isoformat(), 90))))
+        ("2026-07-01T08:30:00+00:00", 10), ("2026-07-20T08:30:00+00:00", 50), (utc_now().isoformat(), 90))))
 
     monkeypatch.delenv("STATE_DIR")
     monkeypatch.chdir(tmp_path)

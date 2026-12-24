@@ -190,6 +190,31 @@ def test_full_log_disk_does_not_fail_the_routes(monkeypatch):
                 print("x" * 10_000, flush=True)
                 driven.append(route)
 
+    with contextlib.suppress(OSError), open("/dev/full", "w") as full:
+        run_the_evaluator(monkeypatch, Evaluator, full)
+    expect(driven, [0, 1, 2], "routes driven with a full log disk")
+
+
+# What the evaluator said stayed in its memory until some thousand characters had come
+# together. If CARLA's client crashed or the time limit struck, the log showed none of it.
+def test_the_log_shows_what_the_evaluator_says_at_once(monkeypatch, tmp_path):
+    log, seen = tmp_path / "worker.log", []
+
+    class Evaluator:
+        def __init__(self, *_args):
+            pass
+
+        def run(self, _arguments):
+            print("Preparing: RouteScenario_7")
+            seen.append(log.read_text())
+
+    with open(log, "w") as out:
+        run_the_evaluator(monkeypatch, Evaluator, out)
+    expect(seen, ["Preparing: RouteScenario_7\n"], "log while the route is driven")
+
+
+def run_the_evaluator(monkeypatch, evaluator, stdout):
+    """The evaluator's main() with another class for the work, and what it says in `stdout`."""
     for name in ("carla", "pkg_resources", "srunner.scenariomanager.carla_data_provider"):
         monkeypatch.setitem(sys.modules, name, NS())
     for name, symbols in {
@@ -206,9 +231,7 @@ def test_full_log_disk_does_not_fail_the_routes(monkeypatch):
         "logging_evaluator", ROOT / "leaderboard/leaderboard/leaderboard_evaluator.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "LeaderboardEvaluator", Evaluator)
+    monkeypatch.setattr(module, "LeaderboardEvaluator", evaluator)
     monkeypatch.setattr(sys, "argv", ["leaderboard_evaluator.py", "--routes=r", "--scenarios=s", "--agent=a"])
-    with contextlib.suppress(OSError), open("/dev/full", "w") as full:
-        monkeypatch.setattr(sys, "stdout", full)
-        module.main()
-    expect(driven, [0, 1, 2], "routes driven with a full log disk")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    module.main()
