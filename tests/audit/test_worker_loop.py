@@ -54,7 +54,7 @@ class Worker:
         env = dict(
             os.environ, PROJECT_ROOT=str(self.root), STATE_DIR=str(self.state), LOG_DIR=str(self.logs),
             SLURMD_NODENAME=NODE, GPU_ID="0", FAST_FAIL_BACKOFF_SEC="0",
-            **{key: str(value) for key, value in knobs.items()},
+            **{key: str(value) for key, value in {"BASE_RPC_PORT": 41000, **knobs}.items()},
         )
         # A loop that never stops is the defect under test: bound it.
         done = subprocess.run(

@@ -391,10 +391,10 @@ def test_boot_count_includes_initial_and_recovery(tmp_path, server):
         patch.object(server, "_wait_healthy", return_value=True),
     ):
         with pool.open("w") as f, contextlib.redirect_stdout(f):
-            info = server.start_pool([0], 2000, 100, 5000)
+            info = server.start_pool([0], 41000, 100, 5000)
             print(json.dumps({"started": info}, indent=2))
         with worker.open("w") as f, contextlib.redirect_stdout(f):
-            rc = server.ensure(0, 2000, 100, 5000)
+            rc = server.ensure(0, 41000, 100, 5000)
     assert info["0"]["listening"] and rc == 0
     build_L4(str(tmp_path / "worker_*.log"), tmp_path / "state", tmp_path)
     with (tmp_path / "figL4_server_boots_current.csv").open() as f:
@@ -465,7 +465,7 @@ def test_previous_allocation_does_not_add_to_boot_count(tmp_path, server, monkey
             monkeypatch.setenv("SLURM_JOB_ID", allocation)
             text = io.StringIO()
             with contextlib.redirect_stdout(text):
-                assert server.ensure(0, 2000, 100, 5000) == 0
+                assert server.ensure(0, 41000, 100, 5000) == 0
             (tmp_path / f"slurm-{allocation}.out").write_text(text.getvalue())
             with worker.open("a") as fp:
                 fp.write(text.getvalue())
