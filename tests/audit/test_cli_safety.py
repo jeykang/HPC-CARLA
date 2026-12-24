@@ -477,6 +477,31 @@ def test_forced_stop_ends_what_this_host_still_runs(cli):
         reap(daemon)
 
 
+# With CARLA_ADOPT_SERVERS=1 the campaign can use a server that was started by hand. None is on
+# record then, and its evaluations went on after a forced stop. The same goes for one whose
+# container is only starting.
+@pytest.mark.parametrize("command", [
+    [sys.executable, "-c", SLEEPER, "leaderboard_evaluator.py", "--port", "1"],
+    ["bash", "-c", "sleep 60; python3 leaderboard_evaluator.py --port 1"]], ids=["driving", "starting"])
+def test_forced_stop_ends_evaluations_without_a_server_on_record(cli, monkeypatch, command):
+    monkeypatch.setenv("STATE_DIR", str(cli.state_dir))
+    children = []
+    for campaign in (cli.state_dir.resolve(), "/another/campaign"):
+        with patch.dict(os.environ, HPC_CARLA_CAMPAIGN=str(campaign)):
+            children.append(spawn(command))
+    ours, theirs = children
+    (cli.project_root / "carla_server_manager.py").write_text(
+        f"import runpy, sys; sys.path.insert(0, {str(ROOT)!r})\n"
+        f"runpy.run_path({str(ROOT / 'carla_server_manager.py')!r}, run_name='__main__')\n")
+    try:
+        expect(cli._stop_local_processes(), True, "result")
+        expect(ours.wait(timeout=10), -signal.SIGKILL, "exit status of this campaign's evaluation")
+        expect(theirs.poll(), None, "exit status of another campaign's evaluation")
+    finally:
+        for child in children:
+            reap(child)
+
+
 # A server that could not be ended still holds its GPU, and `stop --force` said nothing.
 def test_forced_stop_reports_a_server_that_is_still_there(cli):
     (cli.state_dir / f"carla_servers_{os.environ['SLURMD_NODENAME']}.json").write_text('{"servers": {}}')
@@ -678,6 +703,7 @@ def slurm_options(*given):
     (["--slurm-extra=--gres=nvme:1"], ["--gres=nvme:1,gpu:8"], 8),
     (["--slurm-gpus=4", "--slurm-extra=--gres=nvme:1"], ["--gres=nvme:1", "--gpus-per-node=4"], 4),
     (["--slurm-extra=--gpus-per-node=3090:4"], ["--gpus-per-node=3090:4"], 4),
+    (["--slurm-gpus=4", "--slurm-extra=--gres gpu:4"], ["--gres=gpu:4"], 4),
     ([], ["--gres=gpu:8"], 8),
 ], ids=lambda value: " ".join(value).replace("--slurm-", "").replace("extra=--", "") or "nothing" if isinstance(value, list) else "")
 def test_gpus_are_asked_for_once(cli, given, directives, workers):

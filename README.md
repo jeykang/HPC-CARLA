@@ -650,7 +650,8 @@ agents. **None of them has run on a cluster yet.**
   `stop` leaves it up.
 - **Start and stop.** A stop request during the start-up could get lost. `stop` cancelled a `salloc`
   session in which an earlier `start --local` had ended, and did not find a job that SLURM had put back in
-  its queue. `start` now refuses settings that are not numbers, and hands on those that used to stay on the
+  its queue, and `stop --force` left an evaluation alone whose container was still starting. `start` now
+  refuses settings that are not numbers, and hands on those that used to stay on the
   login node, such as `COVERAGE_QUOTA` and `HPC_CARLA_COLLECT_DATA`. `--slurm-extra` takes options that begin
   with a dash (`--slurm-extra=--constraint=v100`). A request for GPUs given that way, such as
   `--slurm-extra=--gres=gpu:8` or `--slurm-extra=--gpus-per-node=a100:4`, replaces the launcher's own.

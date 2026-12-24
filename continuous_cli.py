@@ -180,7 +180,7 @@ class SLURMConfig:
         for option in getattr(args, 'slurm_extra', None) or ():
             # A request for GPUs, for a certain type or for a SLURM that takes only --gres, goes in
             # place of our own, not beside it. Of two --gres lines SLURM would use only the last.
-            given = re.fullmatch(r'(?:#SBATCH\s+)?--(gres|gpus-per-node)=(\S+)', option.strip())
+            given = re.fullmatch(r'(?:#SBATCH\s+)?--(gres|gpus-per-node)(?:=|\s+)(\S+)', option.strip())
             if not given:
                 config.extra_directives.append(option)
             elif given.group(1) == 'gres':
@@ -1043,13 +1043,16 @@ class ContinuousCLI:
         False if a server is still there.
 
         Uses what the campaign recorded for THIS host (the server state file and
-        the metrics pid file are per node). On the login node of a SLURM run
-        there is nothing recorded and nothing is done: cancelling the job ended
-        those processes.
+        the metrics pid file are per node), and the evaluators that carry its name.
+        On the login node of a SLURM run there is neither and nothing is done:
+        cancelling the job ended those processes.
         """
+        from hpc_metrics import evaluators_of_campaign
+
         ok = True
         node = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
-        if (self.state_dir / f'carla_servers_{node}.json').exists():
+        if ((self.state_dir / f'carla_servers_{node}.json').exists()
+                or evaluators_of_campaign(self.state_dir)):     # on a server that was started by hand
             print(f"Stopping evaluators and CARLA servers on {node}...")
             try:
                 ok = subprocess.run(['python3', str(self.project_root / 'carla_server_manager.py'),

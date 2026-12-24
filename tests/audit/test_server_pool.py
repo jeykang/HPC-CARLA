@@ -702,7 +702,7 @@ def test_one_process_speaks_for_its_server(server, monkeypatch, says, expected):
     says = server.THIS_CAMPAIGN if says == "this" else says
     monkeypatch.setattr(server, "_pids_on_port", lambda rpc: [10, 11])
     monkeypatch.setattr(server.os, "getpgid", lambda pid: 10)
-    monkeypatch.setattr(server, "_campaign_of", lambda pid: says if pid == 10 else None)
+    monkeypatch.setattr(server, "campaign_of", lambda pid: says if pid == 10 else None)
     expect(server._servers_on_port(0, 2000), expected, "this campaign's processes and those of others")
 
 

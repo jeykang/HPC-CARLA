@@ -12,8 +12,8 @@ Commands:
 """
 
 import fcntl
-from hpc_metrics import (CAMPAIGN_ENV, append_event, evaluators_on_port, find_gpucomp, iso_now, kill_evaluators,
-                         setting, visible_gpu_device)
+from hpc_metrics import (CAMPAIGN_ENV, append_event, campaign_of, evaluators_of_campaign, evaluators_on_port,
+                         find_gpucomp, iso_now, kill_evaluators, setting, visible_gpu_device)
 import os, sys, json, time, socket, signal, subprocess, argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -93,16 +93,6 @@ def _pids_on_port(rpc: int) -> List[int]:
             pass
     return pids
 
-def _campaign_of(pid: int) -> Optional[str]:
-    """State directory of the campaign that started this server or evaluator. None if it
-    does not say: started by hand, or not readable."""
-    key = CAMPAIGN_ENV.encode() + b"="
-    try:
-        with open(f"/proc/{pid}/environ", "rb") as f:
-            return next((os.fsdecode(v[len(key):]) for v in f.read().split(b"\0") if v.startswith(key)), None)
-    except OSError:
-        return None
-
 def _servers_on_port(gpu_id: int, rpc: int, adopted: bool = True) -> Tuple[List[int], Dict[int, Optional[str]]]:
     """The processes with this RPC port: the pids of this campaign's own server, and the
     others with the campaign that they belong to (None: nobody knows).
@@ -123,7 +113,7 @@ def _servers_on_port(gpu_id: int, rpc: int, adopted: bool = True) -> Tuple[List[
     adopt = adopted and os.environ.get("CARLA_ADOPT_SERVERS") == "1"
     ours, others = [], {}
     for group, pids in groups.items():
-        campaign = next(filter(None, map(_campaign_of, pids)), None)
+        campaign = next(filter(None, map(campaign_of, pids)), None)
         if (campaign == THIS_CAMPAIGN if campaign
                 else adopt or (record.get("pid"), record.get("rpc_port")) == (group, rpc)):
             ours += pids
@@ -546,7 +536,7 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
 
     idle_only:    leave a server whose evaluator is still running (an in-flight
                   job may finish; the caller is told which servers stayed up).
-    kill_clients: end this campaign's evaluators first, then stop every server.
+    kill_clients: end this campaign's evaluations first, then stop every server.
 
     Our record can be an old one, and somebody else have the port by now. Only what this
     campaign has started is ended: not a server that it was allowed to use, either.
@@ -554,7 +544,14 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
     Returns the GPUs whose server was left up for its evaluator, and those whose
     server could not be stopped.
     """
+    def end(evaluators):
+        if evaluators:
+            print(f"[server_manager] ending the running evaluations, pid(s) {sorted(evaluators)}", flush=True)
+            kill_evaluators(evaluators)
+
     in_use, failed = [], []
+    if kill_clients:
+        end(evaluators_of_campaign(STATE_DIR))
     state = _read_state()
     for rec in (state.get("servers") or {}).values():
         # Signalling only the recorded pid (the `singularity run` session leader)
@@ -566,11 +563,9 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
             clients = _evaluator_pids_on_port(rpc) if (idle_only or kill_clients) else []
             if kill_clients:
                 # One that does not say whose it is belongs to the server it drives on.
-                unsaid = None if clients and _stranger_on_port(gpu, rpc) else THIS_CAMPAIGN
-                clients = [pid for pid in clients if (_campaign_of(pid) or unsaid) == THIS_CAMPAIGN]
-                if clients:
-                    print(f"[server_manager] gpu{gpu}: ending evaluator pid(s) {clients} on rpc {rpc}", flush=True)
-                    kill_evaluators(clients)
+                unsaid = [pid for pid in clients if campaign_of(pid) is None]
+                if unsaid and _stranger_on_port(gpu, rpc) is None:
+                    end(unsaid)
             if not _servers_on_port(gpu, rpc, adopted=False)[0]:
                 continue            # it has ended already
             if clients and idle_only:

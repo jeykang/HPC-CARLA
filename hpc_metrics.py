@@ -116,6 +116,17 @@ def visible_gpu_device(ordinal, env=None):
 CAMPAIGN_ENV = "HPC_CARLA_CAMPAIGN"
 
 
+def campaign_of(pid):
+    """State directory of the campaign that started this server or evaluator. None if
+    it does not say: started by hand, or not readable."""
+    key = CAMPAIGN_ENV.encode() + b"="
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            return next((os.fsdecode(v[len(key):]) for v in f.read().split(b"\0") if v.startswith(key)), None)
+    except OSError:
+        return None
+
+
 def running_evaluators():
     """{pid: argv} of the leaderboard evaluators on this node.
 
@@ -154,6 +165,13 @@ def evaluators_of(job_dir):
     checkpoint = re.compile(r"--checkpoint[ =][\\'\"]*" + re.escape(os.path.join(job_dir, "results.json"))
                             + r"($|[\\'\"\s])")
     return {pid: argv for pid, argv in running_evaluators().items() if checkpoint.search(" ".join(argv))}
+
+
+def evaluators_of_campaign(state_dir):
+    """Those of them that the campaign with this state directory has started, with the
+    shell wrappers around the evaluator."""
+    campaign = str(Path(state_dir).resolve())
+    return {pid: argv for pid, argv in running_evaluators().items() if campaign_of(pid) == campaign}
 
 
 def kill_evaluators(pids):
