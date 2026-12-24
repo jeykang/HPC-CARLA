@@ -217,7 +217,7 @@ def test_default_evaluator_cap(tmp_path, monkeypatch):
         patch("subprocess.Popen", return_value=child),
         contextlib.redirect_stdout(io.StringIO()),
     ):
-        assert manager.run_next_job() == 1
+        assert manager.run_next_job() == 5
     actual = child.wait.call_args.kwargs["timeout"]
     expect(actual, 3600, "published one-hour wall-clock cap")
 

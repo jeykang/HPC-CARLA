@@ -191,7 +191,7 @@ def test_indices_distinguish_repetitions(manager, tmp_path):
 def test_manifest_only_failure_counts(manager, tmp_path):
     from tools import classify_outcomes
 
-    assert evaluate(manager, None, rc=1) == 1
+    assert evaluate(manager, None, rc=1) == 5
     groups = classify_outcomes.aggregate(tmp_path / "dataset")
     expect(sum(g["outcomes"]["infra_fail"] for g in groups.values()), 1, "failed attempted runs")
 

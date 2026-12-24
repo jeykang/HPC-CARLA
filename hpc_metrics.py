@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # hpc_metrics.py
 import fcntl
+import math
 import os, re, sys, json, time, signal, subprocess, socket
 from pathlib import Path
 from datetime import datetime, timezone
@@ -37,6 +38,37 @@ def safe_int(x, default=None):
 
 def node_name():
     return os.environ.get('SLURMD_NODENAME') or os.uname().nodename
+
+
+_BAD_SETTINGS = set()       # those already reported by this process
+
+
+def setting(name, default, least=None):
+    """A number from the environment, of the type of its default.
+
+    An empty value counts as not set. One that is not a number is reported and the
+    default applies: every worker would otherwise end at its first job, over a
+    typing error (`start` refuses such a value beforehand, see continuous_cli.py).
+    """
+    text = (os.environ.get(name) or '').strip()
+    if not text:
+        return default
+    try:
+        if isinstance(default, int):
+            try:
+                value = int(text)
+            except ValueError:
+                value = int(float(text))                    # '3600.0'
+        else:
+            value = float(text)
+            if not math.isfinite(value):
+                raise ValueError(text)
+    except (ValueError, OverflowError):
+        if (name, text) not in _BAD_SETTINGS:
+            _BAD_SETTINGS.add((name, text))
+            print(f"[settings] {name}={text} is not a number; using {default}", file=sys.stderr)
+        return default
+    return value if least is None else max(least, value)
 
 
 _DEVICE_TOKEN = re.compile(r"^(\d+|GPU-[0-9A-Za-z-]+|MIG-[0-9A-Za-z/-]+)$")
@@ -293,6 +325,19 @@ class MetricsWriter:
         self._gpu_file = self.metrics_dir / f"gpu{suffix}.jsonl"
         self._sys_file = self.metrics_dir / f"system{suffix}.jsonl"
 
+    @staticmethod
+    def _worker_by_device(samples):
+        """{device index: ordinal of the worker that uses it} (see visible_gpu_device)."""
+        workers = safe_int(os.environ.get("LOCAL_GPUS") or os.environ.get("GPUS_PER_NODE")) or len(samples)
+        used = {}
+        for ordinal in range(workers):
+            device = visible_gpu_device(ordinal)
+            for s in samples:
+                if device == str(s["index"]) or (
+                        device.startswith("GPU-") and (s.get("uuid") or "").startswith(device)):
+                    used[s["index"]] = ordinal
+        return used
+
     def _active_job_by_gpu(self):
         # read this node's healthbeats and build (gpu->current_job) map
         mapping = {}
@@ -324,17 +369,23 @@ class MetricsWriter:
             tmp.write_text(json.dumps(hardware))
             os.replace(tmp, static)
         job_map = self._active_job_by_gpu()
-        ts = iso_now()
+        workers = self._worker_by_device(samples)
         # append JSONL
         with open(self._gpu_file,"a") as f:
             for s in samples:
                 rec = dict(s)
                 rec["node"] = node_name()
-                rec["job_id"] = job_map.get(rec["index"])
+                # `index` is the device. Jobs and heartbeats carry the ordinal of the
+                # worker, which is another number on a shared node (devices 4-7).
+                rec["gpu_id"] = workers.get(rec["index"])
+                rec["job_id"] = job_map.get(rec["gpu_id"])
                 f.write(json.dumps(rec, ensure_ascii=False)+"\n")
-                # last/ cache per gpu
-                last = dict(rec)
-                json.dump(last, open(self.metrics_dir/"last"/f"gpu{rec['index']}.json","w"))
+                # last/ cache per worker, for the health table
+                if rec["gpu_id"] is not None:
+                    last = self.metrics_dir/"last"/f"gpu{rec['gpu_id']}.json"
+                    tmp = last.with_suffix(f".{os.getpid()}.tmp")
+                    tmp.write_text(json.dumps(rec))
+                    os.replace(tmp, last)
 
     def write_system_sample(self, sample):
         rec = dict(sample)

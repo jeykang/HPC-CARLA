@@ -23,7 +23,8 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Tuple
 
-from hpc_metrics import append_event, evaluators_on_port, find_gpucomp, kill_evaluators, visible_gpu_device
+from hpc_metrics import (append_event, evaluators_on_port, find_gpucomp, kill_evaluators,
+                         setting as _setting, visible_gpu_device)
 from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
 
@@ -53,9 +54,8 @@ class ContinuousManager:
 
         self.node_name = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
         # Prefer per-node GPU count; fall back to total or 8
-        self.local_gpus = int(os.environ.get('LOCAL_GPUS')
-                              or os.environ.get('GPUS_PER_NODE')
-                              or os.environ.get('NUM_GPUS', 8))
+        self.local_gpus = (_setting('LOCAL_GPUS', 0) or _setting('GPUS_PER_NODE', 0)
+                           or _setting('NUM_GPUS', 8))
         
         # Paths for discovering available routes and scenarios
         self.routes_dir = self.project_root / 'leaderboard/data/training_routes'
@@ -458,8 +458,8 @@ class ContinuousManager:
         env_gpu = os.environ.get('GPU_ID')
         if env_gpu is not None and str(env_gpu).isdigit():
             return int(env_gpu)
-        base = int(os.environ.get('BASE_RPC_PORT', '2000'))
-        spacing = int(os.environ.get('PORT_SPACING', '100'))
+        base = _setting('BASE_RPC_PORT', 2000)
+        spacing = _setting('PORT_SPACING', 100)
         try:
             return max(0, (int(fallback_port) - base) // spacing)
         except Exception:
@@ -511,8 +511,8 @@ class ContinuousManager:
     def _write_health(self, gpu_id: int, status: str, message: str = "",
                       rpc_port: int = None, tm_port: int = None, current_job: int = None):
         p = self._health_path(gpu_id)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        data = _safe_read_json(p) if p.exists() else {}
+        data = _safe_read_json(p)
+        data = data if isinstance(data, dict) else {}
         data.update({
             "node": self.node_name,
             "gpu_id": int(gpu_id),
@@ -523,7 +523,11 @@ class ContinuousManager:
             "current_job": current_job,
             "last_heartbeat": datetime.utcnow().isoformat() + 'Z'
         })
-        _atomic_write_json(p, data)
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(p, data)
+        except OSError as exc:        # only the monitor reads it; the job goes on
+            print(f"[run] could not write the heartbeat of gpu {gpu_id}: {exc}", file=sys.stderr)
 
     def _route_scores(self, route_names):
         model = DifficultyModel(self.routes_dir, self.scenarios_dir, strict=True)
@@ -750,8 +754,7 @@ class ContinuousManager:
         With `gpu`, only jobs of that GPU on this node are considered.
         """
         def _reclaim():
-            with open(self.queue_file, 'r') as f:
-                q = json.load(f)
+            q = self._read_queue()
 
             now = datetime.utcnow()
             terminal = []
@@ -979,7 +982,7 @@ class ContinuousManager:
             # dead/old allocations are minutes-to-months old and must be dropped).
             # Also exclude any GPU already counted active, and dedup by node/gpu —
             # so active + idle can't exceed the live GPU count.
-            fresh_sec = float(os.environ.get('HEARTBEAT_FRESH_SEC', '120'))
+            fresh_sec = _setting('HEARTBEAT_FRESH_SEC', 120.0)
             def _beat_age(b):
                 ts = b.get('last_heartbeat') or b.get('timestamp')
                 if not ts:
@@ -1040,15 +1043,15 @@ class ContinuousManager:
                 
                 by_agent = {}
                 for job in completed_data['jobs']:
-                    agent = job['agent']
-                    # 'duration' is None for entries recovered by `reclaim`.
-                    by_agent.setdefault(agent, []).append(job.get('duration') or 0)
+                    by_agent.setdefault(job['agent'], []).append(job.get('duration') or 0)
                 
+                # Entries that `reclaim` recovered have no duration: they count as
+                # attempts, but say nothing about how long one takes.
                 results['by_agent'] = {
                     agent: {
                         'count': len(times),
                         'total_time': sum(times),
-                        'avg_time': sum(times) / len(times) if times else 0
+                        'avg_time': sum(times) / max(1, sum(1 for t in times if t))
                     }
                     for agent, times in by_agent.items()
                 }
@@ -1212,9 +1215,11 @@ class ContinuousManager:
     def run_next_job(self, host: str = "127.0.0.1", port: int = 2000, tm_port: int = 5000, extra_args: list = None) -> int:
         """
         Pop the next pending job from the queue and execute it via the CARLA leaderboard evaluator.
-        Returns process return code (0 on success), 2 if no pending jobs, 3 if
-        the CARLA server is unreachable or an earlier evaluation still uses it,
-        4 if the scheduler is halted.
+        Returns 0 when the job was completed, 2 if no job can be taken, 3 if the
+        CARLA server is unreachable, is to be replaced, or is still used by an
+        earlier evaluation, 4 if the scheduler is halted, 5 if the job could not
+        be started (no route was driven), 124 if it hit the time limit, 130 if
+        this process was interrupted, and otherwise the evaluator's exit status.
         """
         # A lock acquisition found two holders at once (see _with_lock): the
         # queue cannot be trusted to have a single writer. Take no job.
@@ -1281,7 +1286,17 @@ class ContinuousManager:
 
         if self._server_in_use(host, port, tm_port):
             # Not a dead server: no restart is requested, and no job is taken.
-            time.sleep(float(os.environ.get('DEAD_SERVER_BACKOFF_SEC', '20')))
+            time.sleep(_dead_server_backoff())
+            return 3
+
+        # The worker leaves a restart request in place while an earlier evaluation
+        # drives on the server. If that has ended since the worker looked, the
+        # request comes first: a job started now would drive on the server that
+        # is to be replaced.
+        restart_flag = os.environ.get('RESTART_FLAG')
+        if restart_flag and os.path.exists(restart_flag):
+            print("[run] a restart of this CARLA server has been requested; no job is started before it")
+            time.sleep(_dead_server_backoff())
             return 3
 
         _runtime_estimates = []   # loaded once; see _estimate_sec
@@ -1333,10 +1348,7 @@ class ContinuousManager:
             # Guarantee COVERAGE_QUOTA finished jobs per (agent, illumination-bin)
             # BEFORE reverting to pure hardest-first. COVERAGE_QUOTA=0 disables it
             # (the key below then collapses to the original hardest-first sort).
-            try:
-                _quota = int(os.environ.get('COVERAGE_QUOTA', '3'))
-            except ValueError:
-                _quota = 3
+            _quota = _setting('COVERAGE_QUOTA', 3)
             _cov = {}
             if _quota > 0:
                 for j in q['jobs']:
@@ -1371,14 +1383,32 @@ class ContinuousManager:
                     -_estimate_sec(j),         # longest first (tiebreak)
                 )
 
-            job = min(pending, key=_sort_key)
-            lease = leases.enter_context(self._attempt_lock(job['id']))
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # An evaluator can outlive its attempt (stuck in I/O, or on a node that
+            # was cut off) and still holds that job's lock. The job has to wait for
+            # it; the others do not.
+            held = []
+            for job in sorted(pending, key=_sort_key):
+                lease = self._attempt_lock(job['id'])
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lease.close()
+                    held.append(job['id'])
+                    continue
+                leases.enter_context(lease)
+                break
+            else:
+                job = None
+            if held:
+                print(f"[run] passing over job(s) {', '.join(map(str, held))}: the evaluator of an earlier "
+                      f"attempt still holds them")
+            if job is None:
+                return None
             job['previous_attempt_id'] = job.get('attempt_id')
             job['attempt_id'] = uuid.uuid4().hex
             job['allocation_id'] = os.environ.get('SLURM_JOB_ID')
             seed = job.get('seed')
-            job['effective_seed'] = int(os.environ.get('RUN_SEED', '2000') if seed is None else seed)
+            job['effective_seed'] = _setting('RUN_SEED', 2000) if seed is None else int(seed)
             for key in ('end_time', 'duration', 'score_route', 'score_composed', 'score_n_routes', 'route_statuses',
                         'exit_code', 'failure_kind', 'storage_errors'):
                 job.pop(key, None)
@@ -1447,13 +1477,12 @@ class ContinuousManager:
                         j['end_time'] = datetime.utcnow().isoformat() + 'Z'
                         j['duration'] = 0
                         j['exit_code'] = 1
-                        if not (agent_cfg.exists() and agent_code.exists()):
-                            j['failure_kind'] = 'agent'
+                        j['failure_kind'] = 'launch' if agent_cfg.exists() and agent_code.exists() else 'agent'
                         self._commit_terminal(q, [j], [j])
                         break
                 lease.close()
             self._with_lock(_fail)
-            return 1
+            return 5
 
         # Build command (env overrides supported)
         eval_cmd_template = os.environ.get('EVAL_CMD_TEMPLATE', '').strip()
@@ -1548,11 +1577,13 @@ class ContinuousManager:
         # the launcher runs on the login node and cannot see the compute nodes'
         # driver version or library directory.
         gpucomp = _evaluator_gpucomp()
-        if gpucomp:
-            for var in ('SINGULARITY_BINDPATH', 'APPTAINER_BINDPATH'):
-                binds = [b for b in env.get(var, '').split(',') if b]
-                if f"{gpucomp}:{gpucomp}" not in binds:
-                    binds.append(f"{gpucomp}:{gpucomp}")
+        # The agent writes to these under their own names, and the container shows them
+        # only if they lie in the project tree or are bound.
+        outside = _dirs_outside(self.project_root, env['DATASET_DIR'], env.get('HPC_CARLA_STAGE_ROOT'))
+        for var in ('SINGULARITY_BINDPATH', 'APPTAINER_BINDPATH'):
+            binds = [b for b in env.get(var, '').split(',') if b]
+            binds += [f"{p}:{p}" for p in ([gpucomp] if gpucomp else []) + outside if f"{p}:{p}" not in binds]
+            if binds:
                 env[var] = ','.join(binds)
 
         # Hard forward into container env
@@ -1656,7 +1687,7 @@ class ContinuousManager:
             self._write_health(gpu_id=gpu_id_for_display, status="idle",
                                message=f"server down on port {port}; job {job['id']} requeued (restart requested)",
                                rpc_port=int(port), tm_port=int(tm_port), current_job=None)
-            time.sleep(float(os.environ.get('DEAD_SERVER_BACKOFF_SEC', '20')))
+            time.sleep(_dead_server_backoff())
             return 3
 
         # Prepare the output dir only now that the server answered: a job skipped
@@ -1672,20 +1703,24 @@ class ContinuousManager:
         start_ts = time.time()
         rc = None
         proc = None
+        interrupted = False
+        archived, created = None, False
         try:
             # A directory is owned by exactly one attempt. Preserve previous data
             # outside the active dataset glob, including pre-upgrade directories.
             if Path(save_path).exists():
                 relative = Path(save_path).relative_to(env['DATASET_DIR'])
-                archived = Path(env['DATASET_DIR']) / '.previous_attempts' / job['attempt_id'] / relative
-                archived.parent.mkdir(parents=True, exist_ok=True)
-                os.rename(save_path, archived)
+                aside = Path(env['DATASET_DIR']) / '.previous_attempts' / job['attempt_id'] / relative
+                aside.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(save_path, aside)
+                archived = aside
                 print(f"[run] preserved previous output at {archived}")
 
             # The leaderboard opens --checkpoint for writing at the very start of
             # run() (clear_record), BEFORE the agent creates its save dir, so the
             # parent must exist now or the evaluator dies with FileNotFoundError.
             os.makedirs(save_path, exist_ok=True)
+            created = True
             # Left on this node by an attempt that died unrecorded: not this one's.
             _discard_storage_note(save_path)
             self._purge_sensor_stage(save_path)
@@ -1727,7 +1762,10 @@ class ContinuousManager:
                 except Exception:
                     pass
             rc = 130
-        end_ts = time.time()
+            interrupted = True
+        # None: the evaluator was never launched, however long the filesystem took
+        # to refuse.
+        run_sec = time.time() - start_ts if proc is not None else None
 
         # An evaluator that was killed (timeout, watchdog, crash) never reaches
         # the agent's destroy(), so its last partial sensor shard is left in the
@@ -1742,9 +1780,15 @@ class ContinuousManager:
 
         complete, checkpoint = _attempt_checkpoint(save_path, job)
         evaluator_rc = rc
-        if rc == 0 and _policy_error(checkpoint):
-            rc = 1
-        if rc == 0 and not complete:
+        if complete and rc != 0 and not _policy_error(checkpoint):
+            # Every route is on record. The evaluator writes the last of them before
+            # it lets go of the simulator and of the GPU, and it can die or hang in
+            # doing so. That spoils no result, and `reclaim` counts them as well.
+            print(f"[run] job {job['id']}: the evaluator ended with exit status {rc} after it had "
+                  f"recorded every route; its results count", file=sys.stderr)
+        if complete:
+            rc = 1 if _policy_error(checkpoint) else 0
+        elif rc == 0:
             print("[run] evaluator exited successfully with an incomplete checkpoint", file=sys.stderr)
             rc = 1
         if rc == 0 and storage_errors:
@@ -1753,16 +1797,19 @@ class ContinuousManager:
                   file=sys.stderr)
             rc = 1
 
-        kind = _failure_kind(evaluator_rc, rc, checkpoint, end_ts - start_ts, storage_errors)
-        max_attempts = int(os.environ.get('JOB_MAX_ATTEMPTS', '3'))
-        max_launch = int(os.environ.get('JOB_MAX_LAUNCH_FAILURES', '3'))
-        # An attempt that ended almost at once without driving a single route
-        # says more about where it ran than about the job: the container, the
-        # checkout, the GPU (a CUDA failure shows up as "Agent couldn't be set
-        # up" on every route) or the node. It is handed back unspent, a bounded
-        # number of times, so another worker can run it.
-        never_started = kind == 'launch' or (
-            kind == 'agent' and (end_ts - start_ts) < _launch_fail_sec() and _never_drove(checkpoint))
+        if proc is None:
+            _restore_previous_output(save_path, archived, created)
+
+        kind = _failure_kind(rc if complete else evaluator_rc, rc, checkpoint, run_sec, storage_errors,
+                             interrupted=interrupted and not complete)
+        max_attempts = _setting('JOB_MAX_ATTEMPTS', 3)
+        max_launch = _setting('JOB_MAX_LAUNCH_FAILURES', 3)
+        # An attempt that ended without driving a single route says more about
+        # where it ran than about the job: the container, the checkout, the GPU
+        # (a CUDA failure shows up as "Agent couldn't be set up", or as "Agent
+        # crashed" at the first tick, on every route) or the node. It is handed
+        # back unspent, a bounded number of times, so another worker can run it.
+        never_started = kind == 'launch' or (kind == 'agent' and _never_drove(checkpoint))
         gpu_id_for_display = job.get('gpu')
         if gpu_id_for_display is None:
             gpu_id_for_display = self._derive_gpu_id(port)
@@ -1772,16 +1819,19 @@ class ContinuousManager:
         # the top of every job passes and each job in turn waits out the client
         # timeout; only a restart clears it. RESTART_SERVER_ON_SIM_FAILURE=0
         # turns this off. Failed sensor writes do not explain a dead server, so
-        # what else went wrong is asked here.
-        cause = _failure_kind(evaluator_rc, rc, checkpoint, end_ts - start_ts)
-        suspect_server = cause in _RESTART_KINDS or (rc != 0 and _simulator_crashed(checkpoint))
+        # what else went wrong is asked here. Neither do complete results clear
+        # one that the evaluator then could not let go of.
+        cause = _failure_kind(evaluator_rc, evaluator_rc or rc, checkpoint, run_sec, interrupted=interrupted)
+        suspect_server = (cause in _RESTART_KINDS or (rc != 0 and _simulator_crashed(checkpoint))
+                          or (complete and evaluator_rc == 124))
         if suspect_server and os.environ.get('RESTART_SERVER_ON_SIM_FAILURE', '1').strip() != '0':
-            print(f"[run] job {job['id']} ended with a {cause} failure; requesting a CARLA restart on "
+            why = f"exit status {evaluator_rc} after the last route" if complete else f"{cause} failure"
+            print(f"[run] job {job['id']} ended with {why}; requesting a CARLA restart on "
                   f"gpu {gpu_id_for_display}")
-            self._request_server_restart(gpu_id_for_display, f"job {job['id']}: {cause} failure")
+            self._request_server_restart(gpu_id_for_display, f"job {job['id']}: {why}")
 
         def _finish():
-            duration = int(end_ts - start_ts)
+            duration = int(run_sec or 0)
             q = self._read_queue()
             for j in q['jobs']:
                 if owns_attempt(j):
@@ -1822,6 +1872,8 @@ class ContinuousManager:
                     return
                 print(f"[run] job {job['id']}: launch failure {failures}/{max_launch}; giving up on it",
                       file=sys.stderr)
+            else:
+                j.pop('launch_failures', None)      # it did start: a later failure to do so counts anew
 
             j['status'] = 'completed' if rc == 0 else 'failed'
             j['end_time'] = now
@@ -1846,17 +1898,21 @@ class ContinuousManager:
             _release(f"last job {job['id']} rc={rc} dur={duration}s" + (f" ({kind})" if kind else ""))
 
         self._with_lock(_finish)
-        # 2, 3 and 4 mean "no job", "server down" and "scheduler halted" to the
-        # worker loop; an evaluator that happens to exit with one of them is an
-        # ordinary failure.
-        return 1 if rc in (2, 3, 4) else rc
+        # The worker loop acts on 2, 3, 4, 5 and 130 (see run_next_job). An evaluator
+        # that happens to exit with one of them is an ordinary failure.
+        if interrupted:
+            return 130
+        if never_started:
+            return 5
+        return 1 if rc in (2, 3, 4, 5, 130) else rc
 
 
 # Failure kinds (job field `failure_kind`), from the evaluator's exit and the
 # attempt's own route records:
-#   launch       exited within LAUNCH_FAIL_SEC without recording a route. Handed
-#                back unspent (as is an 'agent' failure that fast in which no
-#                route was driven) up to JOB_MAX_LAUNCH_FAILURES times
+#   launch       exited within LAUNCH_FAIL_SEC without recording a route, or could
+#                not be launched at all. Handed back unspent (as is an 'agent'
+#                failure in which no route was driven) up to JOB_MAX_LAUNCH_FAILURES
+#                times. A missing route or scenario file is final at once
 #   no_result    ran longer, still no route record (e.g. the client timed out on
 #                a hung server, or the evaluator was killed before the first route)
 #   simulator    a route is recorded as 'Simulation crashed', or the evaluator
@@ -1876,17 +1932,15 @@ _SETUP_FAILURES = ("Failed - Agent couldn't be set up", "Failed - Agent's sensor
 
 
 def _launch_fail_sec() -> float:
-    try:
-        return float(os.environ.get('LAUNCH_FAIL_SEC', '120'))
-    except ValueError:
-        return 120.0
+    return _setting('LAUNCH_FAIL_SEC', 120.0)
 
 
 def _agent_rest_sec() -> float:
-    try:
-        return float(os.environ.get('AGENT_REST_SEC', '600'))
-    except ValueError:
-        return 600.0
+    return _setting('AGENT_REST_SEC', 600.0)
+
+
+def _dead_server_backoff() -> float:
+    return _setting('DEAD_SERVER_BACKOFF_SEC', 20.0, least=0.0)
 
 
 def _seconds_since(stamp) -> Optional[float]:
@@ -1928,19 +1982,53 @@ def _resting_agents(jobs) -> set:
 
 def _job_timeout() -> int:
     """Wall-clock seconds that this run allows a job."""
-    return int(os.environ.get('JOB_TIMEOUT_SEC', '3600'))
+    return _setting('JOB_TIMEOUT_SEC', 3600)
 
 
 def _never_drove(checkpoint) -> bool:
-    """Every recorded route failed before the agent could drive it."""
+    """Every recorded route failed before the agent could drive it.
+
+    Some agents load their network at the first tick, so a GPU that cannot be used
+    shows up as a crash there. A second of game time is 20 ticks.
+    """
+    def _not_driven(record):
+        if record.get('status') == "Failed - Agent crashed":
+            driven = (record.get('meta') or {}).get('duration_game')
+            return isinstance(driven, (int, float)) and driven < 1.0
+        return record.get('status') in _SETUP_FAILURES
+
     records = [r for r in (checkpoint.get('records') or []) if isinstance(r, dict)]
-    return bool(records) and all(r.get('status') in _SETUP_FAILURES for r in records)
+    return bool(records) and all(map(_not_driven, records))
 
 
 def _simulator_crashed(checkpoint) -> bool:
     """A route of this attempt is recorded as a simulator crash."""
     return any(isinstance(r, dict) and r.get('status') == _SIM_CRASH
                for r in (checkpoint.get('records') or []))
+
+
+def _restore_previous_output(save_path, archived, created) -> None:
+    """Undo the preparations of an attempt whose evaluator was never launched.
+
+    Its directory (`created`) holds nothing, perhaps not even the manifest that
+    leads the harvest to the attempts before it. The output that was moved aside
+    for it (`archived`, if there was any) goes back to where it was.
+    """
+    try:
+        if created:
+            try:
+                os.unlink(os.path.join(save_path, 'manifest.json'))
+            except FileNotFoundError:
+                pass
+            os.rmdir(save_path)
+        if archived is not None:
+            os.rename(archived, save_path)
+            for parent in archived.parents:         # the empty directories made for it
+                if parent.name == '.previous_attempts':
+                    break
+                parent.rmdir()
+    except OSError as exc:
+        print(f"[run] could not restore the previous output of {save_path}: {exc}", file=sys.stderr)
 
 
 def _discard_storage_note(save_path) -> None:
@@ -1953,18 +2041,23 @@ def _discard_storage_note(save_path) -> None:
             pass
 
 
-def _failure_kind(evaluator_rc, rc, checkpoint, duration, storage_errors=0):
-    """Why an attempt did not complete, or None when it did."""
+def _failure_kind(evaluator_rc, rc, checkpoint, duration, storage_errors=0, interrupted=False):
+    """Why an attempt did not complete, or None when it did.
+
+    `duration`: seconds the evaluator ran, None if it was never launched.
+    `interrupted`: `run` itself was (Ctrl-C). An evaluator that exits with 130 was
+    ended by a signal, like any other.
+    """
     if rc == 0:
         return None
-    if evaluator_rc == 130:
+    if interrupted:
         return 'interrupted'
     if storage_errors:
         # Whatever else happened, this attempt's sensor data is incomplete and
         # a retry would write to the same storage; leave it to the operator.
         return 'storage'
-    if evaluator_rc == 124:
-        return 'timeout'
+    if evaluator_rc == 124 and not _never_drove(checkpoint):
+        return 'timeout'             # a file of hundreds of routes takes that long to fail on each
     records = [r for r in (checkpoint.get('records') or []) if isinstance(r, dict)]
     if _simulator_crashed(checkpoint):
         return 'simulator'
@@ -1973,12 +2066,27 @@ def _failure_kind(evaluator_rc, rc, checkpoint, duration, storage_errors=0):
     if evaluator_rc == 0:
         return 'incomplete'
     if not records:
-        return 'launch' if duration < _launch_fail_sec() else 'no_result'
+        return 'launch' if duration is None or duration < _launch_fail_sec() else 'no_result'
     if evaluator_rc == 255:      # the evaluator's own exit(-1), taken on its "Crashed" paths
         return 'simulator'
     if evaluator_rc < 0 or evaluator_rc > 128:
         return 'killed'
     return 'evaluator'
+
+
+def _dirs_outside(project_root, *paths):
+    """Those of the directories that are not in the project tree. Created if they are
+    missing: a container does not start when the source of a bind does not exist."""
+    found = []
+    for path in filter(None, paths):
+        path = os.path.abspath(path)
+        if os.path.commonpath([path, os.path.abspath(project_root)]) != os.path.abspath(project_root):
+            try:
+                os.makedirs(path, exist_ok=True)
+                found.append(path)
+            except OSError as exc:
+                print(f"[run] {path} cannot be created on this node: {exc}", file=sys.stderr)
+    return found
 
 
 def _evaluator_gpucomp():
@@ -2232,7 +2340,9 @@ def _filesystem_notes(state_dir):
                          f"the nodes apart: {reasons}. Queue updates can be lost. See {record}.")
         else:
             with_pause = check.get('run_with_pause')
-            if _settle_setting(state_dir)[0] <= 0:
+            if check.get('pause_in_force_sec') is not None:
+                risk = " That job did not wait as long as was found necessary, so queue updates can be lost."
+            elif _settle_setting(state_dir)[0] <= 0:
                 risk = " No pause is in force after taking the scheduler lock, so queue updates can be lost."
             elif not (isinstance(with_pause, dict) and with_pause.get('verdict') == 'clean'):
                 risk = f" The pause was not shown to be enough, so queue updates can be lost. See {record}."
@@ -2272,6 +2382,33 @@ def _flush_to_storage(f) -> None:
             raise
 
 
+class _LogStream:
+    """Standard output or error of a command whose result must not depend on its log.
+
+    The log disk can be full while the queue's is not. A message that cannot be
+    written is dropped: it must neither keep an outcome out of the queue nor turn
+    the exit status that the worker acts on into Python's 120 (failed flush at exit).
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text):
+        try:
+            return self._stream.write(text)
+        except OSError:
+            return len(text)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except OSError:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Manage continuous data collection')
     subparsers = parser.add_subparsers(dest='command', help='Commands')
@@ -2281,8 +2418,9 @@ def main():
 
     run_parser = subparsers.add_parser('run', help='Run the next pending job (one evaluation)')
     run_parser.add_argument('--host', default=os.environ.get('CARLA_HOST', '127.0.0.1'))
-    run_parser.add_argument('--port', type=int, default=int(os.environ.get('CARLA_PORT', '2000')))
-    run_parser.add_argument('--trafficManagerPort', type=int, default=int(os.environ.get('TM_PORT', os.environ.get('TRAFFIC_MANAGER_PORT', '5000'))))
+    run_parser.add_argument('--port', type=int, default=_setting('CARLA_PORT', 2000))
+    run_parser.add_argument('--trafficManagerPort', type=int,
+                            default=_setting('TM_PORT', _setting('TRAFFIC_MANAGER_PORT', 5000)))
     run_parser.add_argument('extra', nargs=argparse.REMAINDER, help='Additional args passed to evaluator')
 
     reset_parser = subparsers.add_parser('reset', help='Reset job queue')
@@ -2332,6 +2470,9 @@ def main():
         parser.print_help()
         return
     
+    if args.command in ('run', 'reclaim'):
+        sys.stdout, sys.stderr = _LogStream(sys.stdout), _LogStream(sys.stderr)
+
     manager = ContinuousManager(args.state_dir)
     
     if args.command == 'check':

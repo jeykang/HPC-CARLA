@@ -129,7 +129,8 @@ found and which pause is in force. The settings are read where `start` is typed:
 - `FS_PREFLIGHT=off` skips the check.
 - `FS_PREFLIGHT=strict` stops the job before any worker starts (exit status 78) when the lock
   failed, when the second run still showed stale reads with the pause, or when the pause could
-  not be stored. Without it the check never stops a job, also not when the check itself fails.
+  not be stored or is overridden by a shorter `STATE_FS_SETTLE_SEC`. Without it the check never
+  stops a job, also not when the check itself fails.
 - `STATE_FS_SETTLE_SEC`, when set, takes precedence over the stored pause (`0` turns it off).
   To drop a stored pause, delete `fs_settle.json`: a later clean check keeps it.
 

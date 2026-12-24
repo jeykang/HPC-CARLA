@@ -212,7 +212,7 @@ def test_frames_of_an_earlier_attempt_are_not_charged_to_the_next_one(manager, t
     jobs = read_jobs(manager.queue_file)
     jobs[0]["status"] = "pending"
     write_jobs(manager.queue_file, jobs)
-    assert evaluate(manager, None, rc=1) == 1       # the container does not start
+    assert evaluate(manager, None, rc=1) == 5       # the container does not start
     (job,) = read_jobs(manager.queue_file)
     expect((job["status"], job["failure_kind"], job.get("storage_errors")), ("pending", "launch", None), "next attempt")
     expect(kept_frames(tmp_path), ["000000.png", "000001.png"], "frames kept on the node")

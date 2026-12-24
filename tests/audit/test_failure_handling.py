@@ -3,7 +3,9 @@ spend an attempt, which are retried, and when the CARLA server is replaced."""
 
 import json
 import os
+import subprocess
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from audit_support import ROUTE, checkpoint, evaluate, expect, fork_and_join, read_jobs, write_jobs
@@ -13,11 +15,12 @@ AGENT_CRASH = "Failed - Agent crashed"
 NO_SETUP = "Failed - Agent couldn't be set up"
 
 
-def routes(statuses, total=None, entry_status="Crashed"):
+def routes(statuses, total=None, entry_status="Crashed", game_seconds=60.0):
     """Evaluator checkpoint whose routes ended with the given statuses."""
     data = checkpoint(len(statuses), len(statuses) if total is None else total)
     for record, status in zip(data["_checkpoint"]["records"], statuses):
         record["status"] = status
+        record["meta"] = {"duration_game": -1 if status == NO_SETUP else game_seconds}
     if any(status != "Completed" for status in statuses):
         data["entry_status"] = entry_status
     return data
@@ -37,12 +40,30 @@ def slow(monkeypatch):
     monkeypatch.setenv("LAUNCH_FAIL_SEC", "0")
 
 
+def process(**attributes):
+    """An evaluator that ends some other way than with an exit status."""
+    return SimpleNamespace(**attributes)
+
+
+def raising(error):
+    def wait(timeout):
+        raise error
+
+    return wait
+
+
+TIMES_OUT = process(wait=raising(subprocess.TimeoutExpired("evaluator", 1)))
+INTERRUPTED = process(wait=raising(KeyboardInterrupt()))
+
+
 @pytest.mark.parametrize(
     "evaluator_rc,rc,statuses,total,duration,storage,expected",
     [
         (0, 0, ["Completed"], 1, 900, 0, None),
-        (130, 1, ["Completed"], 2, 900, 0, "interrupted"),
+        (130, 1, ["Completed"], 2, 900, 0, "killed"),
         (124, 1, ["Completed"], 2, 3600, 0, "timeout"),
+        (124, 1, [], 2, 3600, 0, "timeout"),
+        (124, 1, [NO_SETUP, NO_SETUP], 442, 3600, 0, "agent"),
         (124, 1, ["Completed"], 2, 3600, 3, "storage"),
         (0, 1, ["Completed"], 1, 900, 2, "storage"),
         (255, 1, ["Completed", SIM_CRASH], 3, 900, 0, "simulator"),
@@ -74,7 +95,7 @@ def test_failure_kind(evaluator_rc, rc, statuses, total, duration, storage, expe
 # the container, the checkout or the node failed. One such worker used to mark
 # every job it touched as failed.
 def test_launch_failure_returns_the_job_unspent(manager):
-    assert evaluate(manager, None, rc=1) == 1
+    assert evaluate(manager, None, rc=1) == 5
     (job,) = read_jobs(manager.queue_file)
     expect(
         (job["status"], job["attempts"], job.get("launch_failures")),
@@ -87,7 +108,7 @@ def test_launch_failure_returns_the_job_unspent(manager):
 
 def test_launch_failures_are_bounded(manager):
     for _ in range(3):
-        assert evaluate(manager, None, rc=1) == 1
+        assert evaluate(manager, None, rc=1) == 5
     (job,) = read_jobs(manager.queue_file)
     expect(
         (job["status"], job["attempts"], job.get("failure_kind")),
@@ -135,13 +156,19 @@ def test_untried_jobs_go_before_one_that_failed_to_launch(tmp_path):
     expect(by_status["pending"].get("launch_failures"), 1, "the job still waiting is the relaunch")
 
 
-# An agent whose setup fails on every route within seconds is, as far as one
-# worker can tell, the same event as a container that cannot start (a GPU that
-# CUDA cannot initialise looks exactly like this). It goes back unspent; if it
-# fails the same way everywhere it ends as an agent failure.
-def test_agent_that_never_drove_is_handed_back(manager):
-    setup_failed = routes([NO_SETUP, NO_SETUP], entry_status="Finished with agent errors")
-    assert evaluate(manager, setup_failed) == 1
+# An agent whose setup fails on every route is, as far as one worker can tell,
+# the same event as a container that cannot start (a GPU that CUDA cannot
+# initialise looks exactly like this). It goes back unspent; if it fails the same
+# way everywhere it ends as an agent failure. TCP, NEAT and LAV load their network
+# at the first tick, so there the same GPU shows up as a crash after 0.05 s of
+# driving. How long it took does not matter: a file of twenty routes loads twenty
+# worlds before it has failed on every one.
+@pytest.mark.parametrize("status", [NO_SETUP, AGENT_CRASH])
+@pytest.mark.parametrize("launch_window", ["120", "0"])
+def test_agent_that_never_drove_is_handed_back(manager, monkeypatch, status, launch_window):
+    monkeypatch.setenv("LAUNCH_FAIL_SEC", launch_window)
+    setup_failed = routes([status, status], entry_status="Finished with agent errors", game_seconds=0.05)
+    assert evaluate(manager, setup_failed, rc=1) == 5
     (job,) = read_jobs(manager.queue_file)
     expect(
         (job["status"], job["attempts"], job.get("launch_failures")),
@@ -158,14 +185,32 @@ def test_agent_that_never_drove_is_handed_back(manager):
     )
 
 
-def test_slow_setup_failure_is_the_agents(manager, slow):
-    evaluate(manager, routes([NO_SETUP], entry_status="Finished with agent errors"))
+# With hundreds of routes in the file, the time limit comes first.
+def test_agent_that_never_drove_until_the_time_limit_is_handed_back(manager):
+    undriven = routes([NO_SETUP] * 3, total=442, entry_status="Started")
+    assert evaluate(manager, undriven, process=TIMES_OUT) == 5
     (job,) = read_jobs(manager.queue_file)
-    expect(
-        (job["status"], job["attempts"], job.get("failure_kind")),
-        ("failed", 1, "agent"),
-        "setup failure of an attempt that did run",
-    )
+    expect((job["status"], job["attempts"], job.get("failure_kind")), ("pending", 0, "agent"), "job")
+
+
+def test_agent_crash_while_driving_is_terminal(manager, slow):
+    assert evaluate(manager, routes([AGENT_CRASH], entry_status="Finished with agent errors"), rc=1) == 1
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job["attempts"], job.get("failure_kind")), ("failed", 1, "agent"), "job")
+
+
+# Two launch failures, a drive that the simulator cut off, two more launch
+# failures: each start has its own budget, so the job is still waiting.
+def test_a_job_that_did_start_gets_its_launch_budget_back(manager, monkeypatch):
+    for _ in range(2):
+        assert evaluate(manager, None, rc=1) == 5
+    evaluate(manager, routes(["Completed", SIM_CRASH], total=3), rc=255)
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job["attempts"], job.get("launch_failures")), ("pending", 1, None), "job after the drive")
+    for _ in range(2):
+        assert evaluate(manager, None, rc=1) == 5
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job["attempts"], job["launch_failures"]), ("pending", 1, 2), "job after two more")
 
 
 def test_agent_crash_is_terminal_and_keeps_the_server(manager, slow):
@@ -234,11 +279,30 @@ def test_server_restart_can_be_switched_off(manager, slow, monkeypatch):
     expect(restart_flag(manager).exists(), False, "restart flag with RESTART_SERVER_ON_SIM_FAILURE=0")
 
 
-# 2, 3 and 4 tell the worker loop "queue empty", "server down" and "scheduler
-# halted". An evaluator exiting with one of them is an ordinary failure.
-@pytest.mark.parametrize("evaluator_rc", [2, 3, 4])
-def test_evaluator_exit_code_cannot_pose_as_a_worker_signal(manager, evaluator_rc):
+# 2, 3, 4, 5 and 130 tell the worker loop "queue empty", "server down", "scheduler
+# halted", "job not started" and "interrupted". An evaluator exiting with one of
+# them is an ordinary failure. With 130 the worker used to stop for good.
+@pytest.mark.parametrize("evaluator_rc", [2, 3, 4, 5, 130])
+def test_evaluator_exit_code_cannot_pose_as_a_worker_signal(manager, slow, evaluator_rc):
     expect(evaluate(manager, None, rc=evaluator_rc), 1, f"worker-visible code for exit {evaluator_rc}")
+
+
+def test_evaluator_ended_by_a_signal_of_its_own_is_retried(manager, slow):
+    assert evaluate(manager, routes(["Completed"], total=2, entry_status="Started"), rc=130) == 1
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], history(manager)[-1]["failure_kind"]), ("pending", "killed"), "job")
+
+
+# Ctrl-C reaches `run` itself. That is the one case in which the worker has to stop.
+@pytest.mark.parametrize("result, status, kind", [
+    (routes(["Completed"], total=2, entry_status="Started"), "failed", "interrupted"),
+    (checkpoint(1, 1), "completed", None),
+])
+def test_interrupted_run_stops_the_worker(manager, slow, result, status, kind):
+    assert evaluate(manager, result, process=INTERRUPTED) == 130
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job.get("failure_kind")), (status, kind), "job of the interrupted run")
+    expect(restart_flag(manager).exists(), False, "server restart requested")
 
 
 def test_a_retry_starts_without_the_last_failure(manager, slow):
