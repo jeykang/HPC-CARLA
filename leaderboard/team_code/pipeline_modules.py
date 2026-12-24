@@ -104,18 +104,23 @@ class ExtractGNSS:
 
 
 class ExtractCompass:
-    """Extract compass from IMU (convention: last element is compass radians)."""
+    """Extract compass from IMU (convention: last element is compass radians).
 
-    def __init__(self, sensor_id: str = "imu", out_key: str = "compass"):
+    The simulator gives NaN for some frames. The original agents go on with 0 then; with
+    nan_as_zero false, the steps after this one see the NaN.
+    """
+
+    def __init__(self, sensor_id: str = "imu", out_key: str = "compass", nan_as_zero: bool = True):
         self.sensor_id = sensor_id
         self.out_key = out_key
+        self.nan_as_zero = bool(nan_as_zero)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         input_data = context["input_data"]
         raw = _get_sensor(input_data, self.sensor_id)
         arr = np.array(raw)
         compass = float(arr[-1]) if arr.size else 0.0
-        if np.isnan(compass):
+        if np.isnan(compass) and self.nan_as_zero:
             compass = 0.0
         context[self.out_key] = compass
         return context
@@ -227,6 +232,8 @@ class TargetPointFromNextWaypoint:
       theta = compass + pi/2
       target_point = R^T * (next_wp - pos)
 
+    A compass that is NaN counts as 0, or makes the target NaN if nan_as_zero is false.
+
     Writes:
       - context[out_key] = np.ndarray shape (2,)
     """
@@ -237,17 +244,19 @@ class TargetPointFromNextWaypoint:
         compass_key: str = "compass",
         next_waypoint_key: str = "next_waypoint",
         out_key: str = "target_point",
+        nan_as_zero: bool = True,
     ):
         self.pos_key = pos_key
         self.compass_key = compass_key
         self.next_waypoint_key = next_waypoint_key
         self.out_key = out_key
+        self.nan_as_zero = bool(nan_as_zero)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         pos = np.array(context[self.pos_key], dtype=np.float64)
         next_wp = np.array(context[self.next_waypoint_key], dtype=np.float64)
         compass = float(context.get(self.compass_key, 0.0))
-        if np.isnan(compass):
+        if np.isnan(compass) and self.nan_as_zero:
             compass = 0.0
 
         theta = compass + np.pi / 2.0

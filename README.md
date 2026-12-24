@@ -695,8 +695,9 @@ these two towns have their own scenarios (see *Headlights* and *Town07 and Town1
   images. The pipeline labelled each half with the images of its own tick, so half of the points got
   their labels from images one tick old. The position filter, which lines up older points, got the
   steering one tick late. The networks were asked on the first tick and the car set off, where the
-  original only reads its sensors. On synthetic drives, LAV now gets the original agent's network inputs
-  and gives its controls on every tick. The new step `LidarWithPreviousTick` replaces the argument
+  original only reads its sensors. On a tick without a compass (the simulator gives NaN now and then) the
+  pipeline aimed at the route as if the compass read 0, where the original lets the car roll. On synthetic
+  drives, LAV now gets the original agent's network inputs and gives its controls on every tick. The new step `LidarWithPreviousTick` replaces the argument
   `concat_with_prev` of `TemporalLidarAccumulator`. A copy of `lav.yaml` that still names the argument
   stops at the start with a message that says so; take over the new steps then, because without them LAV
   gets only half of its points. LAV's LiDAR network should also run faster: PyTorch 1.10.1, which the

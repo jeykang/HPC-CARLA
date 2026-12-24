@@ -565,7 +565,8 @@ After `PointPillarNet.decorate()` adds 5 features (3 cluster-offset + xp + yp): 
     - Command from `LAVRoutePlanner` (LAV's own `Waypointer` and `RoutePlanner`): a turn's command
       lasts from 4.5 m before the turn to its end; a lane-change command takes effect at once and
       becomes lane-follow after **300 consecutive frames**
-    - Target from `TargetPointFromNextWaypoint`, in LAV's frame (x to the right, y backwards)
+    - Target from `TargetPointFromNextWaypoint`, in LAV's frame (x to the right, y backwards). On a tick
+      without a compass (NaN) it is NaN, and so is the plan: LAV then sends no steering, throttle or brake
     - Outputs: ego plan (20×2), cast trajectories for other agents, command probabilities
 
     > Before 2026-12-23 the target reached the network with both signs turned, behind the car
@@ -1974,10 +1975,10 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `ExtractCameraRGB` | Extraction | sensor_id, out_key, bgr_to_rgb |
 | `ExtractSpeed` | Extraction | sensor_id, out_key |
 | `ExtractGNSS` | Extraction | sensor_id, out_key, take |
-| `ExtractCompass` | Extraction | sensor_id, out_key |
+| `ExtractCompass` | Extraction | sensor_id, out_key, nan_as_zero |
 | `ExtractLidarXYZ` | Extraction | sensor_id, out_key, flip_y, **num_cols** |
 | `RoutePlannerNextCommand` | Routing | gps_key, out_pos/wp/cmd_key, min/max_distance |
-| `TargetPointFromNextWaypoint` | Routing | pos_key, compass_key, wp_key, out_key |
+| `TargetPointFromNextWaypoint` | Routing | pos_key, compass_key, next_waypoint_key, out_key, nan_as_zero |
 | `ImageHWCToTorchCHW` | Image | in_key, resize_wh, resample, center_crop, mean, std |
 | `HorizontalCameraConcat` | Image | in_keys, out_key |
 | `MultiCameraToTorchBatch` | Image | in_keys, out_key, divide_by_255 |

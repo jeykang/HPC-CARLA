@@ -55,6 +55,7 @@ def point(x=0.0, y=0.0, z=0.0, **angles):
     return SimpleNamespace(x=x, y=y, z=z, **angles)
 
 
+NO_COMPASS = (108, 109)     # ticks on which it is NaN, "for a few frames" as TCP's own agent says
 CARLA = SimpleNamespace(VehicleControl=_mock_carla.VehicleControl, Location=point, Rotation=point, Transform=Transform)
 
 
@@ -173,7 +174,8 @@ def sensor_data(sensors):
             elif kind == "sensor.other.gnss":
                 value = np.array([gps(x, y)["lat"], gps(x, y)["lon"], 0.0])
             elif kind == "sensor.other.imu":
-                value = np.array([0, 0, 9.8, 0, 0, 0, math.radians((yaw + 90) % 360)])
+                compass = math.nan if tick in NO_COMPASS else math.radians((yaw + 90) % 360)
+                value = np.array([0, 0, 9.8, 0, 0, 0, compass])
             else:
                 value = {"speed": speed}
             data[sensor["id"]] = (tick, value)

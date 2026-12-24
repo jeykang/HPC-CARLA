@@ -153,11 +153,14 @@ pipeline:
       out_key: gps_raw
       take: 2
 
+  # Without a compass (NaN) the original's EKF goes on with 0, but its route target is
+  # NaN, its plan as well, and it lets the car roll for that tick.
   - module: team_code.pipeline_modules
     class: ExtractCompass
     args:
       sensor_id: IMU
       out_key: compass
+      nan_as_zero: false
 
   - module: team_code.pipeline_modules
     class: ExtractLidarXYZ
@@ -227,6 +230,7 @@ pipeline:
       compass_key: compass
       next_waypoint_key: next_waypoint
       out_key: target_point
+      nan_as_zero: false
 
   # ── LiDAR preprocessing ────────────────────────────────────────────────────
   # Remove points inside the ego-vehicle body (sensor self-reflections).

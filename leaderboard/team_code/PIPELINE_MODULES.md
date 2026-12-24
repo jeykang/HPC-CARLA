@@ -80,8 +80,9 @@ Extract GNSS lat/lon (or x/y) into a 2-vector.
 ### `ExtractCompass`
 Extract compass heading (radians) from the IMU sensor (last element of the IMU array).
 
-- **Args**: `sensor_id='imu'`, `out_key='compass'`
-- **Writes**: `context[out_key]` — `float`
+- **Args**: `sensor_id='imu'`, `out_key='compass'`, `nan_as_zero=True`
+- **Writes**: `context[out_key]` — `float`. The simulator gives NaN for some frames; it becomes 0, as in
+  the reference agents of TCP and InterFuser, unless `nan_as_zero` is false.
 
 ### `ExtractLidarXYZ`
 Extract a LiDAR point cloud and keep the first `num_cols` columns.
@@ -114,7 +115,9 @@ Convert absolute next waypoint + current pose into a vehicle-frame target point.
 $$\text{target} = R^T(\theta)\,(wp - pos), \quad \theta = \text{compass} + \pi/2$$
 
 - **Args**: `pos_key='pos'`, `compass_key='compass'`, `next_waypoint_key='next_waypoint'`,
-  `out_key='target_point'`
+  `out_key='target_point'`, `nan_as_zero=True`
+- A compass that is NaN counts as 0. With `nan_as_zero=False` the target is NaN, which LAV needs: its
+  reference agent then has no plan and lets the car roll.
 - **Writes**: `context[out_key]` — `np.ndarray (2,)` in vehicle-frame metres, x to the right and
   y **backwards**: a point 20 m ahead is `(0, -20)`
 
