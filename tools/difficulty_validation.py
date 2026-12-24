@@ -7,15 +7,14 @@ weather), so a later `prune` step can drop the easier same-route variants as
 redundant — on the assumption that an agent which clears a hard condition also
 clears the easy one. That assumption only holds if difficulty actually
 *anti-correlates* with agent performance. This tool measures that correlation
-(Spearman + Pearson, per-agent and pooled, with p-values and a per-component
-breakdown) so the result can go in the paper.
+(Spearman + Pearson, per-agent and pooled, with permutation p-values and a
+per-component breakdown) so the result can go in the paper.
 
 Expected result: a NEGATIVE correlation (harder condition -> lower driving
 score). A near-zero or positive correlation would undermine the prune step.
 
-Runs anywhere: stdlib only. numpy / scipy / matplotlib are all OPTIONAL and
-guarded — Spearman/Pearson and their p-values are implemented by hand so the
-tool degrades gracefully on a bare login node.
+Runs anywhere: stdlib only. matplotlib is OPTIONAL and guarded, so the tool
+degrades gracefully on a bare login node.
 
 Usage:
   python3 tools/difficulty_validation.py [--project-root .] [--state-root collection_state]
@@ -28,26 +27,15 @@ import csv
 import json
 import math
 import os
+import random
 import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from route_difficulty import DifficultyModel, _WEATHER_DIFF
+from route_difficulty import DifficultyModel  # noqa: E402
 from classify_outcomes import is_driving_outcome  # noqa: E402
 
-# ---- optional acceleration / stats / plotting (ALL guarded) -----------------
-try:
-    import numpy as _np  # noqa: F401
-    HAVE_NUMPY = True
-except Exception:
-    HAVE_NUMPY = False
-
-try:
-    import scipy.stats as _spstats
-    HAVE_SCIPY = True
-except Exception:
-    HAVE_SCIPY = False
-
+# ---- optional plotting (guarded) --------------------------------------------
 try:
     import matplotlib
     matplotlib.use("Agg")  # headless
@@ -172,9 +160,8 @@ def load_per_route(csv_path, count_crashes=False, stats=None):
 
 
 # =============================================================================
-# Correlation statistics — pure-Python Spearman/Pearson + t-approx p-values.
-# Prefer scipy.stats when importable; otherwise use the hand-rolled versions.
-# Every function returns None (never raises) on degenerate input.
+# Correlation statistics — pure-Python Spearman/Pearson.
+# Both return None (never raise) on degenerate input.
 # =============================================================================
 def _mean(xs):
     return sum(xs) / len(xs)
@@ -217,107 +204,79 @@ def _spearman_r(xs, ys):
     return _pearson_r(_rankdata(xs), _rankdata(ys))
 
 
-# ---- Student-t two-sided p-value for a correlation coefficient --------------
-# p = I_{df/(df+t^2)}(df/2, 1/2) with t = r*sqrt(df/(1-r^2)), df = n-2.
-# Uses the regularized incomplete beta function (Numerical Recipes betacf).
-def _gammaln(x):
-    cof = [76.18009172947146, -86.50532032941677, 24.01409824083091,
-           -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5]
-    y = x
-    tmp = x + 5.5
-    tmp -= (x + 0.5) * math.log(tmp)
-    ser = 1.000000000190015
-    for c in cof:
-        y += 1.0
-        ser += c / y
-    return -tmp + math.log(2.5066282746310005 * ser / x)
+# ---- p-values: deal the difficulties out anew -----------------------------
+# All routes of a route file share its route and scenario difficulty, all routes in one weather its
+# weather difficulty, and each file (each town above all) and weather also has a failure rate of its own.
+# The usual p-value takes every route for an independent observation, so it calls the chance pattern of a
+# few dozen files significant: with rates that differ between towns but not with difficulty, p was below
+# 0.05 in 40 to 80 of 100 simulated campaigns of the July 2026 size. Here the difficulties are dealt out
+# among the files and among the weathers; p is the share of the deals that correlate at least as strongly.
+DEALS = 999
 
 
-def _betacf(a, b, x):
-    MAXIT, EPS, FPMIN = 300, 3.0e-16, 1.0e-300
-    qab, qap, qam = a + b, a + 1.0, a - 1.0
-    c = 1.0
-    d = 1.0 - qab * x / qap
-    if abs(d) < FPMIN:
-        d = FPMIN
-    d = 1.0 / d
-    h = d
-    for m in range(1, MAXIT + 1):
-        m2 = 2 * m
-        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
-        d = 1.0 + aa * d
-        if abs(d) < FPMIN:
-            d = FPMIN
-        c = 1.0 + aa / c
-        if abs(c) < FPMIN:
-            c = FPMIN
-        d = 1.0 / d
-        h *= d * c
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
-        d = 1.0 + aa * d
-        if abs(d) < FPMIN:
-            d = FPMIN
-        c = 1.0 + aa / c
-        if abs(c) < FPMIN:
-            c = FPMIN
-        d = 1.0 / d
-        de = d * c
-        h *= de
-        if abs(de - 1.0) < EPS:
-            break
-    return h
+def _cell_ranks(xs, counts):
+    """The rank each cell's observations share, for a value per cell and the cells' sizes."""
+    ranks, below, position = [0.0] * len(xs), 0, 0
+    order = sorted(range(len(xs)), key=xs.__getitem__)
+    while position < len(order):
+        tied = position
+        while tied < len(order) and xs[order[tied]] == xs[order[position]]:
+            tied += 1
+        size = sum(counts[cell] for cell in order[position:tied])
+        for cell in order[position:tied]:
+            ranks[cell] = below + (size + 1) / 2.0
+        below, position = below + size, tied
+    return ranks
 
 
-def _betai(a, b, x):
-    """Regularized incomplete beta I_x(a,b)."""
-    if x <= 0.0:
-        return 0.0
-    if x >= 1.0:
-        return 1.0
-    lbeta = _gammaln(a + b) - _gammaln(a) - _gammaln(b)
-    bt = math.exp(lbeta + a * math.log(x) + b * math.log(1.0 - x))
-    if x < (a + 1.0) / (a + b + 2.0):
-        return bt * _betacf(a, b, x) / a
-    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+def _cell_covariance(xs, counts, centred_sums):
+    """Proportional to the correlation of all observations: x is constant within a cell, and
+    centred_sums holds the sum of (y - mean of y) over each cell."""
+    mean = sum(x * n for x, n in zip(xs, counts)) / sum(counts)
+    spread = sum(n * (x - mean) ** 2 for x, n in zip(xs, counts))
+    return sum(x * s for x, s in zip(xs, centred_sums)) / math.sqrt(spread) if spread > 0 else 0.0
 
 
-def _pval_from_r(r, n):
-    """Two-sided p-value for H0: rho=0 via the t-approximation. df = n-2.
+def _p_values(recs, parts):
+    """(p of Spearman, p of Pearson) for the sum of the difficulty components `parts` against the score."""
+    scores = [r["score_composed"] for r in recs]
+    observed = []
+    for ys in (_rankdata(scores), scores):
+        mean = _mean(ys)
+        observed.append([y - mean for y in ys])
+    cells = {}
+    for r, rank, score in zip(recs, *observed):
+        cell = cells.setdefault((r["route"], r["weather"]), [0, 0.0, 0.0])
+        for i, value in enumerate((1, rank, score)):
+            cell[i] += value
+    counts, rank_sums, score_sums = zip(*cells.values())
+    by_file = {r["route"]: sum(r[part] for part in parts if part != "d_weather") for r in recs}
+    by_weather = {r["weather"]: r["d_weather"] if "d_weather" in parts else 0.0 for r in recs}
 
-    This is the same approximation scipy uses for pearsonr and (by default) for
-    spearmanr; it is only reliable for n greater than ~10 — small-n callers get a
-    caveat elsewhere. Returns None when df<=0.
-    """
-    if r is None:
-        return None
-    df = n - 2
-    if df <= 0:
-        return None
-    if abs(r) >= 1.0:
-        return 0.0
-    t2 = r * r * df / (1.0 - r * r)  # = t^2
-    return _betai(0.5 * df, 0.5, df / (df + t2))
+    def strengths(of_file, of_weather):
+        xs = [of_file[route] + of_weather[weather] for route, weather in cells]
+        return (abs(_cell_covariance(_cell_ranks(xs, counts), counts, rank_sums)),
+                abs(_cell_covariance(xs, counts, score_sums)))
+
+    actual, at_least = strengths(by_file, by_weather), [1, 1]
+    dealer = random.Random(0)
+    for _ in range(DEALS):
+        dealt = [dict(zip(of, dealer.sample(list(of.values()), len(of)))) for of in (by_file, by_weather)]
+        for i, strength in enumerate(strengths(*dealt)):
+            at_least[i] += strength >= actual[i] * (1 - 1e-9)
+    return tuple(count / (DEALS + 1) for count in at_least)
 
 
-def correlate(xs, ys, method):
-    """Return (r, p, n, backend). Never raises; None r/p on degenerate input."""
-    n = len(xs)
-    if HAVE_SCIPY and n >= 3:
-        try:
-            if method == "spearman":
-                res = _spstats.spearmanr(xs, ys)
-                r = float(getattr(res, "correlation", res[0]))
-                p = float(getattr(res, "pvalue", res[1]))
-            else:
-                res = _spstats.pearsonr(xs, ys)
-                r, p = float(res[0]), float(res[1])
-            if not (_isnan(r) or _isnan(p)):
-                return r, p, n, "scipy"
-        except Exception:
-            pass  # fall through to pure-python
-    r = _spearman_r(xs, ys) if method == "spearman" else _pearson_r(xs, ys)
-    p = _pval_from_r(r, n)
-    return r, p, n, "builtin"
+def correlate(recs, parts):
+    """n and (r, p) of Spearman and Pearson, for the sum of the difficulty components `parts` against
+    the score, with a note on how much that difficulty varies. r and p are None where it does not."""
+    xs = [sum(r[part] for part in parts) for r in recs]
+    ys = [r["score_composed"] for r in recs]
+    coefficients = _spearman_r(xs, ys), _pearson_r(xs, ys)
+    ps = _p_values(recs, parts) if None not in coefficients else (None, None)
+    constant, low, detail = variation_note(xs)
+    return {"n": len(recs), "spearman": (coefficients[0], ps[0]), "pearson": (coefficients[1], ps[1]),
+            "x_constant": constant, "x_low_var": low, "x_detail": detail}
 
 
 # =============================================================================
@@ -376,46 +335,13 @@ def build_records(jobs, model):
 
 
 def analyze(recs):
-    """Compute pooled + per-agent (difficulty vs score) and pooled component corrs."""
-    result = {"pooled": {}, "per_agent": {}, "components": {}, "n_scored": len(recs)}
-
-    ys = [r["score_composed"] for r in recs]
-    xs = [r["difficulty"] for r in recs]
-
-    # pooled difficulty vs score
-    const, low, detail = variation_note(xs)
-    sp = correlate(xs, ys, "spearman")
-    pe = correlate(xs, ys, "pearson")
-    result["pooled"] = {
-        "n": len(recs), "spearman": sp, "pearson": pe,
-        "x_constant": const, "x_low_var": low, "x_detail": detail,
-    }
-
-    # per-agent
-    agents = sorted(set(r["agent"] for r in recs))
-    for a in agents:
-        sub = [r for r in recs if r["agent"] == a]
-        axs = [r["difficulty"] for r in sub]
-        ays = [r["score_composed"] for r in sub]
-        c, l, d = variation_note(axs)
-        result["per_agent"][a] = {
-            "n": len(sub),
-            "spearman": correlate(axs, ays, "spearman"),
-            "pearson": correlate(axs, ays, "pearson"),
-            "x_constant": c, "x_low_var": l, "x_detail": d,
-        }
-
-    # pooled per-component vs score
-    for comp_key, label in (("d_route", "route"), ("d_scenario", "scenario"),
-                            ("d_weather", "weather"), ("difficulty", "total")):
-        cxs = [r[comp_key] for r in recs]
-        const_c, low_c, detail_c = variation_note(cxs)
-        result["components"][label] = {
-            "n": len(recs),
-            "spearman": correlate(cxs, ys, "spearman"),
-            "pearson": correlate(cxs, ys, "pearson"),
-            "x_constant": const_c, "x_low_var": low_c, "x_detail": detail_c,
-        }
+    """Difficulty against score, pooled and per agent, and each component of the difficulty, pooled."""
+    total = ("d_route", "d_scenario", "d_weather")
+    result = {"n_scored": len(recs), "per_agent": {}, "pooled": correlate(recs, total)}
+    for agent in sorted(set(r["agent"] for r in recs)):
+        result["per_agent"][agent] = correlate([r for r in recs if r["agent"] == agent], total)
+    result["components"] = {part[2:]: correlate(recs, (part,)) for part in total}
+    result["components"]["total"] = result["pooled"]
     return result
 
 
@@ -427,20 +353,16 @@ def _fmt_r(v):
 
 
 def _fmt_p(v):
-    if v is None:
-        return " n/a "
-    if v < 1e-4:
-        return "<1e-4"
-    return f"{v:.4f}"
+    return " n/a " if v is None else f"{v:.3f}"
 
 
 def _corr_row(label, n, sp, pe, note):
-    # sp / pe are (r, p, n, backend) tuples
+    # sp / pe are (r, p)
     return (f"| {label} | {n} | {_fmt_r(sp[0])} | {_fmt_p(sp[1])} | "
             f"{_fmt_r(pe[0])} | {_fmt_p(pe[1])} | {note} |")
 
 
-def render_markdown(recs, result, backend_note, plot_path,
+def render_markdown(recs, result, plot_path,
                     granularity="completed file-level job", n_excluded=0):
     L = []
     A = L.append
@@ -457,9 +379,10 @@ def render_markdown(recs, result, backend_note, plot_path,
     if n_excluded:
         A(f"- Excluded as not driving outcomes (simulator crash / agent error): "
           f"**{n_excluded}** (`--count-crashes-as-failures` keeps them)")
-    A(f"- Stats backend: **{backend_note}**")
-    A(f"- p-values: two-sided, Student-t approximation (df=n-2); reliable only "
-      f"for n larger than ~10.")
+    A("- p-values: two-sided, from shuffling the difficulties among the route files and among the "
+      f"weathers ({DEALS} times, so the smallest possible is {1 / (DEALS + 1):.3f}). The routes of one "
+      "file are not independent observations. Nor are the agents, which drove the same files: the "
+      "same sign for all of them is not a separate confirmation from each.")
     A("")
 
     if not recs:
@@ -490,7 +413,7 @@ def render_markdown(recs, result, backend_note, plot_path,
     A("")
 
     # ---- interpretation ----
-    pooled_sp = p["spearman"][0]
+    pooled_sp, pooled_p = p["spearman"]
     A("## Interpretation")
     A("")
     if pooled_sp is None:
@@ -498,11 +421,13 @@ def render_markdown(recs, result, backend_note, plot_path,
           "usable variation across the scored jobs, so no monotonic "
           "relationship can be measured.")
     else:
-        direction = ("NEGATIVE (harder -> worse) — consistent with the prune "
-                     "assumption" if pooled_sp < 0 else
-                     "POSITIVE/zero (harder -> same-or-better) — does NOT yet "
-                     "support the prune assumption")
-        A(f"- Pooled Spearman r = **{pooled_sp:+.3f}**: {direction}.")
+        if pooled_p >= 0.05:
+            direction = "not distinguishable from chance — does NOT support the prune assumption"
+        elif pooled_sp < 0:
+            direction = "NEGATIVE (harder -> worse) — consistent with the prune assumption"
+        else:
+            direction = "POSITIVE (harder -> better) — contradicts the prune assumption"
+        A(f"- Pooled Spearman r = **{pooled_sp:+.3f}** (p = {_fmt_p(pooled_p)}): {direction}.")
     A("")
 
     # ---- caveats / small-n handling ----
@@ -613,7 +538,7 @@ def main(argv):
     ap.add_argument("--project-root", default=default_root,
                     help="repo root (mirrors ContinuousManager PROJECT_ROOT)")
     ap.add_argument("--state-root", default=None,
-                    help="collection_state dir (default: <project-root>/collection_state)")
+                    help="collection_state dir (default: $STATE_DIR or <project-root>/collection_state)")
     ap.add_argument("--routes-dir", default=None,
                     help="override routes dir (default mirrors manager: "
                          "<project-root>/leaderboard/data/training_routes)")
@@ -635,7 +560,7 @@ def main(argv):
     args = ap.parse_args(argv)
 
     proj = Path(args.project_root)
-    state_root = args.state_root or str(proj / "collection_state")
+    state_root = args.state_root or os.environ.get("STATE_DIR") or str(proj / "collection_state")
     routes_dir = args.routes_dir or str(proj / "leaderboard/data/training_routes")
     scenarios_dir = args.scenarios_dir or str(proj / "leaderboard/data/scenarios")
 
@@ -654,16 +579,13 @@ def main(argv):
     if args.per_route and not recs:
         print("No eligible scored episodes in the supplied per-route harvest.", file=sys.stderr)
         return 1
-    result = analyze(recs)
-
-    backend = ("scipy" if HAVE_SCIPY else "pure-python (scipy absent)") + \
-              (", numpy present" if HAVE_NUMPY else ", numpy absent")
+    result = analyze(recs) if recs else {"n_scored": 0}
 
     plot_path = None
     if not args.no_write and recs:
         plot_path = make_scatter(recs, result, os.path.join(args.outdir, "difficulty_vs_score.png"))
 
-    md = render_markdown(recs, result, backend, plot_path, granularity,
+    md = render_markdown(recs, result, plot_path, granularity,
                          n_excluded=stats.get("excluded_non_driving", 0))
     print(md)
 

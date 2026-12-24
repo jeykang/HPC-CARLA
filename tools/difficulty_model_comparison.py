@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes
 from route_geometry import geometry_ids
 from classify_outcomes import is_driving_outcome
-from difficulty_validation import DifficultyModel, _WEATHER_DIFF
+from route_difficulty import DifficultyModel, _WEATHER_DIFF
 from sensitivity_matrix import fit_noisy_or, WX_AXES, reconstruction_table, reconstruction_sample, episode_axes, describe_reconstruction
 
 MULTI_AXES = ["geom", "scen"] + WX_AXES
@@ -217,11 +217,15 @@ def main(argv):
                and r["auc_mu"] > r["auc_sc"] + 0.01)
     lls = sum(1 for r in res if r["ll_mu"] < r["ll_sc"] - 1e-3)
     print("\nVERDICT")
+    # A model can beat the other one and still predict worse than the mean failure rate does.
+    informative = {key: [r["label"] for r in res if r[key] < r["ll_null"] - 1e-3] for key in ("ll_sc", "ll_mu")}
+    print(f"  better than the base failure rate on held-out log-loss: scalar {len(informative['ll_sc'])}/{len(res)}, "
+          f"multi-axis {len(informative['ll_mu'])}/{len(res)} groups")
     print(f"  multi-axis beats scalar on held-out AUC (>+0.01): {wins}/{len(res)} groups")
     print(f"  multi-axis beats scalar on held-out log-loss    : {lls}/{len(res)} groups")
     both = sum(1 for r in res if r['auc_mu'] and r['auc_sc'] and r['auc_mu'] > r['auc_sc']+0.01
-               and r['ll_mu'] < r['ll_sc']-1e-3)
-    print(f"  multi-axis beats scalar on BOTH                 : {both}/{len(res)} groups")
+               and r['ll_mu'] < r['ll_sc']-1e-3 and r["label"] in informative["ll_mu"])
+    print(f"  multi-axis beats scalar on BOTH, and the base rate: {both}/{len(res)} groups")
     return 0
 
 

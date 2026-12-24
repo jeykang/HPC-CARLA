@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import math
+import random
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -204,6 +205,71 @@ def test_ranking_compares_routes_of_the_same_fold():
     mirrored = [[(-route, failed) for route, (_, failed) in enumerate(fold)] for fold in folds]
     expect(comparison._auc(mirrored), 1.0, "AUC of a perfect ranking within each fold")
     expect(comparison._auc([[(0.3, 1.0), (0.4, 1.0)], []]), None, "AUC without a completed route")
+
+
+def routes_of_files(seed, score):
+    """30 routes for each of 24 files of made-up difficulty; score(file number, random numbers) of each."""
+    numbers = random.Random(seed)
+    difficulty = [numbers.uniform(0, 10) for _ in range(24)]
+    level = [numbers.gauss(0, 15) for _ in range(24)]
+    return [{"agent": "tcp", "route": f"file_{n}", "weather": weather, "score_composed": score(n, difficulty, level, numbers),
+             "d_route": difficulty[n], "d_scenario": 0.0, "d_weather": weather / 4} for n in range(24) for weather in range(3)
+            for _ in range(10)]
+
+
+# The usual p-value takes the routes of one file for independent observations. Files whose routes go well
+# or badly for other reasons then make the difficulty "significant" in most samples without any effect.
+def test_correlations_with_difficulty_count_files_not_routes(monkeypatch):
+    from tools import difficulty_validation as validation
+
+    monkeypatch.setattr(validation, "DEALS", 99)
+    false_alarms = {"spearman": 0, "pearson": 0}
+    for seed in range(40):
+        recs = routes_of_files(seed, lambda n, difficulty, level, numbers: 60 + level[n] + numbers.gauss(0, 10))
+        for kind in false_alarms:
+            false_alarms[kind] += validation.analyze(recs)["pooled"][kind][1] < 0.05
+    assert max(false_alarms.values()) <= 6, f"significant without an effect in {false_alarms} of 40 samples"
+
+    recs = routes_of_files(0, lambda n, difficulty, level, numbers: 80 - 6 * difficulty[n] + level[n] + numbers.gauss(0, 10))
+    result = validation.analyze(recs)
+    assert result["pooled"]["spearman"][0] < -0.4 and result["pooled"]["spearman"][1] < 0.05
+    assert "consistent with the prune assumption" in validation.render_markdown(recs, result, None)
+    expect(result["components"]["scenario"]["spearman"], (None, None), "a component that does not vary")
+
+
+# "Multi-axis beats scalar on held-out log-loss: 6/6" was printed also where both were worse than
+# predicting the mean failure rate every time.
+def test_model_comparison_names_models_that_predict_nothing(monkeypatch, capsys):
+    from tools import difficulty_model_comparison as comparison
+
+    row = {"agent": "tcp", "geometry": "a", "weather": 0, "fail": 1.0}
+    monkeypatch.setattr(comparison, "load", lambda *args, stats, **options: stats.update(missing_geometry=0) or [
+        dict(row, fold=0), dict(row, fold=1)])
+    monkeypatch.setattr(comparison, "describe_reconstruction", lambda stats: "")
+    results = iter([dict(label="all-agents", ll_null=0.70, ll_sc=1.06, ll_mu=0.74, auc_sc=0.49, auc_mu=0.52),
+                    dict(label="tcp", ll_null=0.70, ll_sc=0.72, ll_mu=0.66, auc_sc=0.55, auc_mu=0.60)])
+    monkeypatch.setattr(comparison, "evaluate", lambda rows, label: next(results))
+    assert comparison.main(["--min-n", "1"]) == 0
+    verdict = capsys.readouterr().out.split("VERDICT")[1]
+    assert "better than the base failure rate on held-out log-loss: scalar 0/2, multi-axis 1/2 groups" in verdict
+    assert "beats scalar on held-out log-loss    : 2/2" in verdict and "BOTH, and the base rate: 1/2" in verdict
+
+
+# The whole analysis ran, and then the report could not be written.
+def test_sensitivity_report_creates_its_directory(tmp_path):
+    from tools import sensitivity_matrix
+
+    harvest = tmp_path / "per_route_results.csv"
+    with harvest.open("w", newline="") as target:
+        rows = csv.writer(target)
+        rows.writerow(["agent", "route_file", "route_id", "weather", "status"])
+        for n in range(60):
+            rows.writerow(["tcp", "routes_town01_tiny.xml", f"RouteScenario_{n % 5}", n % 21,
+                           "Completed" if n % 3 else "Failed - Agent timed out"])
+    report = tmp_path / "paper_artifacts/sensitivity_matrix.md"
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert sensitivity_matrix.main(["--csv", str(harvest), "--out", str(report)]) == 0
+    assert "tcp" in report.read_text()
 
 
 # Audit #5: successful first launches belong to the boot count.

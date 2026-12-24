@@ -27,17 +27,17 @@ WHAT COUNTS AS A FAILURE. Only driving outcomes enter the fit: a route the agent
 completed (success) or failed by driving (timed out, blocked, deviated, ...).
 Route records that are simulator crashes or agent code/config errors say nothing
 about how difficulty affects driving and are left out (same split as
-tools/classify_outcomes.py). Earlier versions counted every non-Completed record
-as a failure; --count-crashes-as-failures restores that, to reproduce numbers
-computed before the change.
+tools/classify_outcomes.py). Versions before 2026-11-22 counted every non-Completed
+record as a failure, and --count-crashes-as-failures does so again. It does not
+reproduce their weights, which came from a fit without the base.
 
 IDENTIFIABILITY IS REPORTED FIRST. An axis with ~zero variance in the sample
 (e.g. illum_dark when every eval is at night) is UNIDENTIFIABLE and excluded from
 the fit. Axes that co-move almost perfectly (|r|>0.95, e.g. precip and fog when
 only heavy-rain-night presets ran) are CONFOUNDED: a fitted weight is really the
-group's joint effect, not that axis's. On the current night-only sample most
-weather axes fall into one of these buckets — which is exactly why the scheduler
-needs illumination-stratified coverage (see manage_continuous.py).
+group's joint effect, not that axis's. In a night-only sample most weather axes
+fall into one of these buckets, which is why the scheduler covers noon, sunset and
+night first (see manage_continuous.py).
 
 Pure stdlib (no numpy/scipy). Reuses DifficultyModel (geometry/scenario) from
 tools/difficulty_validation.py and the axis table from tools/weather_axes.py.
@@ -53,7 +53,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
 from classify_outcomes import is_driving_outcome  # noqa: E402
-from difficulty_validation import DifficultyModel  # noqa: E402
+from route_difficulty import DifficultyModel  # noqa: E402
 
 # Fit axes: route geometry + scenario density (from the route XML), then the
 # physical weather axes (already normalised [0,1] by the harvester).
@@ -415,6 +415,7 @@ def render(results, out_path=None, sample_note=None):
         P("\n" + sample_note)
     text = "\n".join(lines) + "\n"
     if out_path:
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
         with open(out_path, "w") as f:
             f.write(text)
     return text
@@ -436,8 +437,7 @@ def main(argv):
                     help="skip agents with fewer than this many route-evals")
     ap.add_argument("--count-crashes-as-failures", action="store_true",
                     help="count every non-Completed record as a failure, including simulator "
-                         "crashes and agent errors (the behaviour before those were excluded; "
-                         "use it to reproduce earlier numbers)")
+                         "crashes and agent errors (as before 2026-11-22)")
     ap.add_argument("--no-write", action="store_true", help="print only; do not write")
     args = ap.parse_args(argv)
 
