@@ -1,6 +1,7 @@
 """The shell scripts around the pipeline, run as they are: weight downloads, the SLURM stand-ins,
 and the two tools for looking at a dataset."""
 
+import fcntl
 import json
 import os
 import shutil
@@ -198,6 +199,73 @@ def test_srun_stand_in_takes_options(stand_ins, monkeypatch):
     expect((result.returncode, sorted(result.stdout.splitlines())), (2, ["0 2 x", "1 5 x", "2 2 x"]), "three tasks")
 
 
+# ----------------------------------------------------------------- starting over
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """The project's code, with results of its own. SLURM's commands and `sleep` note their calls. They
+    answer with the files <command>.1, <command>.2, ...: exit status, then the text."""
+    for path in ROOT.iterdir():
+        if path.name not in ("logs", "dataset", "collection_state", "ref.sh", ".git"):
+            (tmp_path / path.name).symlink_to(path)
+    shutil.copy(ROOT / "ref.sh", tmp_path)
+    (tmp_path / "dataset/tcp").mkdir(parents=True)
+    (tmp_path / "dataset/tcp/results.json").touch()
+    (tmp_path / "logs").mkdir()
+    for name in ("squeue", "scancel", "sbatch", "sleep"):
+        executable(tmp_path / "bin" / name, f"""#!/bin/bash
+echo "{name} $* with $(ls {tmp_path}/dataset 2>/dev/null | wc -l) agent" >> {tmp_path}/calls
+answer=$(ls {tmp_path}/{name}.* 2>/dev/null | head -1)
+[ -n "$answer" ] || exit 0
+status=$(head -1 "$answer")
+tail -n +2 "$answer" >&$(( status ? 2 : 1 ))
+rm "$answer"
+exit "$status"
+""")
+    return tmp_path
+
+
+def start_over(checkout):
+    environment = {k: v for k, v in os.environ.items() if k not in ("PROJECT_ROOT", "STATE_DIR", "DATASET_DIR", "LOG_DIR")}
+    environment["PATH"] = f"{checkout}/bin:{os.environ['PATH']}"
+    result = run("bash", checkout / "ref.sh", env=environment)
+    calls = checkout / "calls"
+    return result, calls.read_text().splitlines() if calls.exists() else []
+
+
+# An error of squeue, for example when SLURM did not answer, counted as "the job has ended".
+def test_starting_over_waits_until_slurm_says_that_the_job_has_ended(checkout):
+    marker = checkout / "collection_state/slurm_jobs/77.node-A"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    (checkout / "squeue.1").write_text("1\nUnable to contact slurm controller\n")
+    (checkout / "squeue.2").write_text("0\n77 main carla CG\n")
+    (checkout / "squeue.3").write_text("1\nslurm_load_jobs error: Invalid job id specified\n")
+    result, calls = start_over(checkout)
+    asked = "squeue -h -j 77 with 1 agent"
+    expect(calls[:6], ["scancel 77 with 1 agent", asked, "sleep 5 with 1 agent", asked, "sleep 5 with 1 agent", asked],
+           "calls before anything was deleted")
+    assert not (checkout / "dataset").exists() or not list((checkout / "dataset").iterdir()), result.stdout
+
+
+# `stop` lets running evaluations finish. Their folders were deleted, and then `reset` refused.
+def test_starting_over_deletes_nothing_under_a_running_evaluation(checkout):
+    from manage_continuous import ContinuousManager
+
+    manager = ContinuousManager(checkout / "collection_state")
+    manager.reset_queue(["tcp"], [0], limit=1)
+    queue = json.loads(manager.queue_file.read_text())
+    queue["jobs"][0].update(status="running", node="node-B", gpu=0)
+    manager.queue_file.write_text(json.dumps(queue))
+    with manager._attempt_lock(queue["jobs"][0]["id"]) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result, calls = start_over(checkout)
+    assert result.returncode != 0 and "Cannot reset while workers own running jobs" in result.stderr, result.stderr
+    expect(calls, [], "calls of SLURM")
+    assert (checkout / "dataset/tcp/results.json").exists() and (checkout / "logs").exists(), "results of the running campaign"
+
+
 # ------------------------------------------------------- looking at a dataset
 
 
@@ -223,17 +291,24 @@ def test_listing_groups_folders_on_every_level(tmp_path):
     expect(lines[-2:], ["zz/", "last"], "the rest of the tree")
 
 
+def picture(path, size=(8, 6)):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pytest.importorskip("PIL.Image").new("RGB", size, "red").save(path)
+
+
+def frames(video):
+    return run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+               video).stdout.strip()
+
+
+needs_ffmpeg = pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
+
+
 # The search for the images was one long word to find, which refused it. The script said
 # "Done" and had made nothing.
-@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
+@needs_ffmpeg
 @pytest.mark.parametrize("video", ["mp4", "gif"])
 def test_time_lapse_of_every_folder_of_images(tmp_path, video):
-    Image = pytest.importorskip("PIL.Image")
-
-    def picture(path, size=(8, 6)):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", size, "red").save(path)
-
     for number in range(3):
         picture(tmp_path / "run a/rgb" / f"{number:04d}.jpg")
         picture(tmp_path / "run a/odd" / f"{number}.PNG", size=(9, 7))
@@ -242,13 +317,30 @@ def test_time_lapse_of_every_folder_of_images(tmp_path, video):
     result = run("bash", ROOT / "make_timelapses.sh", tmp_path, "--format", video, "--fps", "5")
     expect(result.returncode, 0, "exit status")
     expect(sorted(p.name for p in tmp_path.rglob(f"*.{video}")), [f"odd.{video}", f"rgb.{video}"], "videos")
-    frames = run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
-                 tmp_path / f"run a/rgb.{video}").stdout.strip()
-    expect(frames, "3", "frames of the video")
+    expect(frames(tmp_path / f"run a/rgb.{video}"), "3", "frames of the video")
     before = (tmp_path / f"run a/rgb.{video}").stat().st_mtime_ns
     again = run("bash", ROOT / "make_timelapses.sh", tmp_path, "--format", video)
     expect((again.stdout.count("up-to-date"), (tmp_path / f"run a/rgb.{video}").stat().st_mtime_ns), (2, before),
            "second run rebuilds nothing")
+
+
+# A folder of links ended the run before the other folders had their turn. Beside real images, links were left out.
+@needs_ffmpeg
+def test_time_lapse_of_linked_images(tmp_path):
+    for number in range(3):
+        picture(tmp_path / f"images/{number}.png")
+    for folder, links in (("a", 3), ("b", 2)):
+        (tmp_path / "chosen" / folder).mkdir(parents=True)
+        for number in range(links):
+            (tmp_path / f"chosen/{folder}/{number}.png").symlink_to(tmp_path / f"images/{number}.png")
+    picture(tmp_path / "chosen/b/2.png")
+    (tmp_path / "link").symlink_to("chosen")
+    result = run("bash", ROOT / "make_timelapses.sh", tmp_path / "link")
+    expect((result.returncode, result.stderr), (0, ""), "exit status and messages")
+    expect([frames(tmp_path / f"chosen/{folder}.mp4") for folder in "ab"], ["3", "3"], "frames of the videos")
+    for number in range(3):
+        os.utime(tmp_path / f"images/{number}.png", (time.time() + 60,) * 2)
+    assert run("bash", ROOT / "make_timelapses.sh", tmp_path / "link").stdout.count("Building") == 2, "changed images"
 
 
 # ------------------------------------------------------------- scenario files

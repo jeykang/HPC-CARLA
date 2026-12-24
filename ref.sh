@@ -8,12 +8,21 @@ export HPC_CARLA_SERVER_METRICS=0 HPC_CARLA_WRITE_RUN_META=0 HPC_CARLA_WRITE_STA
 
 # Nothing is deleted under a run that could not be stopped, or that is still shutting down.
 jobs=$({ ls collection_state/slurm_jobs 2>/dev/null || true; } | cut -d. -f1 | sort -u | paste -sd, -)
-python3 continuous_cli.py stop
-while [ -n "$jobs" ] && [ -n "$(squeue -h -j "$jobs" 2>/dev/null)" ]; do sleep 5; done
+python3 continuous_cli.py stop --force
+while [ -n "$jobs" ]; do
+  if left=$(squeue -h -j "$jobs" 2>&1); then
+    [ -n "$left" ] || break
+  elif [[ "$left" == *"Invalid job id"* ]]; then
+    break    # it ended so long ago that SLURM has forgotten it
+  fi
+  printf 'Waiting for SLURM job(s) %s to end:\n%s\n' "$jobs" "$left"
+  sleep 5
+done
+
+# Fails while an evaluation still runs anywhere.
+python3 continuous_cli.py reset
 
 rm -rf logs dataset
-
-python3 continuous_cli.py reset
 
 python3 continuous_cli.py start --slurm \
   --slurm-nodelist=hpc-pr-a-pod09,hpc-pr-a-pod17 \

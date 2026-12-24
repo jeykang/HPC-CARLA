@@ -66,7 +66,7 @@ parse_args() {
 }
 
 collect_candidate_dirs() {
-  find "$ROOT" -mindepth 1 -type d -print0 | sort -z
+  find -H "$ROOT" -mindepth 1 -type d -print0 | sort -z
 }
 
 # Determine if a directory contains only images (and at least MIN_IMAGES)
@@ -91,7 +91,7 @@ is_image_only_dir() {
 list_images() {
   local d="$1" key='' order=(-z)
   if [[ "$SORT_MODE" == "mtime" ]]; then key='%T@'; order=(-z -n); fi
-  find "$d" -maxdepth 1 -type f -regextype posix-extended \
+  find -L "$d" -maxdepth 1 -type f -regextype posix-extended \
        -iregex '.*\.(jpg|jpeg|png|bmp|webp|tif|tiff)' -printf "$key\t%p\0" | sort "${order[@]}" | cut -z -f2-
 }
 
@@ -113,9 +113,9 @@ needs_rebuild() {
   if (( FORCE )); then return 0; fi
   [[ -f "$out" ]] || return 0
   # If output newer than all sources skip
-  local newest_src="$(stat -c %Y "$first_img")"
+  local newest_src="$(stat -L -c %Y "$first_img")"
   for img in "$@"; do
-    local t="$(stat -c %Y "$img")"
+    local t="$(stat -L -c %Y "$img")"
     if (( t > newest_src )); then newest_src=$t; fi
   done
   local out_mtime="$(stat -c %Y "$out")"
