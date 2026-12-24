@@ -1674,8 +1674,9 @@ class EKFEgoLocalizer:
 
     The first tick only sets the filter to the GPS fix and is not an update.
 
-    Note: wraps lav/ekf.py EKF implementation. The interface — GPS + compass +
-    speed → filtered pose — is generic for any kinematic bicycle model EKF.
+    Only the difference between two ticks means anything, not the position itself.
+    LAV's filter (lav/ekf.py) moves the pose in CARLA's axes. It starts from the GPS
+    fix, though, which has other axes, and is corrected by it with a weight of 0.0006.
     """
 
     def __init__(

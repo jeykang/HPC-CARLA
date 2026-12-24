@@ -183,6 +183,10 @@ agent updates its filter at the end of a tick, with the steering the tick has de
 learns that steering on the next tick, from `last_control`, and makes up for the update then. The first
 tick only sets the filter to the GPS position.
 
+Use only the difference between two ticks, not the position itself. LAV's filter moves the pose in CARLA's
+axes. It starts from the GPS fix, though, which has other axes, and is corrected by it with a weight of
+0.0006.
+
 - **Args**: `gps_key='gps_raw'`, `compass_key='compass'`, `speed_key='speed'`,
   `last_control_key='last_control'`, `out_pos_key='ekf_pos'`, `out_compass_key='ekf_compass'`,
   `lf=1.477531`, `lr=1.3936`, `gnss_noise=5e-6`, `compass_noise=1e-7`,
