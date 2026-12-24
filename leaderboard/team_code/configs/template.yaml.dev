@@ -1,375 +1,230 @@
-# Comprehensive Template Configuration for Consolidated Agent
-# This file demonstrates ALL available configuration options
-# Copy and modify for your specific agent
-
-# ============================================================================
-# MODEL LOADING OPTIONS
-# ============================================================================
-
-# Option 1: Single Model Loading
-# -------------------------------
-model_type: generic  # Options: generic, interfuser, lav, transfuser
-model_path: /path/to/model/checkpoint.pth
-
-# Option 2: Multi-Component Model Loading (e.g., LAV)
-# ----------------------------------------------------
-# model_components:
-#   component_name_1:
-#     path: /path/to/component1.pth
-#     type: checkpoint  # or 'trace' for JIT traced models
-#     model_class:  # Optional: if instantiation needed
-#       module: my_models.encoders
-#       name: BEVEncoder
-#       args:
-#         hidden_dim: 256
-#         num_layers: 4
-#   component_name_2:
-#     path: /path/to/component2.pt
-#     type: trace
-
-# Option 3: Extract from Existing Agent
-# --------------------------------------
-# agent_config:
-#   agent_file: /workspace/leaderboard/team_code/my_agent/agent.py
-#   agent_class: MyAgentClass
-#   config_path: /workspace/leaderboard/team_code/my_agent/config.yaml
-
-# Option 4: Fully config-defined agent (pipeline mode)
-# ----------------------------------------------------
-# If `pipeline:` is present, ConsolidatedAgent will NOT load a legacy inner agent.
-# Instead it will execute these modules in order each tick, expecting them to
-# produce `control` in *one of several supported formats*:
-#   - carla.VehicleControl
-#   - dict {steer, throttle, brake} (preferred)
-#   - dict {steer, acc} where acc>=0 -> throttle, acc<0 -> brake
-#   - tuple/list of length 3 (defaults to [steer, throttle, brake])
+# Template for an agent of your own: copy it to <name>.yaml in this directory and change
+# what you need. It holds every key that the agent wrapper (../consolidated_agent.py) reads.
+# The modules of a pipeline are described in ../PIPELINE_MODULES.md.
 #
-# Optional: configure tuple ordering explicitly if you use tuple/list outputs:
-# pipeline_control_tuple_order: [steer, throttle, brake]
-#
-# pipeline:
-#   - module: team_code.pipeline_engine
-#     class_name: FixedControl
-#     args:
-#       steer: 0.0
-#       throttle: 0.3
-#       brake: 0.0
-
-# Example: build a "tick_data"-like context (similar to legacy agents), then
-# compute route command, then convert waypoints->control via PID.
-#
-# pipeline:
-#   # Optional: zero control for the first ticks, a new decision only every n-th tick.
-#   # The steps after this one are left out in between; to run them on every tick and
-#   # only repeat the control, put HoldControl at the end of the pipeline instead.
-#   # - module: team_code.pipeline_modules
-#   #   class_name: WarmupAndFrameSkip
-#   #   args:
-#   #     warmup_steps: 4
-#   #     every_n: 2
-#
-#   - module: team_code.pipeline_modules
-#     class_name: ExtractCameraRGB
-#     args: {sensor_id: rgb, out_key: rgb}
-#   - module: team_code.pipeline_modules
-#     class_name: ExtractGNSS
-#     args: {sensor_id: gps, out_key: gps}
-#   - module: team_code.pipeline_modules
-#     class_name: ExtractSpeed
-#     args: {sensor_id: speed, out_key: speed}
-#   - module: team_code.pipeline_modules
-#     class_name: ExtractCompass
-#     args: {sensor_id: imu, out_key: compass}
-#   - module: team_code.pipeline_modules
-#     class_name: RoutePlannerNextCommand
-#     args: {gps_key: gps, out_cmd_key: next_command}
-#   - module: team_code.pipeline_modules
-#     class_name: TargetPointFromNextWaypoint
-#     args: {pos_key: pos, compass_key: compass, next_waypoint_key: next_waypoint, out_key: target_point}
-#
-#   # At this point your model module could set context['waypoints'].
-#   # - module: my_pkg.my_model
-#   #   class_name: PredictWaypoints
-#   #   args: {...}
-#
-#   - module: team_code.pipeline_modules
-#     class_name: PIDFromWaypoints
-#     args:
-#       waypoints_key: waypoints
-#       speed_key: speed
-#       out_key: control
-#       config:
-#         turn_KP: 1.0
-#         turn_KI: 0.0
-#         turn_KD: 0.1
-#         speed_KP: 1.0
-#         speed_KI: 0.0
-#         speed_KD: 0.0
-#         brake_speed: 0.4
-#         brake_ratio: 1.1
-#         clip_delta: 0.25
-#         max_throttle: 0.75
-
-# Example: if your model predicts (acc, steer) instead, you can do:
-#   - module: team_code.pipeline_modules
-#     class_name: ControlFromAccSteer
-#     args: {acc_key: acc, steer_key: steer, out_key: control}
+# Check a file before you submit a job; this needs neither CARLA nor torch:
+#   python3 continuous_cli.py validate-config leaderboard/team_code/configs/<name>.yaml
+# `python3 continuous_cli.py new-agent <name>` writes a much shorter file that runs as it is.
 
 # ============================================================================
-# EXTERNAL CONFIGURATION LOADING
+# SENSORS
 # ============================================================================
+# Every sensor needs a type and an id of its own; cameras, LiDAR and radar also need a
+# position. What else is left out: 0 for the rotation and for the position of GNSS and IMU,
+# 800x600 pixels and 90 degrees for a camera, the Leaderboard's values for the LiDAR.
+# A setting that the sensor does not have is an error.
 
-# Load additional configuration from external file
-# Supports .py (Python config), .yaml, .json
-# external_config: /path/to/external/config.py
-
-# ============================================================================
-# MODEL-SPECIFIC CONFIGURATION
-# ============================================================================
-
-model_config:
-  # Architecture details
-  architecture: model_architecture_name
-  model_module: my_models.networks  # Python module path
-  model_class: MyModelClass         # Class name in module
-  
-  # Model instantiation arguments
-  model_args:
-    input_dim: 512
-    hidden_dim: 256
-    output_dim: 3
-    num_layers: 4
-    dropout: 0.1
-    
-  # Model-specific parameters
-  seq_len: 1          # Sequence length for recurrent models
-  pred_len: 4         # Prediction horizon
-  use_depth: true     # Use depth images
-  use_semantic: true  # Use semantic segmentation
-  use_lidar: false    # Use LiDAR data
-  use_bev: true       # Use bird's eye view
-  num_waypoints: 10   # Number of waypoints to predict
-  
-  # LAV-specific paths (alternative to model_components)
-  # lidar_model_dir: /path/to/lidar/model
-  # uniplanner_dir: /path/to/uniplanner
-  # bra_model_dir: /path/to/bra/model
-  # seg_model_dir: /path/to/segmentation/model
-  # bev_model_dir: /path/to/bev/model
-
-# ============================================================================
-# SENSOR CONFIGURATION
-# ============================================================================
-
-# Option 1: Use default sensor suite
-# sensors: default
-
-# Option 2: Custom sensor configuration
 sensors:
-  # RGB Cameras
-  - type: sensor.camera.rgb
-    x: 1.3        # Forward position (meters)
-    y: 0.0        # Lateral position (meters)
-    z: 2.3        # Height (meters)
-    roll: 0.0     # Roll angle (degrees)
-    pitch: 0.0    # Pitch angle (degrees)
-    yaw: 0.0      # Yaw angle (degrees)
-    width: 900    # Image width (pixels)
-    height: 256   # Image height (pixels)
-    fov: 100      # Field of view (degrees)
-    id: rgb_front # Unique identifier
-    
-  # Bird's Eye View Camera
-  - type: sensor.camera.rgb
-    x: 0.0
-    y: 0.0
-    z: 50.0       # High altitude for BEV
-    roll: 0.0
-    pitch: -90.0  # Looking down
+  - type: sensor.camera.rgb    # at most 10
+    id: rgb                    # the name the pipeline knows it by
+    x: 1.3                     # forward (metres)
+    y: 0.0                     # to the side
+    z: 2.3                     # up
+    roll: 0.0                  # degrees
+    pitch: 0.0
     yaw: 0.0
-    width: 512
-    height: 512
-    fov: 110
-    id: bev
-    
-  # Additional RGB cameras for 360° coverage
-  - type: sensor.camera.rgb
-    x: -1.3
-    y: 0.0
-    z: 2.3
-    roll: 0.0
-    pitch: 0.0
-    yaw: 180.0    # Rear-facing
-    width: 900
+    width: 900                 # pixels
     height: 256
-    fov: 100
-    id: rgb_rear
-    
-  - type: sensor.camera.rgb
-    x: 0.0
-    y: -0.7
-    z: 2.3
-    roll: 0.0
-    pitch: 0.0
-    yaw: -90.0    # Left-facing
-    width: 900
-    height: 256
-    fov: 100
+    fov: 100                   # horizontal field of view (degrees)
+
+  - type: sensor.camera.rgb    # looking to the left
     id: rgb_left
-    
-  - type: sensor.camera.rgb
-    x: 0.0
-    y: 0.7
-    z: 2.3
-    roll: 0.0
-    pitch: 0.0
-    yaw: 90.0     # Right-facing
-    width: 900
-    height: 256
-    fov: 100
-    id: rgb_right
-    
-  # Semantic Segmentation Cameras
-  - type: sensor.camera.semantic_segmentation
     x: 1.3
     y: 0.0
     z: 2.3
-    roll: 0.0
-    pitch: 0.0
-    yaw: 0.0
-    width: 900
-    height: 256
+    yaw: -60.0
+    width: 400
+    height: 300
     fov: 100
-    id: semantic_front
-    
-  - type: sensor.camera.semantic_segmentation
+
+  - type: sensor.camera.rgb    # a view from above
+    id: bev
     x: 0.0
     y: 0.0
     z: 50.0
-    roll: 0.0
     pitch: -90.0
-    yaw: 0.0
     width: 512
     height: 512
     fov: 110
-    id: semantic_bev
-    
-  # Depth Camera
-  - type: sensor.camera.depth
+
+  - type: sensor.camera.semantic_segmentation
+    id: semantic
     x: 1.3
     y: 0.0
     z: 2.3
-    roll: 0.0
-    pitch: 0.0
-    yaw: 0.0
     width: 900
     height: 256
     fov: 100
-    id: depth_front
-    
-  # LiDAR. A setting that is left out is the Leaderboard's: 64 channels, 85 m,
+
+  - type: sensor.camera.depth
+    id: depth
+    x: 1.3
+    y: 0.0
+    z: 2.3
+    width: 900
+    height: 256
+    fov: 100
+
+  # LiDAR (one). A setting that is left out is the Leaderboard's: 64 channels, 85 m,
   # 600000 points per second, 10 Hz, +10 to -30 degrees.
   - type: sensor.lidar.ray_cast
+    id: lidar
     x: 0.0
     y: 0.0
     z: 2.5
-    roll: 0.0
-    pitch: 0.0
-    yaw: 0.0
-    id: lidar
-    channels: 64              # Number of lasers
-    range: 100                # Maximum range (meters)
-    points_per_second: 1000000 # Points per second
-    rotation_frequency: 20     # Rotation frequency (Hz)
-    upper_fov: 10             # Upper field of view (degrees)
-    lower_fov: -30            # Lower field of view (degrees)
-    
-  # Radar (optional)
-  - type: sensor.radar
+    channels: 64               # number of lasers
+    range: 100                 # metres
+    points_per_second: 1000000
+    rotation_frequency: 20     # Hz
+    upper_fov: 10              # degrees
+    lower_fov: -30
+
+  - type: sensor.other.radar   # at most 2
+    id: radar
     x: 2.0
     y: 0.0
     z: 1.0
-    roll: 0.0
-    pitch: 0.0
-    yaw: 0.0
-    id: radar_front
-    horizontal_fov: 30
-    vertical_fov: 10
-    points_per_second: 1500
-    range: 100
-    
-  # IMU (Inertial Measurement Unit)
-  - type: sensor.other.imu
-    x: 0.0
-    y: 0.0
-    z: 0.0
-    roll: 0.0
-    pitch: 0.0
-    yaw: 0.0
+    fov: 30                    # horizontal and vertical; 100 m and 1500 points per second are fixed
+
+  - type: sensor.other.imu     # one; the compass comes with it
     id: imu
-    
-  # GPS/GNSS
-  - type: sensor.other.gnss
-    x: 0.0
-    y: 0.0
-    z: 0.0
-    roll: 0.0
-    pitch: 0.0
-    yaw: 0.0
+
+  - type: sensor.other.gnss    # one
     id: gps
-    
-  # Speedometer
-  - type: sensor.speedometer
+
+  - type: sensor.speedometer   # one
     id: speed
 
 # ============================================================================
-# CONTROL PARAMETERS
+# PIPELINE
+# ============================================================================
+# The steps run in this order on every tick and leave their results in a shared context.
+# The last one has to leave `control` there:
+#   - {steer, throttle, brake}, or a carla.VehicleControl
+#   - {steer, acc}: acc >= 0 is throttle, acc < 0 is brake
+#   - three numbers in the order of pipeline_control_tuple_order (below)
+# This example is an agent whose network turns one picture, the speed and the next point of
+# the route into waypoints.
+
+pipeline:
+  - module: team_code.pipeline_modules
+    class: ExtractCameraRGB
+    args: {sensor_id: rgb, out_key: rgb}
+
+  - module: team_code.pipeline_modules
+    class: ExtractGNSS
+    args: {sensor_id: gps, out_key: gps}
+
+  - module: team_code.pipeline_modules
+    class: ExtractCompass
+    args: {sensor_id: imu, out_key: compass}
+
+  - module: team_code.pipeline_modules
+    class: ExtractSpeed
+    args: {sensor_id: speed, out_key: speed}
+
+  - module: team_code.pipeline_modules
+    class: RoutePlannerNextCommand
+    args: {gps_key: gps, out_pos_key: pos, out_wp_key: next_waypoint, out_cmd_key: next_command}
+
+  - module: team_code.pipeline_modules
+    class: TargetPointFromNextWaypoint
+    args: {pos_key: pos, compass_key: compass, next_waypoint_key: next_waypoint, out_key: target_point}
+
+  # No control for the first ticks, a new decision only on every n-th tick. The steps after
+  # this one are left out in between; to run them on every tick and only repeat the control,
+  # end the pipeline with HoldControl instead.
+  # - module: team_code.pipeline_modules
+  #   class: WarmupAndFrameSkip
+  #   args: {warmup_steps: 4, every_n: 2}
+
+  - module: team_code.pipeline_modules
+    class: ImageHWCToTorchCHW
+    args:
+      in_key: rgb
+      out_key: rgb_t
+      mean: [0.485, 0.456, 0.406]
+      std: [0.229, 0.224, 0.225]
+
+  - module: team_code.pipeline_modules
+    class: AssembleVector
+    args: {keys: [speed, target_point], out_key: state}
+
+  - module: team_code.pipeline_modules
+    class: NumpyToTorch
+    args: {in_key: state, out_key: state_t, add_batch_dim: true}
+
+  # Your network: called with a dict of the inputs, answers with a dict of the outputs.
+  - module: team_code.pipeline_modules
+    class: TorchModelRunner
+    args:
+      model:
+        module: team_code.my_agent.model
+        class_name: MyModel
+        args: {}
+      checkpoint_path: /workspace/leaderboard/team_code/my_agent/model.pth
+      checkpoint_state_dict_key: state_dict
+      strict: true             # false: what does not fit is only reported
+      inputs: {image: rgb_t, state: state_t}
+      output_map: {waypoints: waypoints}
+
+  # The controller wants waypoints as an array of (N, 2): a step of your own can turn what
+  # the network says into that.
+  - module: team_code.pipeline_modules
+    class: PIDFromWaypoints
+    args:
+      waypoints_key: waypoints
+      speed_key: speed
+      out_key: control
+      config:
+        turn_KP: 1.0
+        turn_KI: 0.0
+        turn_KD: 0.1
+        speed_KP: 1.0
+        speed_KI: 0.0
+        speed_KD: 0.0
+        brake_speed: 0.4
+        brake_ratio: 1.1
+        clip_delta: 0.25
+        max_throttle: 0.75
+
+  # For a network that says acceleration and steering instead of waypoints:
+  # - module: team_code.pipeline_modules
+  #   class: ControlFromAccSteer
+  #   args: {acc_key: acc, steer_key: steer, out_key: control}
+
+# pipeline_control_tuple_order: [steer, throttle, brake]
+
+# ============================================================================
+# A COMPLETE AGENT CLASS INSTEAD OF A PIPELINE
+# ============================================================================
+# An agent written for the Leaderboard drives as it is. Leave out `pipeline:`, and
+# `sensors:` as well if the class brings its own.
+#
+# agent_config:
+#   agent_file: /workspace/leaderboard/team_code/my_agent/my_agent.py
+#   agent_class: MyAgent
+#   config_path: /workspace/leaderboard/team_code/my_agent/config.yaml   # given to its setup()
+
+# ============================================================================
+# OPTIONS
 # ============================================================================
 
-control:
-  target_speed: 30.0      # Target speed in km/h
-  brake_threshold: 0.5    # Brake activation threshold
-  steer_damping: 0.3      # Steering smoothing factor (0-1)
-  
-  # Advanced control parameters (optional)
-  throttle_kp: 0.5        # Throttle PID proportional gain
-  throttle_ki: 0.1        # Throttle PID integral gain
-  throttle_kd: 0.05       # Throttle PID derivative gain
-  
-  steer_kp: 0.8           # Steering PID proportional gain
-  steer_ki: 0.1           # Steering PID integral gain
-  steer_kd: 0.2           # Steering PID derivative gain
-  
-  max_throttle: 0.75      # Maximum throttle value
-  max_brake: 1.0          # Maximum brake value
-  max_steer: 1.0          # Maximum steering angle
+# Save what the sensors deliver. The environment has the last word
+# (HPC_CARLA_COLLECT_DATA, COLLECT_DATA, DISABLE_DATA_COLLECTION).
+collect_data: true
 
-# ============================================================================
-# DATA COLLECTION SETTINGS (Optional)
-# ============================================================================
+# A configuration object that the steps find as context['external_config'] and an agent
+# class as its attribute external_config: a YAML file (a dict), a Python file or module
+# (the module), or an instance of a class in one:
+# external_config:
+#   format: python
+#   path: /workspace/leaderboard/team_code/my_agent/config.py
+#   class_name: GlobalConfig
 
-data_collection:
-  enabled: true           # Enable/disable data collection
-  save_frequency: 10      # Save metadata every N frames
-  compress_images: false  # Compress saved images
-  save_raw_data: true     # Save raw sensor data
-  
-# ============================================================================
-# RUNTIME SETTINGS (Optional)
-# ============================================================================
-
-runtime:
-  device: cuda            # Device: cuda, cpu, or auto
-  precision: fp32         # Precision: fp32, fp16, or mixed
-  batch_size: 1           # Batch size for inference
-  num_threads: 4          # Number of CPU threads
-  
-# ============================================================================
-# DEBUG SETTINGS (Optional)
-# ============================================================================
-
-debug:
-  verbose: false          # Verbose logging
-  save_debug_images: false # Save debug visualizations
-  profile: false          # Enable profiling
-  log_level: INFO         # Log level: DEBUG, INFO, WARNING, ERROR
+# Classes of yours that are called along the way: on_setup, on_sensors, on_before_run_step,
+# on_after_run_step, on_save_sensor, on_destroy (all optional).
+# extensions:
+#   - module: team_code.my_agent.extension
+#     class_name: MyExtension
+#     args: {}

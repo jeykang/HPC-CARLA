@@ -31,7 +31,7 @@ generic `TorchModelRunner` loads any checkpointed model from `{module, class_nam
 
 | Agent | Method | Sensors | Status |
 |-------|--------|---------|--------|
-| **TCP** | Trajectory-guided Control + PID (NeurIPS'22) | 1 camera | productive |
+| **TCP** | Trajectory-guided Control Prediction (NeurIPS'22) | 1 camera | productive |
 | **InterFuser** | Interpretable multi-sensor fusion transformer (CoRL'22) | 3 cameras + LiDAR | productive |
 | **CILRS** | Conditional Imitation Learning + ResNet (ICCV'19) | 1 camera | productive ([integration audit, §5.4](PAPER_REFERENCE.md)) |
 | **NEAT** | Neural Attention Fields (ICCV'21) | 3 cameras | productive |

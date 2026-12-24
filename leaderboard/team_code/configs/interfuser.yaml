@@ -9,7 +9,8 @@
 #   - Every control held for 2 ticks after the first 5, while network, tracker
 #     and controller go on running on every tick
 #
-# To revert to legacy mode, delete the `pipeline:` block and restore:
+# To revert to legacy mode, delete the `sensors:` and `pipeline:` blocks (the original class
+# brings its own sensors) and restore:
 #   agent_config:
 #     agent_file:  /workspace/leaderboard/team_code/interfuser/interfuser_agent.py
 #     agent_class: InterfuserAgent

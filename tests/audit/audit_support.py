@@ -63,11 +63,14 @@ def checkpoint(count, total, ids=None):
     }
 
 
-def evaluate(manager, result, rc=0, *, after_save=None, process=None):
-    """Replace the external evaluator/RPC, retaining worker ownership, files and lifecycle."""
+def evaluate(manager, result, rc=0, *, after_save=None, process=None, environment=None):
+    """Replace the external evaluator/RPC, retaining worker ownership, files and lifecycle.
+    `environment`: a dict that is given the evaluator's."""
     from leaderboard.utils.checkpoint_tools import save_dict
 
     def launch(argv, *, env, **kwargs):
+        if environment is not None:
+            environment.update(env)
         if callable(result):
             evaluator_rc = result(env["CHECKPOINT_ENDPOINT"])
             if evaluator_rc is not None:

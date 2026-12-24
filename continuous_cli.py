@@ -165,7 +165,7 @@ class SLURMConfig:
 
 
 class ContinuousCLI:
-    def __init__(self, project_root: str = None):
+    def __init__(self, project_root: str = None, create_dirs: bool = True):
         self.project_root = Path(project_root or os.environ.get('PROJECT_ROOT', os.getcwd())).resolve()
         # An explicit root selects its own campaign. Otherwise honor the same
         # environment paths as the workers, harvester and reporting commands.
@@ -189,11 +189,9 @@ class ContinuousCLI:
         self.worker_script = self.project_root / 'persistent_carla_worker.sh'
         self.manager_script = self.project_root / 'manage_continuous.py'
         
-        # Create state directories
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-        
-        (self.state_dir / 'health').mkdir(parents=True, exist_ok=True)
+        if create_dirs:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            (self.state_dir / 'health').mkdir(parents=True, exist_ok=True)
     
     def check_prerequisites(self) -> bool:
         """Check if the required files exist"""
@@ -1146,7 +1144,7 @@ class ContinuousCLI:
 
         Reuses an existing config's sensors (so they're valid) and a trivial
         FixedControl pipeline, giving a runnable skeleton to extend. Validates
-        the result before writing.
+        the result.
         """
         import yaml
         cfg_dir = self.project_root / 'leaderboard' / 'team_code' / 'configs'
@@ -1610,7 +1608,8 @@ Examples:
         parser.print_help()
         return
     
-    cli = ContinuousCLI(args.project_root)
+    # These two only look at or write configuration files.
+    cli = ContinuousCLI(args.project_root, create_dirs=args.command not in ('validate-config', 'new-agent'))
     
     # Execute commands
     if args.command == 'start':

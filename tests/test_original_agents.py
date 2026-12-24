@@ -191,7 +191,7 @@ def pipeline_agent(config):
 
     agent = object.__new__(ConsolidatedAgent)
     agent._global_step, agent._pipeline_last_control = -1, None
-    agent._pipeline, agent._inner_agent = None, None
+    agent._pipeline, agent._inner_agent, agent._sensor_list = None, None, None
     agent._config, agent.external_config, agent.collect_data = on_cpu(config), {}, False
     for name in ("_ensure_config_loaded", "_ensure_extensions_loaded",
                  "_initialize_data_collection", "_call_extension_hook_chain"):
@@ -224,10 +224,9 @@ def compare(original, pipeline, networks, names, sensors):
     return values[:, 0]
 
 
-def test_tcp(stand_ins):
+def tcp_network(made):
+    """TCP's network with its own post-processing and plausible predictions; every one built is noted in `made`."""
     from team_code.tcp.TCP import model
-
-    made = []
 
     class Tcp(Network):
         process_action, control_pid = model.TCP.process_action, model.TCP.control_pid
@@ -252,7 +251,12 @@ def test_tcp(stand_ins):
             return {"mu_branches": tensor([alpha]), "sigma_branches": tensor([beta]),
                     "pred_wp": path(call, 0.8 * math.sin(call / 25.0), speed, 4)[None]}
 
-    with patch.object(model, "TCP", Tcp):
+    return patch.object(model, "TCP", Tcp)
+
+
+def test_tcp(stand_ins):
+    made = []
+    with tcp_network(made):
         from team_code.tcp.tcp_agent import TCPAgent
 
         original = object.__new__(TCPAgent)
@@ -265,6 +269,26 @@ def test_tcp(stand_ins):
         driven = compare(original, pipeline, made, ["policy"], config["sensors"] + [above])
     assert driven[:, 1].max() == pytest.approx(0.75), "the drive should reach the throttle's limit"
     assert (driven[:, 2] > 0.5).any(), "the drive should brake hard"
+
+
+def test_way_back_to_the_original_tcp(stand_ins, monkeypatch, tmp_path):
+    """The recipe in tcp.yaml's header, followed to the letter: the wrapper drives the original class."""
+    from test_config_schema import _recipe
+
+    made = []
+    with tcp_network(made):
+        from team_code.tcp.tcp_agent import TCPAgent
+
+        original = object.__new__(TCPAgent)
+        original.setup("no checkpoint")
+        monkeypatch.setenv("SAVE_PATH", str(tmp_path))      # as the scheduler sets them for every job
+        monkeypatch.setenv("ROUTES", "/workspace/leaderboard/data/routes_town07_tiny.xml")
+        config = _recipe(TEAM_CODE / "configs/tcp.yaml")
+        workspace = str(TEAM_CODE.parents[1])
+        wrapped = pipeline_agent({key: {name: value.replace("/workspace", workspace) for name, value in entry.items()}
+                                  for key, entry in config.items()})
+        original._global_plan = wrapped._inner_agent._global_plan = global_plan()
+        compare(original, wrapped, made, ["policy"], wrapped.sensors())
 
 
 def test_interfuser(stand_ins):

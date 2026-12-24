@@ -11,7 +11,6 @@ import weakref
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
-import pytest
 from audit_support import ROOT, ROUTE, expect
 
 
@@ -58,8 +57,7 @@ def test_wrapped_agent_is_destroyed_then_let_go(agent_type):
 def test_model_is_let_go_even_when_destroy_fails(agent_type):
     agent, network = loaded_agent(agent_type)
     agent._inner_agent = NS(destroy=Mock(side_effect=RuntimeError("inner destroy failed")))
-    with pytest.raises(RuntimeError, match="inner destroy failed"):
-        agent.destroy()
+    agent.destroy()
     expect(network() is None, True, "model reclaimed after a failing destroy()")
 
 

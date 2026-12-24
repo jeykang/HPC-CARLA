@@ -23,6 +23,8 @@ The engine does not import heavy deps (torch/carla) to keep import-time light.
 """
 import importlib
 import inspect
+import math
+import numbers
 from typing import Any, Dict, List
 
 
@@ -96,6 +98,57 @@ def instantiate(cls, args: Dict[str, Any], what: str = "pipeline step"):
     for k, v in args.items():
         setattr(obj, k, v)
     return obj
+
+
+_POSE = ("x", "y", "z", "roll", "pitch", "yaw")
+_LIDAR = ("channels", "range", "points_per_second", "rotation_frequency", "upper_fov", "lower_fov")
+# The sensors of the Leaderboard (agent_wrapper.py) by the start of their type: the settings
+# that a config has to give, those it may leave out with the value used then, and those that
+# are the Leaderboard's when they are left out.
+_SENSORS = (
+    ("sensor.camera", ("x", "y", "z"), {"width": 800, "height": 600, "fov": 90}, ()),
+    ("sensor.lidar.ray_cast_semantic", ("x", "y", "z"), {}, _LIDAR),
+    ("sensor.lidar", ("x", "y", "z"), {}, _LIDAR + (
+        "atmosphere_attenuation_rate", "dropoff_general_rate",
+        "dropoff_intensity_limit", "dropoff_zero_intensity")),
+    ("sensor.other.radar", ("x", "y", "z", "fov"), {}, ()),
+    ("sensor.other", (), {}, ()),
+    ("sensor.speedometer", (), {}, ("reading_frequency",)),
+    ("sensor.opendrive_map", ("reading_frequency",), {}, ()),
+)
+
+
+def build_sensor(spec: Any) -> Dict[str, Any]:
+    """The Leaderboard's specification of a sensor that a config describes.
+
+    A pose that is not given is zero, except where a camera, a LiDAR or a radar stands:
+    nothing can be assumed there. Raises ValueError for a sensor that cannot be built as it
+    is described, and for a setting it does not have: a misspelled one had no effect, and
+    the agent drove with the default instead.
+    """
+    given = {str(k): v for k, v in spec.items() if v is not None} if isinstance(spec, dict) else {}
+    if "type" not in given or "id" not in given:
+        raise ValueError("a sensor needs a type and an id: %r" % (spec,))
+    kind, name = str(given.pop("type")), given.pop("id")
+    rules = next((rules for start, *rules in _SENSORS if kind.startswith(start)), None)
+    if rules is None:
+        raise ValueError("sensor %r: there is no sensor of type %r" % (name, kind))
+    required, defaults, optional = rules
+    known = list(dict.fromkeys(_POSE + ("sensor_tick",) + required + tuple(defaults) + optional))
+    problems = []
+    unknown = sorted(k for k in given if k not in known)
+    if unknown:
+        problems.append("no such setting: %s (known: %s)" % (", ".join(unknown), ", ".join(known)))
+    missing = [k for k in required if k not in given]
+    if missing:
+        problems.append("%s missing" % ", ".join(missing))
+    for key in sorted(set(given) - set(unknown)):
+        value = given[key]
+        if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value):
+            problems.append("%s is %r, not a number" % (key, value))
+    if problems:
+        raise ValueError("sensor %r (%s): %s" % (name, kind, "; ".join(problems)))
+    return dict(dict.fromkeys(_POSE, 0.0), **dict(defaults, type=kind, id=name, **given))
 
 
 class PipelineEngine:

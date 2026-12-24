@@ -249,6 +249,23 @@ def test_interfuser_holds_every_control_for_two_ticks():
     expect(agent._pipeline_last_control.throttle, 0.5, "throttle of the agent's own last control")
 
 
+# The option's name used to be brake_wins_over_throttle, and it did the opposite. A
+# configuration that still says so is refused rather than driven the other way round.
+def test_clamp_says_which_pedal_wins():
+    from team_code.pipeline_engine import instantiate
+    from team_code.pipeline_modules import ClampControl
+
+    def clamped(throttle, brake, **options):
+        control = ClampControl(**options).run({"control": {"throttle": throttle, "brake": brake}})["control"]
+        return control["throttle"], control["brake"]
+
+    expect(clamped(0.6, 0.2), (0.6, 0.0), "by default the larger throttle releases the brake")
+    expect(clamped(0.6, 0.2, zero_brake_when_throttle_larger=False), (0.6, 0.2), "both kept")
+    expect(clamped(0.2, 0.6), (0.0, 0.6), "a strong brake releases the throttle")
+    with pytest.raises(ValueError, match="unknown argument 'brake_wins_over_throttle'.*zero_brake_when_throttle_larger"):
+        instantiate(ClampControl, {"brake_wins_over_throttle": True})
+
+
 # InterFuser shrinks its pictures with PIL's default filter, which is bicubic, and
 # cuts out the middle with torchvision, which rounds an odd margin to the even
 # pixel. The pipeline used bilinear, and its side views sat one pixel to the left.

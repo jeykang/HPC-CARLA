@@ -426,14 +426,14 @@ class ClampControl:
         throttle_clip: float = 1.0,
         brake_clip: float = 1.0,
         zero_throttle_when_braking_over: float = 0.5,
-        brake_wins_over_throttle: bool = True,
+        zero_brake_when_throttle_larger: bool = True,
     ):
         self.control_key = control_key
         self.steer_clip = float(steer_clip)
         self.throttle_clip = float(throttle_clip)
         self.brake_clip = float(brake_clip)
         self.zero_throttle_when_braking_over = float(zero_throttle_when_braking_over)
-        self.brake_wins_over_throttle = bool(brake_wins_over_throttle)
+        self.zero_brake_when_throttle_larger = bool(zero_brake_when_throttle_larger)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         ctrl = context.get(self.control_key)
@@ -448,7 +448,7 @@ class ClampControl:
         throttle = float(np.clip(throttle, 0.0, self.throttle_clip))
         brake = float(np.clip(brake, 0.0, self.brake_clip))
 
-        if self.brake_wins_over_throttle and throttle > brake:
+        if self.zero_brake_when_throttle_larger and throttle > brake:
             brake = 0.0
         if brake > self.zero_throttle_when_braking_over:
             throttle = 0.0
@@ -669,6 +669,32 @@ class ImageHWCToTorchCHW:
         return context
 
 
+def _load_weights(model: Any, weights: Dict[str, Any], strict: bool, source: str) -> None:
+    """model.load_state_dict(weights), but never without a word about what does not fit.
+
+    Unless `strict`, torch leaves out every entry that has no place in the model, and what
+    the checkpoint lacks keeps its random start value: a checkpoint of another model, or one
+    whose names have a prefix too many, gives a network that knows nothing and still drives.
+    That is an error, too; anything less is reported.
+    """
+    result = model.load_state_dict(weights, strict=strict)
+    missing = list(getattr(result, "missing_keys", None) or ())
+    unused = list(getattr(result, "unexpected_keys", None) or ())
+    if not missing and not unused:
+        return
+    parts = []
+    if missing:
+        parts.append("%d of the model's %d entries are not in it and keep random values (%s)" % (
+            len(missing), len(model.state_dict()), ", ".join(missing[:3]) + (", ..." if missing[3:] else "")))
+    if unused:
+        parts.append("%d of its %d entries have no place in the model (%s)" % (
+            len(unused), len(weights), ", ".join(unused[:3]) + (", ..." if unused[3:] else "")))
+    message = "checkpoint %s does not fit the model: %s" % (source, "; ".join(parts))
+    if len(unused) == len(weights):         # nothing of it is in the model
+        raise ValueError(message)
+    print("[pipeline] " + message, flush=True)
+
+
 class TorchModelRunner:
     """Instantiate and run a torch model from config.
 
@@ -749,7 +775,7 @@ class TorchModelRunner:
 
             if not isinstance(state, dict):
                 raise ValueError("Checkpoint did not contain a state_dict-like mapping")
-            self._model.load_state_dict(state, strict=self.strict)
+            _load_weights(self._model, state, self.strict, self.checkpoint_path)
 
         if self.eval_mode:
             self._model.eval()
@@ -1252,7 +1278,7 @@ class TCPModelRunner:
             (k[len("model."):] if k.startswith("model.") else k): v
             for k, v in state.items()
         }
-        model.load_state_dict(cleaned, strict=False)
+        _load_weights(model, cleaned, False, self.checkpoint_path)
         model.to(self.device)
         model.eval()
         self._model = model

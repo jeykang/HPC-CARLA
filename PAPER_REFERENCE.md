@@ -32,9 +32,9 @@ re-running them on the 13k balanced set is a pending follow-up.*
 3. [CARLA Simulation Environment](#3-carla-simulation-environment)
 4. [Modular Agent Architecture](#4-modular-agent-architecture)
 5. [Agent Implementations](#5-agent-implementations)
-   - 5.1 [TCP](#51-tcp---trajectory-guided-control-with-pid)
-   - 5.2 [LAV](#52-lav---learning-from-all-vehicles)
-   - 5.3 [InterFuser](#53-interfuser---interpretable-multi-sensor-fusion-transformer)
+   - 5.1 [TCP](#51-tcp--trajectory-guided-control-prediction)
+   - 5.2 [LAV](#52-lav--learning-from-all-vehicles)
+   - 5.3 [InterFuser](#53-interfuser--interpretable-multi-sensor-fusion-transformer)
    - 5.4 [CILRS](#54-cilrs--conditional-imitation-learning)
    - 5.5 [NEAT](#55-neat--neural-attention-fields)
    - 5.6 [Roach](#56-roach--rl-coached-imitation-learning)
@@ -347,9 +347,17 @@ Appendix C lists them. The steps that only NEAT, Roach or CILRS use are in the `
 
 ## 5. Agent Implementations
 
-### 5.1 TCP — Trajectory-guided Control with PID
+**The GPS has no noise, for any agent.** `agent_wrapper.py` contains the lines that would give latitude,
+longitude and altitude a standard deviation of 5×10⁻⁶ (in latitude about 0.6 m), but they have been
+commented out since the file's first version in this repository (2026-06-04). What remains is CARLA's
+default, for which its [sensor reference](https://carla.readthedocs.io/ref_sensors/) gives 0. All
+campaigns therefore ran with exact positions. The IMU has its noise. The lines are left as they are,
+because new runs could not be compared with the campaigns otherwise.
 
-**Reference:** [Chen et al., 2022, "Think Twice Before Driving"](https://arxiv.org/abs/2305.06022)
+### 5.1 TCP — Trajectory-guided Control Prediction
+
+**Reference:** [Wu et al., 2022, "Trajectory-guided Control Prediction for End-to-end Autonomous Driving:
+A Simple yet Strong Baseline"](https://arxiv.org/abs/2206.08129)
 
 **Original codebase:** `leaderboard/team_code/tcp/`
 
@@ -359,7 +367,7 @@ Appendix C lists them. The steps that only NEAT, Roach or CILRS use are in the `
 
 | Sensor | Position (x,y,z) | Resolution | FOV | Notes |
 |--------|-----------------|------------|-----|-------|
-| `sensor.camera.rgb` (rgb) | (−1.5, 0, 2.0) | 900×256 | 100° | Rear-facing camera |
+| `sensor.camera.rgb` (rgb) | (−1.5, 0, 2.0) | 900×256 | 100° | Looks ahead, from behind the car's centre |
 | `sensor.other.imu` (imu) | (0, 0, 0) | — | — | tick 0.05 s |
 | `sensor.other.gnss` (gps) | (0, 0, 0) | — | — | tick 0.01 s |
 | `sensor.speedometer` (speed) | — | — | — | 20 Hz |
@@ -828,8 +836,7 @@ deliberately does **not** reuse `RoutePlannerNextCommand`, whose planar frame di
 ### Per-frame sensor saving
 
 When `COLLECT_DATA=1`, `ConsolidatedAgent._save_sensor_data()` runs **before** pipeline
-inference each tick. This guarantees data is saved even if inference crashes (allowing diagnosis
-via `global_steps=0` in run_summary.json).
+inference each tick. This guarantees data is saved even if inference crashes.
 
 Data is saved to:
 ```
@@ -876,24 +883,33 @@ removes any staging directory it left behind in `/dev/shm`.
 ### run_summary.json
 
 Written on `destroy()`, which the leaderboard calls at the end of **each route**. The file is
-therefore rewritten per route and describes the most recent one; it does not mean the job's route
-file is finished. Contains:
+rewritten after every route and describes all routes the job has finished so far; its existence does
+not mean the job's route file is finished. Contains:
 
 ```json
 {
   "run_id": "SLURM_JOB_ID",
-  "job_id": "HPC_CARLA_JOB_ID",
+  "job_id": "the queue's job id",
   "run_tag": "route_stem",
   "node": "hostname",
   "gpu_id": "GPU_ID",
+  "routes": N,
   "global_steps": N,
   "frames_saved_by_sensor": {"GPS": N, "LIDAR": N, ...},
+  "storage_errors": N,
   "data_collection_started_at": "ISO8601",
   "data_collection_ended_at": "ISO8601"
 }
 ```
 
-`global_steps=0` with 1 frame per sensor indicates a crash on the first inference step.
+`routes` is the number of routes behind the counts. `global_steps` adds up the index of each route's
+last tick, so a route of 400 ticks adds 399. With one route, `global_steps=0` and 1 frame per sensor
+indicate a crash on the first inference step.
+
+*(Until 2026-12-24 there was no `routes`, and all counts were those of the last route only. The files of
+the campaigns before that date have `job_id` and `run_tag` empty, and their `metadata.json` names neither
+the agent nor the route: the scheduler did not hand these to the evaluator. The directory's path and
+`manifest.json` do.)*
 
 ### Leaderboard results.json
 

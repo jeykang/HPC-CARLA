@@ -19,7 +19,8 @@
 #   LAVUniPlannerRunner      — GRU-based command-conditioned trajectory planner
 #   LAVCollisionCheck        — plan_collide() logic against forecast trajectories
 #
-# To revert to legacy mode, delete the `pipeline:` block and restore:
+# To revert to legacy mode, delete the `sensors:` and `pipeline:` blocks (the original class
+# brings its own sensors) and restore:
 #   agent_config:
 #     agent_file:  /workspace/leaderboard/team_code/lav/lav_agent.py
 #     agent_class: LAVAgent

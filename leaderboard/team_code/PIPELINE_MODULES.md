@@ -2,8 +2,12 @@
 
 All agents in this repo run through `ConsolidatedAgent` in one of two modes:
 
-- **Legacy mode** — delegates to an original agent class unchanged (e.g. the original `lav_agent.py`).
+- **Legacy mode** — delegates to an original agent class unchanged (e.g. the original `lav_agent.py`),
+  named in an `agent_config:` block. The class brings its own sensors, so such a config has neither
+  `sensors:` nor `pipeline:`. The headers of `tcp.yaml`, `lav.yaml` and `interfuser.yaml` show the block.
 - **Pipeline mode** — runs a list of modular classes defined in a YAML `pipeline:` block.
+
+[`configs/template.yaml.dev`](configs/template.yaml.dev) lists every key a config can have.
 
 This document covers pipeline mode. Each module implements `run(context) -> context`. The context
 dict flows through the list in order; modules read and write named keys. The final module must
@@ -28,6 +32,26 @@ and brake are both positive. `ClampControl` with `zero_throttle_when_braking_ove
 | `last_control` | carla.VehicleControl | The control the pipeline gave on the previous tick, before extensions and clamping. `None` on the first tick |
 | `config` | dict | Parsed YAML config |
 | `agent` | ConsolidatedAgent | Agent instance (carries `_global_plan`) |
+
+---
+
+## Sensors
+
+A pipeline config lists its sensors under `sensors:`. Every entry has a `type` and an `id`:
+
+| Type | Has to be given | If left out |
+|------|-----------------|-------------|
+| `sensor.camera.rgb` | `x`, `y`, `z` | `width: 800`, `height: 600`, `fov: 90` |
+| `sensor.lidar.ray_cast` | `x`, `y`, `z` | the Leaderboard's LiDAR: 64 channels, 85 m, 600,000 points per second, 10 Hz, +10° to −30° |
+| `sensor.other.radar` | `x`, `y`, `z`, `fov` | |
+| `sensor.other.gnss`, `sensor.other.imu`, `sensor.speedometer` | | |
+
+`roll`, `pitch` and `yaw`, and the position of the last three, are 0 when they are left out. A LiDAR also
+takes `channels`, `range`, `points_per_second`, `rotation_frequency`, `upper_fov`, `lower_fov`,
+`atmosphere_attenuation_rate` and the three `dropoff_*` settings of CARLA. A setting the sensor does not
+have, a missing one, or one that is not a number stops the agent at start-up. Until 2026-12-24 a misspelled
+setting was ignored, and a missing one surfaced in the simulator, where the route counted as a crash of
+the simulator.
 
 ---
 
@@ -233,7 +257,11 @@ Mirrors `lav_agent.pid_control()`.
 Clamp and sanitise a control dict in-place.
 
 - **Args**: `control_key='control'`, `steer_clip=1.0`, `throttle_clip=1.0`, `brake_clip=1.0`,
-  `zero_throttle_when_braking_over=0.5`, `brake_wins_over_throttle=True`
+  `zero_throttle_when_braking_over=0.5`, `zero_brake_when_throttle_larger=True`
+- With a brake above `zero_throttle_when_braking_over` the throttle becomes 0. Otherwise, unless
+  `zero_brake_when_throttle_larger` is false, a throttle larger than the brake sets the brake to 0.
+  (The second option was called `brake_wins_over_throttle` until 2026-12-24, which is the opposite of
+  what it does. The old name is refused.)
 
 ### `BlendControls`
 Blend two control dicts: `out = alpha*a + (1-alpha)*b`.
@@ -448,6 +476,11 @@ fully YAML-driven inference pipelines without writing any Python.
   - Runtime: `device='cuda'`, `eval_mode=True`, `strict=False`, `no_grad=True`
   - Wiring: `inputs` (dict mapping model kwarg name → context key)
   - Outputs: `output_key` (store whole output) or `output_map` (map output dict keys to context keys)
+- **A checkpoint that does not fit.** With `strict: true` any difference between the checkpoint and the
+  model is an error. With `strict: false` the model's entries that the checkpoint lacks keep their random
+  start values, and the log lists how many and which. A checkpoint that has nothing for the model at all
+  is an error in either case; the usual reason is a prefix such as `module.`, which `checkpoint_prefix_strip`
+  removes. `TCPModelRunner` follows the same rules.
 
 ---
 
@@ -596,7 +629,11 @@ python3 continuous_cli.py new-agent myagent          # scaffold a starter config
 `validate-config` hard-fails on malformed shape, a missing `module`/`class`, bad
 `args`, or a step whose class doesn't exist in its module (catching typos before
 a cluster round-trip), and prints each step with its args so the key flow is
-reviewable. `tests/test_config_schema.py` runs the same checks on every config.
+reviewable. It checks `extensions:` the same way, and each sensor by the rules
+[above](#sensors) and by the Leaderboard's limits: how many of a type, no id twice, no
+map on this track. A legacy config is valid if its files exist and hold the class it
+names. Top-level keys that nothing reads are listed, without failing the check.
+`tests/test_config_schema.py` runs the same checks on every config.
 
 A step's `args` are passed to its class's constructor by name and have to match it.
 An argument the constructor does not declare (a misspelled name, for instance) or a

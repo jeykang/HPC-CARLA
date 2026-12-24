@@ -9,7 +9,8 @@
 #   - straight: 0.3*ctrl + 0.7*traj; turning: 0.7*ctrl + 0.3*traj
 #   - Zero control on the first tick, for which only the route planner runs
 #
-# To revert to legacy mode, delete the `pipeline:` block and restore:
+# To revert to legacy mode, delete the `sensors:` and `pipeline:` blocks (the original class
+# brings its own sensors, among them a view from above that this file leaves out) and restore:
 #   agent_config:
 #     agent_file:  /workspace/leaderboard/team_code/tcp/tcp_agent.py
 #     agent_class: TCPAgent

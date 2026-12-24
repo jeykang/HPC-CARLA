@@ -1536,6 +1536,11 @@ class ContinuousManager:
         env.update({
             'SAVE_PATH':            save_path,
             'CHECKPOINT_ENDPOINT':  os.path.join(save_path, 'results.json'),
+            # Under these names the agent notes them beside its data; the original
+            # agent classes do not even start without ROUTES.
+            'ROUTES':               str(routes_file),
+            'HPC_CARLA_AGENT_NAME': str(agent_name),
+            'HPC_CARLA_JOB_ID':     str(job['id']),
         })
 
         # --- Reproducibility: fixed, recorded seeds ---
@@ -1603,6 +1608,7 @@ class ContinuousManager:
             'WEATHER_INDEX','WEATHER_PRESET',
             'CARLA_HOST','CARLA_PORT','TM_PORT',
             'SAVE_PATH','CHECKPOINT_ENDPOINT',
+            'ROUTES','HPC_CARLA_AGENT_NAME','HPC_CARLA_JOB_ID',
             'CUDA_VISIBLE_DEVICES'
         ])
 

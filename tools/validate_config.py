@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Validate / introspect an agent pipeline YAML without CARLA or torch (ast only).
+"""Validate / introspect an agent YAML without CARLA or torch.
 
 Hard errors (exit 1):
   - malformed pipeline/sensor shape
-  - a step whose class doesn't exist in its module
+  - a step or extension whose class doesn't exist in its module
   - bad args type
-  - a step argument its class's constructor does not declare (e.g. a misspelled
+  - an argument the class's constructor does not declare (e.g. a misspelled
     name), or a required constructor argument that is missing. The agent
     refuses such a step at start-up (team_code.pipeline_engine.instantiate);
     this reports it before a job is submitted.
+  - a sensor the agent (team_code.pipeline_engine.build_sensor) or the
+    Leaderboard (agent_wrapper.py) refuses: an unknown type, a misspelled or
+    missing setting, an id used twice, too many of one type
+  - with `agent_config:` (or `agent:`) instead of a pipeline: a class that
+    doesn't exist, or both at once
+
+The pipeline modules are only parsed, not imported: they need torch.
 
 Introspection: prints each step's class and its args (the actual context-key
 wiring, e.g. input_key/output_key) so the pipeline's data flow is reviewable
 off-cluster. (Full read/written-key DAG validation is left for when modules
 declare their key contract; static inference is unreliable here because modules
-wire keys dynamically through args, not string literals.)
+wire keys dynamically through args, not string literals.) Top-level keys that
+the agent does not read are named, because only a step of yours could.
 
 Usage:
   python3 tools/validate_config.py leaderboard/team_code/configs/tcp.yaml
@@ -22,7 +30,9 @@ Usage:
 """
 import argparse
 import ast
+from collections import Counter
 import glob
+import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -36,6 +46,10 @@ _MODULE_FILES = {
     "team_code.pipeline_engine": os.path.join(_TEAM, "pipeline_engine.py"),
 }
 _SOURCES = dict(_MODULE_FILES)   # module path -> source file, extended as modules are located
+_AGENT_WRAPPER = os.path.join(_REPO, "leaderboard", "leaderboard", "autoagents", "agent_wrapper.py")
+# The top-level keys that team_code/consolidated_agent.py reads.
+_AGENT_KEYS = {"sensors", "pipeline", "agent", "agent_config", "extensions", "external_config",
+               "collect_data", "pipeline_control_tuple_order", "model_type"}
 
 
 def _module_ast(path):
@@ -91,19 +105,120 @@ def constructor_args(source, klass):
     return _CONSTRUCTORS[source].get(klass)
 
 
-def _arg_errors(i, klass, args, signature):
+def _arg_errors(where, klass, args, signature):
     accepted, required, takes_kwargs = signature
     errors = []
     if not takes_kwargs:
         unknown = sorted(str(k) for k in args if k not in accepted)
         if unknown:
-            errors.append(f"step[{i}]: {klass} has no argument "
+            errors.append(f"{where}: {klass} has no argument "
                           f"{', '.join(repr(k) for k in unknown)} "
                           f"(accepted: {', '.join(accepted) or 'none'})")
     missing = [k for k in required if k not in args]
     if missing:
-        errors.append(f"step[{i}]: {klass} requires {', '.join(repr(k) for k in missing)}")
+        errors.append(f"{where}: {klass} requires {', '.join(repr(k) for k in missing)}")
     return errors
+
+
+def _locate(module, defined):
+    """Look the module up in the project and on the path, and note its classes in `defined`."""
+    parts = module.split(".")
+    if module in defined or not all(part.isidentifier() for part in parts):
+        return
+    for root in (Path(_REPO) / "leaderboard", Path(_REPO), *map(Path, sys.path)):
+        base = root.joinpath(*parts)
+        source = next((p for p in (base.with_suffix(".py"), base / "__init__.py") if p.is_file()), None)
+        if source:
+            tree = _module_ast(source)
+            names = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
+            names.update(a.asname or a.name for n in tree.body if isinstance(n, ast.ImportFrom)
+                         for a in n.names)
+            defined[module] = names
+            _SOURCES[module] = str(source)
+            return
+
+
+def _entry_errors(where, entry, defined):
+    """What is wrong with one pipeline step or extension."""
+    if not isinstance(entry, dict):
+        return [f"{where} must be a dict"]
+    errors = []
+    module = entry.get("module")
+    klass = entry.get("class_name") or entry.get("class")
+    args = entry.get("args") or {}
+    if not (isinstance(module, str) and module):
+        errors.append(f"{where} missing 'module'")
+    if not (isinstance(klass, str) and klass):
+        errors.append(f"{where} missing 'class'/'class_name'")
+    if not isinstance(args, dict):
+        errors.append(f"{where} 'args' must be a mapping")
+        args = {}
+    if errors:
+        return errors
+    _locate(module, defined)
+    if module not in defined:
+        return [f"{where}: cannot locate module '{module}'"]
+    if klass not in defined[module]:
+        return [f"{where}: class '{klass}' not found in {module}"]
+    signature = constructor_args(_SOURCES[module], klass) if module in _SOURCES else None
+    return [] if signature is None else _arg_errors(where, klass, args, signature)
+
+
+def _leaderboard_limits():
+    """The sensor types of the Leaderboard and how many of each an agent may have, read
+    from its source (importing it takes CARLA)."""
+    for node in _module_ast(_AGENT_WRAPPER).body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "SENSORS_LIMITS":
+            return ast.literal_eval(node.value)
+    raise LookupError(f"SENSORS_LIMITS not found in {_AGENT_WRAPPER}")
+
+
+def _sensor_errors(sensors):
+    spec = importlib.util.spec_from_file_location("_pipeline_engine", _MODULE_FILES["team_code.pipeline_engine"])
+    engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(engine)
+    limits, count, ids, errors = _leaderboard_limits(), Counter(), Counter(), []
+    for i, entry in enumerate(sensors):
+        try:
+            sensor = engine.build_sensor(entry)
+        except ValueError as exc:
+            errors.append(f"sensors[{i}]: {exc}")
+            continue
+        kind = sensor["type"]
+        ids[sensor["id"]] += 1
+        count[kind] += 1
+        if kind not in limits:
+            errors.append(f"sensors[{i}]: the Leaderboard has no sensor of type '{kind}' "
+                          f"(it has {', '.join(sorted(limits))})")
+        elif kind == "sensor.opendrive_map":
+            errors.append(f"sensors[{i}]: the Leaderboard gives the map only to agents of its MAP "
+                          f"track; this one drives on SENSORS")
+    errors += [f"sensors: the id {name!r} is used {n} times" for name, n in ids.items() if n > 1]
+    errors += [f"sensors: {n} of type {kind}, the Leaderboard allows {limits[kind]}"
+               for kind, n in count.items() if n > limits.get(kind, n)]
+    return errors
+
+
+def _original_agent_errors(cfg, defined):
+    """A config that names a complete agent class (`agent:` or `agent_config:`) to drive with."""
+    spec = cfg.get("agent") or cfg.get("agent_config")
+    if not isinstance(spec, dict):
+        return ["'agent'/'agent_config' must be a mapping"]
+    if spec.get("module") and (spec.get("class_name") or spec.get("class")):
+        _locate(str(spec["module"]), defined)
+        klass, names = spec.get("class_name") or spec.get("class"), defined.get(spec["module"])
+        where = f"module '{spec['module']}'"
+    elif spec.get("agent_file") and spec.get("agent_class"):
+        path = Path(str(spec["agent_file"]).replace("/workspace", _REPO, 1))
+        inside = path.with_name(path.name[:-len("_agent.py")]) / path.name if path.name.endswith("_agent.py") else path
+        source = next((p for p in (path, inside) if p.is_file()), None)
+        klass, where = spec["agent_class"], f"agent_file '{spec['agent_file']}'"
+        names = source and {n.name for n in _module_ast(source).body if isinstance(n, ast.ClassDef)}
+    else:
+        return ["the agent needs 'module' and 'class_name', or 'agent_file' and 'agent_class'"]
+    if names is None:
+        return [f"cannot locate {where}"]
+    return [] if klass in names else [f"class '{klass}' not found in {where}"]
 
 
 def _fmt_args(args):
@@ -113,60 +228,47 @@ def _fmt_args(args):
 
 
 def validate_config(path, defined=None):
-    """Return {ok, errors, steps, sensors}."""
+    """Return {ok, errors, notes, steps, sensors}."""
     if defined is None:
         defined = defined_classes()
-    errors, steps = [], []
-    cfg = yaml.safe_load(open(path))
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
     if not isinstance(cfg, dict):
-        return {"ok": False, "errors": ["top-level YAML is not a mapping"],
+        return {"ok": False, "errors": ["top-level YAML is not a mapping"], "notes": [],
                 "steps": [], "sensors": 0}
 
-    pipeline = cfg.get("pipeline")
-    sensors = cfg.get("sensors")
-    if not (isinstance(pipeline, list) and pipeline):
+    errors, steps = [], []
+    pipeline, sensors = cfg.get("pipeline"), cfg.get("sensors")
+    original = cfg.get("agent") is not None or cfg.get("agent_config") is not None
+    if original and pipeline is None:
+        errors += _original_agent_errors(cfg, defined)
+    elif original:
+        errors.append("either 'pipeline' or 'agent'/'agent_config', not both")
+    elif not (isinstance(pipeline, list) and pipeline):
         errors.append("'pipeline' must be a non-empty list")
-    if not (isinstance(sensors, list) and sensors):
+    if sensors is None and original:
+        pass                                # the class brings its own
+    elif not (isinstance(sensors, list) and sensors):
         errors.append("'sensors' must be a non-empty list")
+    else:
+        errors += _sensor_errors(sensors)
 
-    for i, step in enumerate(pipeline or []):
-        if not isinstance(step, dict):
-            errors.append(f"step[{i}] must be a dict"); continue
-        module = step.get("module")
-        klass = step.get("class_name") or step.get("class")
-        args = step.get("args", {})
-        if not (isinstance(module, str) and module):
-            errors.append(f"step[{i}] missing 'module'")
-        if not (isinstance(klass, str) and klass):
-            errors.append(f"step[{i}] missing 'class'/'class_name'")
-        if not isinstance(args, dict):
-            errors.append(f"step[{i}] 'args' must be a mapping"); args = {}
-        if isinstance(module, str) and module not in defined:
-            parts = module.split(".")
-            if all(part.isidentifier() for part in parts):
-                roots = [Path(_REPO) / "leaderboard", Path(_REPO), *map(Path, sys.path)]
-                for root in roots:
-                    base = root.joinpath(*parts)
-                    source = next((p for p in (base.with_suffix(".py"), base / "__init__.py") if p.is_file()), None)
-                    if source:
-                        tree = _module_ast(source)
-                        names = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
-                        names.update(a.asname or a.name for n in tree.body if isinstance(n, ast.ImportFrom)
-                                     for a in n.names)
-                        defined[module] = names
-                        _SOURCES[module] = str(source)
-                        break
-            if module not in defined:
-                errors.append(f"step[{i}]: cannot locate module '{module}'")
-        if module in defined and klass and klass not in defined[module]:
-            errors.append(f"step[{i}]: class '{klass}' not found in {module}")
-        elif isinstance(module, str) and isinstance(klass, str) and _SOURCES.get(module):
-            signature = constructor_args(_SOURCES[module], klass)
-            if signature is not None:
-                errors.extend(_arg_errors(i, klass, args, signature))
-        steps.append({"i": i, "class": klass, "args": args})
+    for i, step in enumerate(pipeline if isinstance(pipeline, list) else []):
+        errors += _entry_errors(f"step[{i}]", step, defined)
+        if isinstance(step, dict):
+            args = step.get("args") or {}
+            steps.append({"i": i, "class": step.get("class_name") or step.get("class"),
+                          "args": args if isinstance(args, dict) else {}})
+    extensions = cfg.get("extensions") or []
+    if not isinstance(extensions, list):
+        errors.append("'extensions' must be a list")
+    else:
+        for i, extension in enumerate(extensions):
+            errors += _entry_errors(f"extension[{i}]", extension, defined)
 
-    return {"ok": not errors, "errors": errors, "steps": steps,
+    others = sorted(str(k) for k in cfg if k not in _AGENT_KEYS)
+    notes = [f"not read by the agent itself: {', '.join(others)}"] if others else []
+    return {"ok": not errors, "errors": errors, "notes": notes, "steps": steps,
             "sensors": len(sensors) if isinstance(sensors, list) else 0}
 
 
@@ -176,6 +278,8 @@ def _print(path, res):
     for s in res["steps"]:
         argstr = _fmt_args(s["args"])
         print(f"  [{s['i']:2}] {s['class']}" + (f"  ({argstr})" if argstr else ""))
+    for note in res["notes"]:
+        print(f"  note: {note}")
     for e in res["errors"]:
         print(f"  ERROR {e}")
     print(f"  -> {'OK' if res['ok'] else 'INVALID'}")

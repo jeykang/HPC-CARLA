@@ -28,8 +28,9 @@ def test_all_agent_configs_valid():
         assert res["ok"], f"{os.path.basename(path)}: {res['errors']}"
 
 
-def _validate_variant(change):
-    """Validate a copy of the shipped TCP config after `change(steps)` edited its pipeline."""
+def _validate_variant(change, whole=False):
+    """Validate a copy of the shipped TCP config after `change(steps)` edited its pipeline,
+    or `change(config)` all of it."""
     import tempfile
 
     import yaml
@@ -37,7 +38,7 @@ def _validate_variant(change):
     source = os.path.join(_REPO, "leaderboard", "team_code", "configs", "tcp.yaml")
     with open(source) as handle:
         config = yaml.safe_load(handle)
-    change(config["pipeline"])
+    change(config if whole else config["pipeline"])
     with tempfile.TemporaryDirectory() as scratch:
         path = os.path.join(scratch, "variant.yaml")
         with open(path, "w") as handle:
@@ -66,6 +67,93 @@ def test_unchanged_copy_of_a_shipped_config_is_valid():
     assert res["ok"], res["errors"]
 
 
+def _errors_after(**changes):
+    return _validate_variant(lambda config: config.update(changes), whole=True)["errors"]
+
+
+def test_sensors_are_checked_as_the_agent_and_the_leaderboard_do():
+    # An example with a sensor.radar, and one that made the Leaderboard fail, passed.
+    camera = {"type": "sensor.camera.rgb", "id": "rgb", "x": 1.3, "y": 0.0, "z": 2.3}
+    cases = [
+        ([dict(camera, widht=900)], "no such setting: widht"),
+        ([{"type": "sensor.camera.rgb", "id": "rgb"}], "x, y, z missing"),
+        ([dict(camera, type="sensor.radar")], "no sensor of type 'sensor.radar'"),
+        ([dict(camera, type="sensor.camera.thermal")], "the Leaderboard has no sensor of type"),
+        ([camera, camera], "'rgb' is used 2 times"),
+        ([dict(camera, id=str(i)) for i in range(11)], "11 of type sensor.camera.rgb, the Leaderboard allows 10"),
+        ([{"type": "sensor.opendrive_map", "id": "map", "reading_frequency": 1}], "only to agents of its MAP track"),
+    ]
+    for sensors, complaint in cases:
+        errors = _errors_after(sensors=sensors)
+        assert len(errors) == 1 and complaint in errors[0], (complaint, errors)
+
+
+def test_extensions_are_checked_like_steps():
+    engine = "team_code.pipeline_engine"
+    good = {"module": engine, "class_name": "FixedControl", "args": {"throttle": 0.1}}
+    assert _errors_after(extensions=[good]) == []
+    for wrong, complaint in (({"class_name": "FixedContrl"}, "class 'FixedContrl' not found"),
+                             ({"args": {"trottle": 0.1}}, "has no argument 'trottle'"),
+                             ({"module": "no.such.module"}, "cannot locate module")):
+        errors = _errors_after(extensions=[dict(good, **wrong)])
+        assert len(errors) == 1 and errors[0].startswith("extension[0]") and complaint in errors[0], errors
+
+
+def test_empty_args_are_none():
+    # `args:` with nothing behind it, which the agent accepts.
+    res = _validate_variant(lambda steps: _step(steps, "ExtractSpeed").update(args=None))
+    assert res["ok"], res["errors"]
+
+
+def test_template_is_valid_and_has_only_keys_the_agent_reads():
+    res = vc.validate_config(os.path.join(os.path.dirname(_CONFIGS[0]), "template.yaml.dev"))
+    assert res["ok"], res["errors"]
+    assert res["notes"] == [], res["notes"]
+    res = _validate_variant(lambda config: config.update(colect_data=False), whole=True)
+    assert res["ok"] and "colect_data" in res["notes"][0], res
+
+
+def _recipe(path):
+    """The config that the header of `path` describes for driving with the original class."""
+    import re
+
+    import yaml
+
+    with open(path) as handle:
+        text = handle.read()
+    config = yaml.safe_load(text)
+    header = text.split("# To revert to legacy mode, ")[1].split("\n\n")[0]
+    instruction, _, block = header.partition("#   agent_config:")
+    for key in re.findall(r"`(\w+):`", instruction):
+        del config[key]
+    config.update(yaml.safe_load("agent_config:" + block.replace("\n#   ", "\n")))
+    return config
+
+
+def test_recipes_for_the_original_agents():
+    # They kept the pipeline's sensors, which lack a view that TCP's own class reads.
+    recipes = [path for path in _CONFIGS if "To revert to legacy mode" in open(path).read()]
+    assert [os.path.basename(path) for path in recipes] == ["interfuser.yaml", "lav.yaml", "tcp.yaml"]
+    for path in recipes:
+        config = _recipe(path)
+        assert sorted(config) == ["agent_config"], (path, sorted(config))
+
+        def replace(shipped):
+            shipped.clear()
+            shipped.update(config)
+
+        res = _validate_variant(replace, whole=True)
+        assert res["ok"], (path, res["errors"])
+
+        def misspell(shipped):
+            replace(shipped)
+            shipped["agent_config"] = dict(config["agent_config"], agent_class="Agent")
+
+        assert "class 'Agent' not found" in _validate_variant(misspell, whole=True)["errors"][0]
+    both = _errors_after(agent_config=config["agent_config"])
+    assert both == ["either 'pipeline' or 'agent'/'agent_config', not both"], both
+
+
 def test_constructor_signatures_are_read_from_source():
     import tempfile
 
@@ -89,7 +177,7 @@ def test_constructor_signatures_are_read_from_source():
         assert vc.constructor_args(source, "Child") == expected, "constructor inherited within the file"
         assert vc.constructor_args(source, "Open") == ([], [], True)
         assert vc.constructor_args(source, "Plain") is None, "no constructor: nothing to check against"
-        missing = vc._arg_errors(3, "Base", {"device": "cpu", "hlaf": True}, expected)
+        missing = vc._arg_errors("step[3]", "Base", {"device": "cpu", "hlaf": True}, expected)
         assert missing == [
             "step[3]: Base has no argument 'hlaf' (accepted: checkpoint, device, half)",
             "step[3]: Base requires 'checkpoint'",
@@ -112,7 +200,9 @@ def _run_all():
             print(f"  FAIL {name:16} {res['errors']}")
     print(f"\n{len(_CONFIGS)-failed}/{len(_CONFIGS)} configs valid")
     for fn in (test_misspelled_step_argument_is_reported, test_unchanged_copy_of_a_shipped_config_is_valid,
-               test_constructor_signatures_are_read_from_source):
+               test_sensors_are_checked_as_the_agent_and_the_leaderboard_do, test_extensions_are_checked_like_steps,
+               test_empty_args_are_none, test_template_is_valid_and_has_only_keys_the_agent_reads,
+               test_recipes_for_the_original_agents, test_constructor_signatures_are_read_from_source):
         try:
             fn()
             print(f"  PASS {fn.__name__}")

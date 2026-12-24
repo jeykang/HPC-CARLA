@@ -4,6 +4,7 @@ and cancel, and what `start` does with filters on an existing queue."""
 import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -84,6 +85,30 @@ def test_command_line_follows_the_campaign_of_the_environment(tmp_path, monkeypa
         {"state": other / "collection_state", "logs": other / "logs", "data": other / "dataset"},
         "directories addressed with an explicit --project-root",
     )
+
+
+# Checking a configuration needs no campaign. It made one: state and log directories,
+# in whatever directory it was called from.
+def test_checking_a_configuration_leaves_no_directories(tmp_path, monkeypatch):
+    import continuous_cli
+
+    for name in ("STATE_DIR", "LOG_DIR", "DATASET_DIR", "PROJECT_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    project = tmp_path / "project"
+    configs = project / "leaderboard/team_code/configs"
+    configs.mkdir(parents=True)
+    for part in ("tools", "leaderboard/leaderboard", "leaderboard/team_code/tcp",
+                 "leaderboard/team_code/pipeline_engine.py", "leaderboard/team_code/pipeline_modules.py"):
+        (project / part).symlink_to(ROOT / part)
+    shutil.copy(ROOT / "leaderboard/team_code/configs/tcp.yaml", configs)
+    before = set(project.rglob("*"))
+    for command, new in ((["validate-config", str(configs / "tcp.yaml")], set()),
+                         (["new-agent", "mine"], {configs / "mine.yaml"})):
+        monkeypatch.setattr(sys, "argv", ["continuous_cli.py", "--project-root", str(project), *command])
+        with pytest.raises(SystemExit) as ended:
+            continuous_cli.main()
+        expect(set(project.rglob("*")) - before, new, f"files made by {command[0]}")
+        expect(ended.value.code, 0, "exit status")
 
 
 def test_scheduler_command_follows_state_dir(manager, tmp_path, monkeypatch, capsys):

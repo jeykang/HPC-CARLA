@@ -103,15 +103,21 @@ def sensor_types():
         yield ConsolidatedAgent, AgentWrapper, CarlaDataProvider
 
 
-def lidar_attributes(sensor_types, config, **changes):
-    """What the simulator is told about the LiDAR in an agent's YAML."""
+def simulated(sensor_types, specs):
+    """What the simulator is told about the sensors of an agent's YAML: the attributes of the last one."""
     agent, wrapper, provider = sensor_types
-    config = yaml.safe_load((ROOT / "leaderboard/team_code/configs" / config).read_text())
-    spec = next(s for s in config["sensors"] if s["type"] == "sensor.lidar.ray_cast")
-    sensors = agent._build_sensors_from_config(None, [{**spec, **changes}])
+    sensors = agent._build_sensors_from_config(None, specs)
     blueprint = provider.get_world.return_value.get_blueprint_library.return_value.find.return_value
+    blueprint.set_attribute.reset_mock()
+    provider.get_world.return_value.get_settings.return_value.fixed_delta_seconds = 0.05
     wrapper(SimpleNamespace(sensors=lambda: sensors, sensor_interface=Mock())).setup_sensors(Mock())
     return {name: float(value) for name, value in (call[0] for call in blueprint.set_attribute.call_args_list)}
+
+
+def lidar_attributes(sensor_types, config, **changes):
+    config = yaml.safe_load((ROOT / "leaderboard/team_code/configs" / config).read_text())
+    spec = next(s for s in config["sensors"] if s["type"] == "sensor.lidar.ray_cast")
+    return simulated(sensor_types, [{**spec, **changes}])
 
 
 # Audit #18: spawn sensors with their configured physical parameters.
@@ -131,6 +137,72 @@ def test_unspecified_lidar_is_the_leaderboards(sensor_types, policy):
                     "rotation_frequency": 10, "upper_fov": 10, "lower_fov": -30}
     attributes = lidar_attributes(sensor_types, f"{policy}.yaml")
     expect({name: attributes.get(name) for name in leaderboards}, leaderboards, f"{policy}'s LiDAR")
+
+
+# The settings below were dropped on the way, and the simulator used the Leaderboard's.
+def test_lidar_attenuation_reaches_the_simulator(sensor_types):
+    requested = {"atmosphere_attenuation_rate": 0.01, "dropoff_general_rate": 0.0,
+                 "dropoff_intensity_limit": 1.0, "dropoff_zero_intensity": 0.1}
+    attributes = lidar_attributes(sensor_types, "lav.yaml", **requested)
+    expect({name: attributes[name] for name in requested}, requested, "LiDAR attenuation and drop-off")
+
+
+# The Leaderboard reads a radar's field of view without a default: KeyError.
+def test_radar_can_be_used(sensor_types):
+    attributes = simulated(sensor_types, [
+        {"type": "sensor.other.radar", "id": "radar", "x": 2.0, "y": 0.0, "z": 1.0, "fov": 40}])
+    expect((attributes["horizontal_fov"], attributes["vertical_fov"]), (40, 40), "the radar's field of view")
+
+
+# The reference's example leaves out what is zero. The Leaderboard does not know these
+# defaults: KeyError again, recorded as a crash of the simulator.
+def test_documented_example_can_be_driven(sensor_types):
+    text = (ROOT / "leaderboard/team_code/PIPELINE_MODULES.md").read_text()
+    example = yaml.safe_load(text.split("## Minimal Pipeline Example")[1].split("```yaml")[1].split("```")[0])
+    simulated(sensor_types, example["sensors"])
+    ids = [call[0][0] for call in sys.modules["leaderboard.envs.sensor_interface"].CallBack.call_args_list]
+    expect(ids, ["rgb", "gps", "imu", "speed"], "sensors created")
+
+
+CAMERA = {"type": "sensor.camera.rgb", "id": "front", "x": 1.3, "y": 0.0, "z": 2.3}
+
+
+# A setting with a misspelled name went without a word, and the camera had its default.
+@pytest.mark.parametrize("change, complaint", [
+    ({"widht": 900}, "'front'.*no such setting: widht .*width"),
+    ({"x": None}, "'front'.*x missing"),
+    ({"fov": "1e2"}, "'front'.*fov is '1e2', not a number"),       # YAML reads 1e2 as text
+    ({"z": float("nan")}, "'front'.*z is nan"),
+    ({"type": "sensor.radar"}, "no sensor of type 'sensor.radar'"),
+    ({"type": "sensor.lidar.ray_cast_semantic", "dropoff_general_rate": 0}, "no such setting: dropoff_general_rate"),
+    ({"id": None}, "needs a type and an id"),
+])
+def test_sensor_that_cannot_be_built_is_refused(sensor_types, change, complaint):
+    agent, _, _ = sensor_types
+    with pytest.raises(ValueError, match=complaint):
+        agent._build_sensors_from_config(None, [{**CAMERA, **change}])
+
+
+def test_sensors_have_to_be_a_list(sensor_types):
+    with pytest.raises(ValueError, match="must be a list, not 'default'"):
+        sensor_types[0]._build_sensors_from_config(None, "default")
+
+
+# An agent class can bring its own list. What was missing in it came out only when the
+# simulator was asked for the sensors, and counted as a crash of the simulator: the job
+# was driven again, on a new server, with the same end.
+@pytest.mark.parametrize("sensor, missing", [
+    (dict(CAMERA, roll=0, pitch=0, yaw=0, width=800, height=600), "fov"),
+    ({"type": "sensor.other.gnss", "id": "gps", "x": 0.0}, "y, z"),
+    ({"type": "sensor.other.imu", "id": "imu", "x": 0.0, "y": 0.0, "z": 0.0}, "roll, pitch, yaw"),
+])
+def test_incomplete_sensor_of_an_agent_class_is_the_agents_fault(sensor_types, sensor, missing):
+    _, wrapper, _ = sensor_types
+    track = sys.modules["leaderboard.autoagents.autonomous_agent"].Track.return_value
+    with pytest.raises(ValueError, match=rf"\[{sensor['id']}\] has no {missing}$"):
+        wrapper.validate_sensor_configuration([sensor], track, "SENSORS")
+    complete = dict(sensor, **{key: 0.0 for key in missing.split(", ")})
+    wrapper.validate_sensor_configuration([complete], track, "SENSORS")
 
 
 # Audit #19: the summary counts only persisted camera frames.

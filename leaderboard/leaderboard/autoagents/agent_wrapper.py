@@ -36,6 +36,16 @@ SENSORS_LIMITS = {
     'sensor.speedometer': 1
 }
 
+# What setup_sensors reads from a sensor's specification, by the start of its type
+REQUIRED_SETTINGS = {
+    'sensor.camera': ('x', 'y', 'z', 'roll', 'pitch', 'yaw', 'width', 'height', 'fov'),
+    'sensor.lidar': ('x', 'y', 'z', 'roll', 'pitch', 'yaw'),
+    'sensor.other.radar': ('x', 'y', 'z', 'roll', 'pitch', 'yaw', 'fov'),
+    'sensor.other.gnss': ('x', 'y', 'z'),
+    'sensor.other.imu': ('x', 'y', 'z', 'roll', 'pitch', 'yaw'),
+    'sensor.opendrive_map': ('reading_frequency',),
+}
+
 
 class AgentError(Exception):
     """
@@ -229,6 +239,13 @@ class AgentWrapper(object):
             # Check the sensors validity
             if sensor['type'] not in AgentWrapper.allowed_sensors:
                 raise SensorConfigurationInvalid("Illegal sensor used. {} are not allowed!".format(sensor['type']))
+
+            # Check that the sensor can be built. Found out in setup_sensors, a missing
+            # setting would count as a failure of the simulator.
+            missing = [key for kind, keys in REQUIRED_SETTINGS.items() if sensor['type'].startswith(kind)
+                       for key in keys if key not in sensor]
+            if missing:
+                raise SensorConfigurationInvalid("Sensor [{}] has no {}".format(sensor_id, ', '.join(missing)))
 
             # Check the extrinsics of the sensor
             if 'x' in sensor and 'y' in sensor and 'z' in sensor:
