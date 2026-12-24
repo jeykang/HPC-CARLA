@@ -113,7 +113,7 @@ def test_failures_of_jobs_that_ran_are_not_counted(worker):
     expect((code, worker.jobs_taken, worker.pauses), (130, 7, 0), "exit, jobs and pauses for slow failures")
 
 
-def test_unreachable_server_and_timeouts_are_not_failures_of_the_worker(worker):
+def test_a_server_in_use_and_timeouts_are_not_failures_of_the_worker(worker):
     code = worker.run("1 3 3 3 124 1 124 1 130", FAST_FAIL_LIMIT=2)
     expect((code, worker.jobs_taken, worker.pauses), (130, 9, 0), "exit, jobs and pauses")
 
@@ -136,6 +136,19 @@ def test_jobs_that_never_drove_count_however_long_they_took(worker):
     code = worker.run("5 5 5 5 130", FAST_FAIL_LIMIT=2, FAST_FAIL_MAX_BACKOFFS=2, FAST_FAIL_SEC=0)
     expect((code, worker.jobs_taken, worker.pauses), (75, 4, 2), "exit, jobs and pauses")
     assert "drove no route" in worker.heartbeat["message"]
+
+
+# A server can die each time as soon as it is up. The job went back to the queue, the server
+# was replaced, and so on for as long as the allocation lasted.
+def test_a_server_that_is_always_gone_ends_the_worker(worker):
+    code = worker.run("6", FAST_FAIL_LIMIT=2, FAST_FAIL_MAX_BACKOFFS=2, FAST_FAIL_SEC=0)
+    expect((code, worker.jobs_taken, worker.pauses), (75, 4, 2), "exit, jobs and pauses")
+    assert "found no CARLA server" in worker.heartbeat["message"]
+
+
+def test_a_server_that_crashes_now_and_then_does_not(worker):
+    code = worker.run("6 0 6 124 6 0 130", FAST_FAIL_LIMIT=2, FAST_FAIL_MAX_BACKOFFS=1)
+    expect((code, worker.jobs_taken, worker.pauses), (130, 7, 0), "exit, jobs and pauses")
 
 
 # A full disk, or one this user may not write to. The worker ended at its first message,

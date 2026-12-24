@@ -371,7 +371,7 @@ def test_job_reserved_again_but_not_started_keeps_its_output_from_before_attempt
     with patch("manage_continuous.socket.create_connection", side_effect=OSError("refused")), \
             patch.object(manager, "_git_provenance", return_value=("fixture", False)):
         for _ in range(4):                    # each run takes one job, finds no server and hands it back
-            expect(manager.run_next_job(), 3, "exit status of a run that found the CARLA server down")
+            expect(manager.run_next_job(), 6, "exit status of a run that found the CARLA server down")
             queue = json.loads(queue_file.read_text())
             reserved |= {job["id"] for job in queue["jobs"] if job.get("attempt_id")}
             for job in queue["jobs"]:         # let the next run take another job

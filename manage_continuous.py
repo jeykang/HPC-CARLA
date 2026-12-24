@@ -1275,10 +1275,11 @@ class ContinuousManager:
         """
         Pop the next pending job from the queue and execute it via the CARLA leaderboard evaluator.
         Returns 0 when the job was completed, 2 if no job can be taken, 3 if the
-        CARLA server is unreachable, is to be replaced, or is still used by an
-        earlier evaluation, 4 if the scheduler is halted, 5 if the job could not
-        be started (no route was driven), 124 if it hit the time limit, 130 if
-        this process was interrupted, and otherwise the evaluator's exit status.
+        CARLA server is to be replaced or is still used by an earlier evaluation,
+        4 if the scheduler is halted, 5 if the job could not be started (no route
+        was driven), 6 if the CARLA server is unreachable, 124 if the job hit the
+        time limit, 130 if this process was interrupted, and otherwise the
+        evaluator's exit status.
         """
         # A lock acquisition found two holders at once (see _with_lock): the
         # queue cannot be trusted to have a single writer. Take no job.
@@ -1371,8 +1372,10 @@ class ContinuousManager:
         # Legacy queues acquire their cache on first use. Parse outside the
         # scheduler lock and merge only route names still present on reservation.
         recovered_scores = {}
+        held = []       # pending jobs that an evaluator of an earlier attempt still holds
 
         def _reserve_next():
+            held.clear()
             q = self._read_queue()
 
             # Balance retries and illumination coverage, then drain each tied
@@ -1398,7 +1401,7 @@ class ContinuousManager:
             waiting = [j for j in q['jobs'] if j.get('status') == 'pending']
             pending = [j for j in waiting if output_key(j) not in occupied and not left_to_others(j)]
             if not pending:
-                return () if waiting else None      # (): all of them wait for rows that are marked running
+                return () if waiting else None      # (): all of them have to wait for others
 
             # ── Illumination-stratified coverage ─────────────────────────────
             # Hardest-first alone marches down the _WEATHER_DIFF ranking and never
@@ -1446,7 +1449,6 @@ class ContinuousManager:
             # An evaluator can outlive its attempt (stuck in I/O, or on a node that
             # was cut off) and still holds that job's lock. The job has to wait for
             # it; the others do not.
-            held = []
             for job in sorted(pending, key=_sort_key):
                 lease = self._attempt_lock(job['id'])
                 try:
@@ -1458,12 +1460,7 @@ class ContinuousManager:
                 leases.enter_context(lease)
                 break
             else:
-                job = None
-            if held:
-                print(f"[run] passing over job(s) {', '.join(map(str, held))}: the evaluator of an earlier "
-                      f"attempt still holds them")
-            if job is None:
-                return None
+                return ()
             job['previous_attempt_id'] = job.get('attempt_id')
             job['attempt_id'] = uuid.uuid4().hex
             job['allocation_id'] = os.environ.get('SLURM_JOB_ID')
@@ -1495,13 +1492,16 @@ class ContinuousManager:
 
         reservation = _reserve()
         if reservation == ():
-            # The process of such a row can be gone. While jobs are pending, nobody else
-            # looks for that, and all of them would wait for it.
+            # A row that is marked running can have lost its process. While jobs are
+            # pending, nobody else looks for that, and its job, or all, would wait for it.
             try:
                 self.reclaim_stale(0, quiet=True)
             except (OSError, ValueError) as exc:
                 print(f"[run] could not take back the jobs of workers that are gone: {exc}", file=sys.stderr)
             reservation = _reserve()
+        if held:
+            print(f"[run] passing over job(s) {', '.join(map(str, held))}: the evaluator of an earlier "
+                  f"attempt still holds them")
         if not reservation:
             print("No pending job is available on this worker.")
             return 2
@@ -1749,7 +1749,7 @@ class ContinuousManager:
                 q = self._read_queue()
                 for j in q['jobs']:
                     if owns_attempt(j):
-                        self._job_event("end", dict(j, status="requeued", exit_code=3,
+                        self._job_event("end", dict(j, status="requeued", exit_code=6,
                                                     end_time=datetime.utcnow().isoformat() + "Z"))
                         j['status'] = 'pending'
                         j['attempts'] = max(0, int(j.get('attempts', 1)) - 1)
@@ -1769,7 +1769,7 @@ class ContinuousManager:
                                message=f"server down on port {port}; job {job['id']} requeued (restart requested)",
                                rpc_port=int(port), tm_port=int(tm_port), current_job=None)
             time.sleep(_dead_server_backoff())
-            return 3
+            return 6
 
         # Prepare the output dir only now that the server answered: a job skipped
         # above must not have its previous attempt's results wiped for nothing.
@@ -1987,7 +1987,7 @@ class ContinuousManager:
             return 130
         if never_started:
             return 5
-        return 1 if rc in (2, 3, 4, 5, 130) else rc
+        return 1 if rc in (2, 3, 4, 5, 6, 130) else rc
 
 
 # Failure kinds (job field `failure_kind`), from the evaluator's exit and the

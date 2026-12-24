@@ -218,6 +218,19 @@ def test_a_job_is_not_left_to_a_worker_that_is_gone(tmp_path, monkeypatch, node,
     expect([job["status"] for job in read_jobs(manager.queue_file)], ["completed"] * 2, "both jobs")
 
 
+# Every job that was pending was still held by the evaluator of an earlier attempt. A worker
+# then had nothing to do, and did not look for jobs whose worker was gone.
+def test_a_job_is_taken_from_a_worker_that_is_gone_while_the_others_are_held(tmp_path, monkeypatch, capsys):
+    manager, (waiting, other) = two_jobs(tmp_path, monkeypatch)
+    other.update(running_on("node-B", 0))
+    write_jobs(manager.queue_file, [waiting, other])
+    capsys.readouterr()
+    with held(manager, waiting):
+        expect(evaluate(manager, checkpoint(1, 1)), 0, "exit status of the worker on node-A")
+    expect([job["status"] for job in read_jobs(manager.queue_file)], ["pending", "completed"], "both jobs")
+    expect(capsys.readouterr().out.count("passing over job(s) 0:"), 1, "mentions of the job that is held")
+
+
 # An evaluator that nothing can end keeps its job's lock beyond the time limit.
 def test_a_job_is_not_left_to_an_evaluation_that_is_beyond_its_time_limit(tmp_path, monkeypatch):
     manager, (waiting, other) = two_jobs(tmp_path, monkeypatch)
@@ -394,10 +407,10 @@ def test_server_restart_can_be_switched_off(manager, slow, monkeypatch):
     expect(restart_flag(manager).exists(), False, "restart flag with RESTART_SERVER_ON_SIM_FAILURE=0")
 
 
-# 2, 3, 4, 5 and 130 tell the worker loop "queue empty", "server down", "scheduler
-# halted", "job not started" and "interrupted". An evaluator exiting with one of
-# them is an ordinary failure. With 130 the worker used to stop for good.
-@pytest.mark.parametrize("evaluator_rc", [2, 3, 4, 5, 130])
+# 2, 3, 4, 5, 6 and 130 tell the worker loop "queue empty", "server in use", "scheduler
+# halted", "job not started", "server down" and "interrupted". An evaluator exiting with
+# one of them is an ordinary failure. With 130 the worker used to stop for good.
+@pytest.mark.parametrize("evaluator_rc", [2, 3, 4, 5, 6, 130])
 def test_evaluator_exit_code_cannot_pose_as_a_worker_signal(manager, slow, evaluator_rc):
     expect(evaluate(manager, None, rc=evaluator_rc), 1, f"worker-visible code for exit {evaluator_rc}")
 

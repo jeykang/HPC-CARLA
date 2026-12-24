@@ -521,6 +521,29 @@ def test_run_ends_when_nothing_moves_any_more(coordinator):
     assert "no job has started or ended for 1.5s" in run.output
 
 
+# Everything on a node can stand still for longer than that: SLURM has suspended the job, or
+# a shared filesystem hangs. All jobs are over their time limit then. The coordinator took
+# the whole time for one in which nothing had moved, and ended the run while its workers
+# were about to go on.
+def test_run_goes_on_after_a_standstill_of_the_node(coordinator):
+    def looks():
+        return run.output.count("pending=1 running=1")
+
+    run = coordinator().start(PARK_GIVE_UP_SEC=4).started()
+    run.queue(pending=1, running_here=1, since=718)          # over its limit in two seconds
+    wait_for(looks, "a look at the running job")
+    os.killpg(run.process.pid, signal.SIGSTOP)
+    time.sleep(5)
+    before = looks()
+    os.killpg(run.process.pid, signal.SIGCONT)
+    wait_for(lambda: not run.running or looks() > before + 1, "two looks after the standstill")
+    run.queue(pending=1)                                     # its worker has put the job back
+    time.sleep(1)
+    expect(run.running, True, f"run after the standstill ({run.output[-300:]})")
+    run.queue()
+    expect(run.exit_status(), 0, "exit status of the drained run")
+
+
 def test_run_waits_for_ever_if_told_so(coordinator):
     run = coordinator().start(PARK_GIVE_UP_SEC=0).started()
     time.sleep(1)

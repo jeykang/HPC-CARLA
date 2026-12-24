@@ -26,12 +26,16 @@ say() { echo "[worker] $*" || true; echo "[worker] $*" >> "$log" || true; }
 # A job that fails within seconds never ran: the container, the checkout, the
 # filesystem or this GPU is broken, and the next job would fail the same way.
 # Left alone, one such worker takes a job every few seconds and marks the whole
-# queue failed while healthy workers are still on their first jobs. So after
-# FAST_FAIL_LIMIT failed jobs in a row that each ended within FAST_FAIL_SEC or
-# drove no route at all (exit status 5 of `run`: with many workers on a slow
-# filesystem, waiting for the scheduler lock alone can take longer), the worker
-# pauses (FAST_FAIL_BACKOFF_SEC, doubling up to FAST_FAIL_BACKOFF_MAX_SEC)
-# and then tries ONE job; a job that runs normally clears the count. After
+# queue failed while healthy workers are still on their first jobs. So the worker
+# counts the jobs in a row that
+#   - failed within FAST_FAIL_SEC,
+#   - drove no route at all (exit status 5 of `run`: with many workers on a slow
+#     filesystem, waiting for the scheduler lock alone can take longer), or
+#   - found the CARLA server gone (exit status 6: a server can die each time as
+#     soon as it is up).
+# After FAST_FAIL_LIMIT of them it pauses (FAST_FAIL_BACKOFF_SEC, doubling up to
+# FAST_FAIL_BACKOFF_MAX_SEC) and then tries ONE job; a job that runs normally clears
+# the count. After
 # FAST_FAIL_MAX_BACKOFFS pauses in a row the worker stops taking jobs and exits,
 # and the coordinator ends the allocation once no worker is left, with the queue
 # intact. FAST_FAIL_LIMIT=0 turns all of this off; FAST_FAIL_MAX_BACKOFFS=0 keeps
@@ -137,8 +141,8 @@ while true; do
       --port-spacing "$PORT_SPACING" \
       --tm-offset "$TM_OFFSET" $force_flag | tee -a "$log" || true
 
-    # Still parked after the recovery attempt? Don't pull jobs -- that would
-    # just fast-fail (rc=3) and burn the queue for GPUs that CAN serve. Heartbeat
+    # Still parked after the recovery attempt? Don't pull jobs: without a server
+    # they would fail at once, and other GPUs CAN serve them. Heartbeat
     # 'parked' and back off before retrying. The coordinator ends the run if no
     # GPU of the allocation comes back (PARK_GIVE_UP_SEC).
     if [[ -f "$PARK_FLAG" ]]; then
@@ -168,11 +172,9 @@ while true; do
         heartbeat idle "no jobs pending"
         sleep 15
         ;;
-    3)  # Server unreachable: the job went back to the queue unspent and a
-        # restart was requested; the top of the loop handles it. Or an earlier
-        # evaluation still drives on the server, or it is to be replaced: no job
-        # was taken.
-        say "CARLA unreachable or still in use (rc=3); continuing..." ;;
+    3)  # An earlier evaluation still drives on the server, or it is to be
+        # replaced: no job was taken.
+        say "CARLA still in use, or to be restarted (rc=3); continuing..." ;;
     4)  # The scheduler found its lock held by two processes at once and takes
         # no more jobs (see _with_lock in manage_continuous.py). The reason is
         # in the log just above; the coordinator ends the run on the same record.
@@ -186,15 +188,21 @@ while true; do
         fast_fails=0; backoffs=0
         ;;
     130) say "interrupted"; exit 130 ;;
-    *)  say "job failed (rc=$rc) after ${job_seconds}s; continuing..."
+    *)  # 6: the job went back to the queue unspent and a restart of the server was
+        # requested; the top of the loop handles it.
+        if (( rc == 6 )); then
+          say "CARLA unreachable (rc=6); continuing..."
+        else
+          say "job failed (rc=$rc) after ${job_seconds}s; continuing..."
+        fi
         if (( FAST_FAIL_LIMIT > 0 )); then
-          if (( rc == 5 || job_seconds < FAST_FAIL_SEC )); then
+          if (( rc == 5 || rc == 6 || job_seconds < FAST_FAIL_SEC )); then
             fast_fails=$(( fast_fails + 1 ))
           else
             fast_fails=0; backoffs=0
           fi
           if (( fast_fails >= FAST_FAIL_LIMIT )); then
-            what="${fast_fails} jobs in a row failed within ${FAST_FAIL_SEC}s or drove no route"
+            what="${fast_fails} jobs in a row failed within ${FAST_FAIL_SEC}s, drove no route or found no CARLA server"
             if (( FAST_FAIL_MAX_BACKOFFS > 0 && backoffs >= FAST_FAIL_MAX_BACKOFFS )); then
               say "$what; worker stopped (see $log)"
               heartbeat failed "$what; worker stopped (see $log)"

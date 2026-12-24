@@ -299,11 +299,14 @@ for gpu in range(gpus if patience > 0 else 0):
     else: retrying=True
   except Exception:
     pass
-# Since when no job has been driven and the queue has not changed: for too long?
-before, _, since = sys.argv[5].partition('@')
-if driving or not since or version != before: since=time.monotonic()
-stuck=int(0 < patience <= time.monotonic()-float(since) and not retrying)
-print(f"{jobs},{' '.join(parked)},{stuck},{version}@{since}")
+# For how long no job has been driven and the queue has not changed: for too long? Of the time
+# since the last look only a part counts. It can be an hour, if SLURM suspends the job or the
+# filesystem hangs. All jobs are over their time then, and the workers are about to go on.
+before, idle, looked = (sys.argv[5].split('@') + ['', ''])[:3]
+now=time.monotonic()
+idle=0.0 if driving or not looked or version != before else float(idle) + min(now-float(looked), patience/4)
+stuck=int(0 < patience <= idle and not retrying)
+print(f"{jobs},{' '.join(parked)},{stuck},{version}@{idle}@{now}")
 PY
   ) || { pending=NA running=NA running_here=NA late_here=NA parked="" stuck=0 seen=""; }
   say "pending=${pending} running=${running}"
