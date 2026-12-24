@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Downsample GPU metrics JSONL to a small CSV for local plotting.
 
-Reads the large gpu.jsonl, bins data into 1-minute windows per GPU,
-and outputs a small CSV with columns: gpu, ts, util_sm, power_W, mem_used_MiB
+Reads a gpu.<SLURM job>.jsonl with its earlier parts, bins data into 1-minute windows
+per GPU, and outputs a small CSV with columns: gpu, ts, util_sm, power_W, mem_used_MiB
 
 Usage:
   python3 tools/downsample_gpu_metrics.py \
-      -i collection_state/metrics/node/hpc-pr-a-pod09/gpu.jsonl \
+      -i collection_state/metrics/node/<node>/gpu.<SLURM job>.jsonl \
       -o plots/gpu_util_small.csv
 """
 import argparse
-import json
 import os
+import sys
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from metrics_streams import samples  # noqa: E402
 
 
 def parse_ts(s):
@@ -22,53 +25,43 @@ def parse_ts(s):
     return datetime.fromisoformat(s)
 
 
-def round_to_minute(dt):
-    return dt.replace(second=0, microsecond=0)
-
-
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('-i', '--input', required=True, help='Path to gpu.jsonl')
+    ap.add_argument('-i', '--input', required=True, help='Path to a gpu*.jsonl')
     ap.add_argument('-o', '--output', default='plots/gpu_util_small.csv')
     ap.add_argument('--bin-seconds', type=int, default=60, help='Bin size in seconds')
     args = ap.parse_args()
 
     bin_sec = args.bin_seconds
+    if bin_sec < 1:
+        ap.error('--bin-seconds must be at least 1')
     # Accumulate per (gpu, bin_start) -> list of (util_sm, power_W, mem_used_MiB)
     buckets = defaultdict(list)
 
     print(f'Reading {args.input} ...')
     count = 0
-    with open(args.input, 'r', encoding='utf-8', errors='ignore') as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            ts_str = obj.get('ts')
-            gpu_idx = obj.get('index')
-            util_sm = obj.get('util_sm')
-            if ts_str is None or gpu_idx is None or util_sm is None:
-                continue
-            try:
-                ts = parse_ts(ts_str)
-            except Exception:
-                continue
-            # Round timestamp to nearest bin
-            bin_start = ts.replace(microsecond=0)
-            bin_start = bin_start - timedelta(seconds=bin_start.second % bin_sec)
+    for obj in samples(args.input):
+        ts_str = obj.get('ts')
+        gpu_idx = obj.get('index')
+        util_sm = obj.get('util_sm')
+        if ts_str is None or gpu_idx is None or util_sm is None:
+            continue
+        try:
+            ts = parse_ts(ts_str)
+        except Exception:
+            continue
+        # Start of the bin: bins are counted from 1970, so they can be longer than a minute
+        seconds = int(ts.timestamp())
+        bin_start = datetime.fromtimestamp(seconds - seconds % bin_sec, ts.tzinfo or timezone.utc)
 
-            power = obj.get('power_W')
-            mem = obj.get('mem_used_MiB')
-            buckets[(gpu_idx, bin_start)].append((util_sm, power, mem))
-            count += 1
-            if count % 500000 == 0:
-                print(f'  processed {count} lines ...')
+        power = obj.get('power_W')
+        mem = obj.get('mem_used_MiB')
+        buckets[(gpu_idx, bin_start)].append((util_sm, power, mem))
+        count += 1
+        if count % 500000 == 0:
+            print(f'  processed {count} samples ...')
 
-    print(f'Total lines processed: {count}')
+    print(f'Total samples processed: {count}')
     print(f'Unique (gpu, bin) buckets: {len(buckets)}')
 
     # Aggregate each bucket (mean)

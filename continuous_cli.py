@@ -33,6 +33,7 @@ WHOLE_SETTINGS = (
 DECIMAL_SETTINGS = (
     'LAUNCH_FAIL_SEC', 'AGENT_REST_SEC', 'DEAD_SERVER_BACKOFF_SEC', 'PARK_RETRY_SEC', 'PARK_GIVE_UP_SEC',
     'COORDINATOR_POLL_SEC', 'STATE_FS_SETTLE_SEC', 'WATCHDOG_INTERVAL', 'WATCHDOG_COOLDOWN', 'METRICS_INTERVAL',
+    'METRICS_ROTATE_MB',
 )
 
 
@@ -379,7 +380,7 @@ class ContinuousCLI:
             'HPC_CARLA_SHARD_SENSORS', 'HPC_CARLA_SHARD_SIZE', 'HPC_CARLA_STAGE_ROOT',
             # Whether agents save sensor data, what the run is called, its samplers.
             'HPC_CARLA_COLLECT_DATA', 'COLLECT_DATA', 'DISABLE_DATA_COLLECTION',
-            'HPC_CARLA_RUN_ID', 'HPC_CARLA_RUN_TAG', 'METRICS_INTERVAL',
+            'HPC_CARLA_RUN_ID', 'HPC_CARLA_RUN_TAG', 'METRICS_INTERVAL', 'METRICS_ROTATE_MB',
             'WATCHDOG_ENABLED', 'WATCHDOG_INTERVAL', 'WATCHDOG_STALL', 'WATCHDOG_COOLDOWN',
             # Failure handling: launch-failure budget, fast-failure back-off,
             # server restart after a simulator failure, per-GPU HOME mode.

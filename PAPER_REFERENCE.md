@@ -1700,9 +1700,14 @@ Recorded continuously into `collection_state/metrics/`:
 |--------|----------|-----------|
 | Job start/end events | `metrics/events.jsonl` | Per job |
 | CARLA server startup time | `metrics/servers/<node>/carla_pool.jsonl` | Per server start |
-| GPU utilisation | `metrics/node/<node>/gpu.jsonl` | Periodic |
-| System utilisation | `metrics/node/<node>/system.jsonl` | Periodic |
+| GPU utilisation | `metrics/node/<node>/gpu.<SLURM job>.jsonl` | Periodic (`METRICS_INTERVAL`, 2 s) |
+| System utilisation | `metrics/node/<node>/system.<SLURM job>.jsonl` | Periodic |
 | Node hardware config | `metrics/node/<node>/static.json` | Once |
+
+A GPU or system file that reaches `METRICS_ROTATE_MB` (default 100; 0 = never) is moved aside and compressed
+(`gpu.<SLURM job>.part0001.jsonl.gz`), because a node with eight GPUs writes some 0.2 GB a day.
+`export_metrics.py`, `tools/paper_artifacts.py`, `tools/plot_gpu_util.py` and
+`tools/downsample_gpu_metrics.py` read the parts together with the current file.
 
 ### Persistence savings
 

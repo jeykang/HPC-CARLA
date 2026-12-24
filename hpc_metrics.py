@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # hpc_metrics.py
 import fcntl
+import gzip
 import math
-import os, re, sys, json, time, signal, subprocess, socket
+import os, re, sys, json, shutil, time, signal, subprocess
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -371,6 +372,7 @@ class MetricsWriter:
         job_map = self._active_job_by_gpu()
         workers = self._worker_by_device(samples)
         # append JSONL
+        self._start_new_file_if_large(self._gpu_file)
         with open(self._gpu_file,"a") as f:
             for s in samples:
                 rec = dict(s)
@@ -387,8 +389,29 @@ class MetricsWriter:
                     tmp.write_text(json.dumps(rec))
                     os.replace(tmp, last)
 
+    @staticmethod
+    def _start_new_file_if_large(path):
+        """Moves a file aside, compressed, that has reached METRICS_ROTATE_MB (0: never). A node with
+        eight GPUs writes some 0.2 GB a day. tools/metrics_streams.py reads the parts together."""
+        limit = setting("METRICS_ROTATE_MB", 100.0, 0)
+        if not limit or not path.exists() or path.stat().st_size < limit * 2**20:
+            return
+        taken = [int(p.name.split(".part")[1].split(".")[0]) for p in path.parent.glob(f"{path.stem}.part*.jsonl*")]
+        part = path.with_name(f"{path.stem}.part{max(taken, default=0) + 1:04d}.jsonl")
+        os.replace(path, part)
+        compressed = Path(f"{part}.gz")
+        try:
+            with open(part, "rb") as source, gzip.open(compressed, "wb") as target:
+                shutil.copyfileobj(source, target)
+        except OSError:                 # a full disk: the part stays as it is
+            if compressed.exists():
+                compressed.unlink()
+            raise
+        part.unlink()
+
     def write_system_sample(self, sample):
         rec = dict(sample)
         rec["node"] = node_name()
+        self._start_new_file_if_large(self._sys_file)
         with open(self._sys_file,"a") as f:
             f.write(json.dumps(rec, ensure_ascii=False)+"\n")
