@@ -3,8 +3,8 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 from urllib.request import urlopen
+import uuid
 import zipfile
 
 
@@ -14,15 +14,15 @@ def install(source, destination, size=None):
     destination.parent.mkdir(exist_ok=True, parents=True)
     if destination.is_file():
         return
-    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temp:
-        path = Path(temp.name)
+    # Not made by tempfile: only its owner can read such a file, also under its final name.
+    path = destination.with_name(".%s.%s" % (uuid.uuid4().hex, destination.name))
     try:
         if Path(source).is_file():
             stream = open(source, "rb")
         else:
             stream = urlopen(source, timeout=120)
             size = size or stream.headers.get("Content-Length")
-        with stream, path.open("wb") as out:
+        with stream, path.open("xb") as out:
             shutil.copyfileobj(stream, out)
         # A connection that breaks off looks like the end of the file here.
         if size and path.stat().st_size != int(size):

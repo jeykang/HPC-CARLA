@@ -672,7 +672,7 @@ agents. **None of them has run on a cluster yet.**
   An error while an agent is taken down no longer costs the result of the route.
 - **Launcher and scripts.** `examples/run_cluster.sh` can be called from inside an interactive job and passes
   on further `sbatch` options (`SLURM_EXTRA`). A download of model weights that was cut short is noticed
-  and does not stay in place. `make_timelapses.sh`, `list_limited.sh`, `ref.sh`, `tools/generate_scenarios.py` and
+  and does not stay in place, and other users of a shared checkout can read the weights. `make_timelapses.sh`, `list_limited.sh`, `ref.sh`, `tools/generate_scenarios.py` and
   the stand-ins in `slurm-shim/` did not do what they describe.
 
 Changes to how the agents drive. They bring the pipeline closer to the original agents' code and were
