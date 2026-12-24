@@ -352,7 +352,7 @@ def test_evaluator_checkpoints_tick_errors_and_uses_night_lights(tmp_path, monke
         "srunner.scenariomanager.carla_data_provider": {},
         "srunner.scenariomanager.timer": {"GameTime": Mock()},
         "srunner.scenariomanager.watchdog": {"Watchdog": Mock()},
-        "leaderboard.scenarios.scenario_manager": {"ScenarioManager": Mock()},
+        "leaderboard.scenarios.scenario_manager": {"ScenarioManager": Mock(), "MapMissing": LookupError},
         "leaderboard.scenarios.route_scenario": {"RouteScenario": Mock(return_value=scenario)},
         "leaderboard.envs.sensor_interface": {"SensorInterface": Mock(), "SensorConfigurationInvalid": ValueError},
         "leaderboard.autoagents.agent_wrapper": {"AgentWrapper": Mock(), "AgentError": AgentError},

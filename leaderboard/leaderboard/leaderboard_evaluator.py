@@ -24,13 +24,14 @@ import pkg_resources
 import sys
 import carla
 import copy
+import errno
 import signal
 
 from srunner.scenariomanager.carla_data_provider import *
 from srunner.scenariomanager.timer import GameTime
 from srunner.scenariomanager.watchdog import Watchdog
 
-from leaderboard.scenarios.scenario_manager import ScenarioManager
+from leaderboard.scenarios.scenario_manager import MapMissing, ScenarioManager
 from leaderboard.scenarios.route_scenario import RouteScenario
 from leaderboard.envs.sensor_interface import SensorInterface, SensorConfigurationInvalid
 from leaderboard.autoagents.agent_wrapper import  AgentWrapper, AgentError
@@ -53,6 +54,11 @@ sensors_to_icons = {
 }
 
 
+# Exit statuses, known to manage_continuous.py
+MAP_MISSING = 78
+WRITE_FAILED = 74       # the results or the last sensor data of a route
+
+
 class LeaderboardEvaluator(object):
 
     """
@@ -60,6 +66,10 @@ class LeaderboardEvaluator(object):
     """
 
     ego_vehicles = []
+
+    # What _cleanup() finds when the constructor has failed
+    manager = None
+    _agent_watchdog = None
 
     # Tunable parameters
     client_timeout = 10.0  # in seconds
@@ -84,6 +94,9 @@ class LeaderboardEvaluator(object):
             self.client_timeout = float(args.timeout)
         self.client.set_timeout(self.client_timeout)
 
+        # An evaluation that was killed has left its world waiting for the next tick. If the next world
+        # is loaded in that state while a traffic manager runs, the server takes up more and more memory.
+        self._run_without_ticks(self.client.get_world())
         self.traffic_manager = self.client.get_trafficmanager(int(args.trafficManagerPort))
 
         dist = pkg_resources.get_distribution("carla")
@@ -127,6 +140,16 @@ class LeaderboardEvaluator(object):
         if hasattr(self, 'world') and self.world:
             del self.world
 
+    @staticmethod
+    def _run_without_ticks(world):
+        """
+        Set a world to asynchronous mode
+        """
+        settings = world.get_settings()
+        settings.synchronous_mode = False
+        settings.fixed_delta_seconds = None
+        world.apply_settings(settings)
+
     def _cleanup(self):
         """
         Remove and destroy all actors
@@ -135,11 +158,7 @@ class LeaderboardEvaluator(object):
         # Simulation still running and in synchronous mode?
         if self.manager and self.manager.get_running_status() \
                 and hasattr(self, 'world') and self.world:
-            # Reset to asynchronous mode
-            settings = self.world.get_settings()
-            settings.synchronous_mode = False
-            settings.fixed_delta_seconds = None
-            self.world.apply_settings(settings)
+            self._run_without_ticks(self.world)
             self.traffic_manager.set_synchronous_mode(False)
 
         if self.manager:
@@ -153,7 +172,7 @@ class LeaderboardEvaluator(object):
                 self.ego_vehicles[i] = None
         self.ego_vehicles = []
 
-        if self._agent_watchdog._timer:
+        if self._agent_watchdog and self._agent_watchdog._timer:
             self._agent_watchdog.stop()
 
         # The route indexer keeps every route's configuration for the whole
@@ -214,7 +233,13 @@ class LeaderboardEvaluator(object):
         Load a new CARLA world and provide data to CarlaDataProvider
         """
 
-        self.world = self.client.load_world(town)
+        try:
+            self.world = self.client.load_world(town)
+        except RuntimeError as e:
+            if "map not found" not in str(e):
+                raise
+            maps = sorted(name.split("/")[-1] for name in self.client.get_available_maps())
+            raise MapMissing("The CARLA server does not have the map {}. It has: {}".format(town, ", ".join(maps)))
         settings = self.world.get_settings()
         settings.fixed_delta_seconds = 1.0 / self.frame_rate
         settings.synchronous_mode = True
@@ -355,10 +380,11 @@ class LeaderboardEvaluator(object):
                 self.client.stop_recorder()
 
             self._cleanup()
-            sys.exit(-1)
+            sys.exit(MAP_MISSING if isinstance(e, MapMissing) else -1)
 
         print("\033[1m> Running the route\033[0m")
 
+        status = -1
         try:
             self.manager.run_scenario()
             if not self.manager.get_running_status():
@@ -367,10 +393,12 @@ class LeaderboardEvaluator(object):
         except AgentError:
             traceback.print_exc()
             crash_message = "Agent crashed"
-        except Exception:
+        except Exception as e:
             traceback.print_exc()
             crash_message = "Simulation crashed"
             entry_status = "Crashed"
+            if isinstance(e, MapMissing):
+                status = MAP_MISSING
 
         # Stop the scenario
         try:
@@ -396,10 +424,13 @@ class LeaderboardEvaluator(object):
             print("> {}\033[0m\n".format(e))
             traceback.print_exc()
 
+            # What CARLA raises are RuntimeErrors. This is the disk for the results and the sensor data.
+            if isinstance(e, OSError) and entry_status != "Crashed":
+                sys.exit(WRITE_FAILED)
             crash_message = "Simulation crashed"
 
         if entry_status == "Crashed" or crash_message == "Simulation crashed":
-            sys.exit(-1)
+            sys.exit(status)
 
     def run(self, args):
         """
@@ -485,14 +516,15 @@ def main():
 
     statistics_manager = StatisticsManager()
 
-    failed = False
+    failed = 0
     try:
         leaderboard_evaluator = LeaderboardEvaluator(arguments, statistics_manager)
         leaderboard_evaluator.run(arguments)
 
     except Exception as e:
         traceback.print_exc()
-        failed = True
+        disk = (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO, errno.ESTALE)
+        failed = WRITE_FAILED if getattr(e, "errno", None) in disk else 1
     finally:
         # leaderboard_evaluator may be unbound if the constructor raised.
         try:
@@ -503,7 +535,7 @@ def main():
     # Exit non-zero on failure so the orchestrator's rc check is meaningful
     # (upstream swallowed all exceptions and exited 0, masking crashes).
     if failed:
-        sys.exit(1)
+        sys.exit(failed)
 
 
 if __name__ == '__main__':

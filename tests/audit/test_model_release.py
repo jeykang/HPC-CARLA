@@ -147,7 +147,7 @@ def run_routes(tmp_path, count):
         "srunner.scenariomanager.carla_data_provider": NS(CarlaDataProvider=NS(cleanup=lambda: None)),
         "srunner.scenariomanager.timer": NS(GameTime=Mock()),
         "srunner.scenariomanager.watchdog": NS(Watchdog=Mock()),
-        "leaderboard.scenarios.scenario_manager": NS(ScenarioManager=Mock()),
+        "leaderboard.scenarios.scenario_manager": NS(ScenarioManager=Mock(), MapMissing=LookupError),
         "leaderboard.scenarios.route_scenario": NS(RouteScenario=scenario),
         "leaderboard.envs.sensor_interface": NS(SensorInterface=Mock(), SensorConfigurationInvalid=ValueError),
         "leaderboard.autoagents.agent_wrapper": NS(AgentWrapper=Mock(), AgentError=AgentError),
