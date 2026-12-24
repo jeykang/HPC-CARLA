@@ -284,7 +284,7 @@ def test_model_comparison_names_models_that_predict_nothing(monkeypatch, capsys)
     results = iter([dict(label="all-agents", ll_null=0.70, ll_sc=1.06, ll_mu=0.74, auc_sc=0.49, auc_mu=0.52),
                     dict(label="tcp", ll_null=0.70, ll_sc=0.72, ll_mu=0.66, auc_sc=0.55, auc_mu=0.60)])
     monkeypatch.setattr(comparison, "evaluate", lambda rows, label: next(results))
-    assert comparison.main(["--min-n", "1"]) == 0
+    assert comparison.main(["--csv", __file__, "--min-n", "1"]) == 0
     verdict = capsys.readouterr().out.split("VERDICT")[1]
     assert "better than the base failure rate on held-out log-loss: scalar 0/2, multi-axis 1/2 groups" in verdict
     assert "beats scalar on held-out log-loss    : 2/2" in verdict and "BOTH, and the base rate: 1/2" in verdict
@@ -402,6 +402,42 @@ def test_previous_allocation_does_not_add_to_boot_count(tmp_path, server, monkey
     with (tmp_path / "figL4_server_boots_current.csv").open() as fp:
         count = sum(int(row["server_boots"]) for row in csv.DictReader(fp))
     expect(count, 1, "successful launches in allocation 106")
+
+
+# With a mistyped path these tools replaced the files of an earlier run by empty ones and reported success.
+# "{}" stands for a state directory that does not exist, "out" for that of the earlier files.
+@pytest.mark.parametrize("command, files", [
+    ("tools/harvest_results.py --queue {}/job_queue.json --out-dir out",
+     ["per_route_results.csv", "per_route_results.json", "result_files_in_doubt.csv"]),
+    ("export_metrics.py --state-dir {} --out-prefix out/metrics", ["metrics_gpu.csv", "metrics_system.csv"]),
+    ("tools/figure_data_export.py --state {} --logs {} --harvest {}/per_route_results.csv --out out",
+     ["per_route_results.csv", "figL5_outcome_taxonomy.csv", "README.md"]),
+    ("tools/difficulty_validation.py --state-root {} --outdir out", ["difficulty_validation.md"]),
+    ("tools/difficulty_validation.py --per-route {}/per_route_results.csv --outdir out", ["difficulty_validation.md"]),
+    ("tools/classify_outcomes.py --state-root {} --dataset {} --json out/outcomes.json", ["outcomes.json"]),
+    ("tools/difficulty_model_comparison.py --csv {}/per_route_results.csv", []),
+    ("tools/gpu_hours_audit.py --queue {}/job_queue.json", []),
+])
+def test_a_tool_without_data_leaves_earlier_files_alone(tmp_path, command, files):
+    (tmp_path / "out").mkdir()
+    for name in files:
+        (tmp_path / "out" / name).write_text("of an earlier run")
+    script, *options = command.format(*["mistyped"] * 3).split()
+    result = subprocess.run([sys.executable, str(ROOT / script), *options], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode != 0, result.stdout
+    assert "Traceback" not in result.stderr, result.stderr
+    assert "mistyped" in result.stderr + result.stdout, "the path without data is named"
+    expect({path.name: path.read_text() for path in (tmp_path / "out").iterdir()}, dict.fromkeys(files, "of an earlier run"), "files")
+
+
+# The bundle has a copy of the harvest. Made in the harvest's own directory, it emptied the harvest.
+def test_figure_data_beside_the_harvest(tmp_path):
+    harvest = tmp_path / "per_route_results.csv"
+    text = "job_id,attempt_id,agent,status\n1,a,tcp,Completed\n"
+    harvest.write_text(text)
+    subprocess.run([sys.executable, str(ROOT / "tools/figure_data_export.py"), "--state", str(tmp_path), "--logs", str(tmp_path),
+                    "--harvest", str(harvest), "--out", str(tmp_path)], check=True, capture_output=True)
+    expect(harvest.read_text(), text, "harvest")
 
 
 # Audit #5: measured savings require measured boots for the supplied queue.

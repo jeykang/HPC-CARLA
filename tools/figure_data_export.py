@@ -21,7 +21,7 @@ Usage:
 If the harvest CSV is missing, run `python3 tools/harvest_results.py` first
 (it writes paper_artifacts/per_route_results.csv).
 """
-import argparse, csv, glob, json, os, re, sys, collections
+import argparse, csv, glob, json, os, re, shutil, sys, collections
 from datetime import datetime, timedelta, timezone
 
 
@@ -193,7 +193,7 @@ def build_2b(jobs, evals_per_job, out_dir):
 def build_L5(outcome, by_agent, log_glob, out_dir):
     # (a) leaderboard route-outcome taxonomy (primary)
     tp = os.path.join(out_dir, "figL5_outcome_taxonomy.csv")
-    total = sum(outcome.values()) or 1
+    total = sum(outcome.values())
     with open(tp, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["outcome", "count", "pct_of_route_evals"])
@@ -434,22 +434,23 @@ def main():
     ap.add_argument("--harvest", default="paper_artifacts/per_route_results.csv")
     a = ap.parse_args()
 
-    os.makedirs(a.out, exist_ok=True)
     log_glob = os.path.join(a.logs, "worker_*.log")
 
     jobs = load_terminal_jobs(a.state)
     evals_per_job, outcome, by_agent, rows = load_harvest(a.harvest)
     if not rows:
-        print(f"No route results in {a.harvest}: run python3 tools/harvest_results.py first", file=sys.stderr)
+        print(f"error: no route results in {a.harvest}: run python3 tools/harvest_results.py first", file=sys.stderr)
+        return 1
+    os.makedirs(a.out, exist_ok=True)
 
     n_hours, n_jobs, attributed = build_2b(jobs, evals_per_job, a.out)
     total_evals, exc = build_L5(outcome, by_agent, log_glob, a.out)
     boots, n_hist = build_L4(log_glob, a.state, a.out, a.allocation)
 
-    # copy the harvest for reference
-    if os.path.exists(a.harvest):
-        with open(a.harvest) as src, open(os.path.join(a.out, "per_route_results.csv"), "w") as dst:
-            dst.write(src.read())
+    # copy the harvest for reference, unless it is in this directory itself
+    copy = os.path.join(a.out, "per_route_results.csv")
+    if not (os.path.exists(copy) and os.path.samefile(a.harvest, copy)):
+        shutil.copyfile(a.harvest, copy)
 
     with open(os.path.join(a.out, "README.md"), "w") as f:
         f.write(README.replace("@TOTAL@", str(len(rows))))
@@ -463,7 +464,8 @@ def main():
           % (total_evals, len(outcome), exc))
     print("Fig L4 : current boots per gpu=%s" % boots)
     print("Fig L4 : %d historical carla_pool events" % n_hist)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

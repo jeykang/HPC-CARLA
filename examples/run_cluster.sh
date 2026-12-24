@@ -79,11 +79,13 @@ show() {      # show <title> <command...>: one part of `summary`; the others fol
 }
 save() {      # save <file> <command...>: one file of the export; says why when it cannot be made
   local file="$OUT/$1"; shift
-  if ! "$@" > "$file" 2>&1; then
+  if ! "$@" > "$file.part" 2>&1; then
     echo "  [FAILED] $*" >&2
-    tail -n 5 "$file" | sed 's/^/      /' >&2
+    tail -n 5 "$file.part" | sed 's/^/      /' >&2
+    rm -f "$file.part"
     return 1
   fi
+  mv "$file.part" "$file"
 }
 
 case "${1:-help}" in
@@ -183,6 +185,12 @@ PYWEIGHTS
   export)
     OUT="results/${CLUSTER_NAME}"; mkdir -p "$OUT"
     echo "== exporting labeled bundle to $OUT/ =="
+    # per-ROUTE harvest is the primary comparison artifact (-> $OUT/per_route_results.csv). A campaign
+    # without results ends here, and the bundle of an earlier one stays as it is. Otherwise that one's
+    # files go, so that none is taken for this campaign's if a step below fails.
+    save harvest_summary.txt       python3 tools/harvest_results.py --out-dir "$OUT"
+    for file in cluster_meta.txt collection_results.json verification_report.txt outcomes.txt sim_ratio.txt \
+                difficulty_validation.md; do rm -f "$OUT/$file"; done
     # hardware/run metadata for the comparison
     { echo "cluster_name: $CLUSTER_NAME"
       echo "nodes: $SLURM_NODES   gpus_per_node: $SLURM_GPUS_PER_NODE"
@@ -191,8 +199,6 @@ PYWEIGHTS
       echo "gpu_model:"; command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | sort -u | sed 's/^/  /' || echo "  (nvidia-smi unavailable on login node — fill in your GPU model)"
     } > "$OUT/cluster_meta.txt"
     python3 continuous_cli.py export --output "$OUT/collection_results.json"
-    # per-ROUTE harvest is the primary comparison artifact (-> $OUT/per_route_results.csv)
-    save harvest_summary.txt       python3 tools/harvest_results.py --out-dir "$OUT"
     save verification_report.txt   python3 tools/verification_report.py
     save outcomes.txt              python3 tools/classify_outcomes.py
     save sim_ratio.txt             python3 tools/parse_sim_ratio.py "${LOG_DIR:-logs}/worker_*.log" \

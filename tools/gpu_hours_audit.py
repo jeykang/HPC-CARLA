@@ -37,10 +37,13 @@ def main():
     ap.add_argument("--completed", default="collection_state/completed_jobs.prezerowsmoke_20260715.json")
     ap.add_argument("--boots", type=int, help="Observed successful boots for the supplied campaign")
     ap.add_argument("--time-limit", type=int, default=int(os.environ.get("JOB_TIMEOUT_SEC") or 3600), metavar="SECONDS",
-                    help="the campaign's time limit for an attempt (default: $JOB_TIMEOUT_SEC or 3600)")
+                    help="time limit of the attempts that have none on record (default: $JOB_TIMEOUT_SEC or 3600)")
     a = ap.parse_args()
     if a.boots is not None and a.boots < 0:
         ap.error("--boots must be nonnegative")
+
+    if not os.path.exists(a.queue):
+        ap.error("%s does not exist: name the campaign's job_queue.json with --queue" % a.queue)
 
     q = _load(a.queue)
     byid = {attempt_key(j): j for j in q}
@@ -66,20 +69,21 @@ def main():
                                            statistics.mean(durs), statistics.median(durs)))
 
     # DEFENSIBLE active compute: per attempt = min(duration or span, time limit)
-    comp, died = [], []
+    comp, died, limits = [], [], []
     for j in term:
-        d = j.get("duration")
+        d, limit = j.get("duration"), j.get("timeout_sec") or a.time_limit
         s, e, seen = (_parse(j.get(key)) for key in ("start_time", "end_time", "reclaimed_at"))
+        limits.append(limit)
         if isinstance(d, (int, float)):
-            comp.append(min(d, a.time_limit))
+            comp.append(min(d, limit))
         elif s and e and e > s:
-            comp.append(min((e - s).total_seconds(), a.time_limit))
+            comp.append(min((e - s).total_seconds(), limit))
         elif s and seen and seen > s:
-            died.append(min((seen - s).total_seconds(), a.time_limit))
-    limit_h = a.time_limit / 3600
-    print("\n>>> ACTIVE GPU-COMPUTE = %.1f GPU-h  (sum of observed attempt walltimes capped at %.3gh; "
+            died.append(min((seen - s).total_seconds(), limit))
+    print("\n>>> ACTIVE GPU-COMPUTE = %.1f GPU-h  (sum of observed attempt walltimes capped at %s; "
           "mean %.2f h/attempt over %d timed attempts; ceiling %.0f h)"
-          % (sum(comp) / 3600, limit_h, (statistics.mean(comp) if comp else 0) / 3600, len(comp), len(term) * limit_h))
+          % (sum(comp) / 3600, " or ".join("%.3gh" % (limit / 3600) for limit in sorted(set(limits))) or "their limit",
+             (statistics.mean(comp) if comp else 0) / 3600, len(comp), sum(limits) / 3600))
     if died:
         print("    and at most %.1f GPU-h more in %d attempts whose worker died, so that their end is not known"
               % (sum(died) / 3600, len(died)))

@@ -166,7 +166,8 @@ def test_ready_bundle_requires_successful_exports(bundle, child):
         failed_child=child, real_child=child if child.endswith("difficulty_validation.py") else None
     )
     assert child in result.stderr or child == "continuous_cli.py", "the step that failed is named"
-    assert (dest / "cluster_meta.txt").read_text().startswith("cluster_name: fixture")
+    if child != "tools/harvest_results.py":       # that one comes first
+        assert (dest / "cluster_meta.txt").read_text().startswith("cluster_name: fixture")
     ready = result.returncode == 0 and "bundle ready" in result.stdout
     detail = "failed required export " + child
     if ready and child.endswith("difficulty_validation.py"):
@@ -197,6 +198,25 @@ def test_bundle_without_worker_logs(bundle):
     assert result.returncode == 0 and "bundle ready" in result.stdout, result.stderr
     assert "goes without the simulation speed" in result.stderr
     expect((dest / "difficulty_validation.md").exists(), True, "report made after it")
+
+
+# An export of a campaign without results emptied the bundle of the one before. Files that a later
+# campaign does not have stayed in the bundle and passed for its own.
+def test_bundle_is_about_one_campaign(bundle, tmp_path):
+    dest = tmp_path / "results/fixture"
+    dest.mkdir(parents=True)
+    earlier = ["cluster_meta.txt", "harvest_summary.txt", "outcomes.txt", "per_route_results.csv", "sim_ratio.txt", "my_notes.txt"]
+    for name in earlier:
+        (dest / name).write_text("of an earlier campaign")
+    result, _dest = bundle(failed_child="tools/harvest_results.py")
+    assert result.returncode != 0 and "[FAILED] python3 tools/harvest_results.py" in result.stderr
+    expect({path.name: path.read_text() for path in dest.iterdir()}, dict.fromkeys(earlier, "of an earlier campaign"), "bundle")
+
+    result, _dest = bundle(failed_child="tools/parse_sim_ratio.py")
+    assert result.returncode == 0, result.stderr
+    names = {path.name for path in dest.iterdir()}
+    expect(("sim_ratio.txt" in names, "sim_ratio.txt.part" in names, "my_notes.txt" in names), (False, False, True), "files left")
+    assert (dest / "outcomes.txt").read_text() != "of an earlier campaign"
 
 
 @pytest.fixture

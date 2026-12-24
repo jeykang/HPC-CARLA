@@ -449,6 +449,14 @@ def test_gpu_hours_follow_the_time_limit_and_name_dead_workers(manager, monkeypa
     output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
     assert "at most 2.0 GPU-h more in 1 attempts whose worker died" in output
 
+    # Attempts have their limit on record. It counts, not the one of the shell in which the tool runs.
+    monkeypatch.delenv("JOB_TIMEOUT_SEC")
+    attempts[0]["timeout_sec"] = 5400
+    write_jobs(manager.completed_file, attempts)
+    expect(active_hours(manager), 2.5, "GPU hours with the limit on record")
+    output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    assert "capped at 1h or 1.5h" in output and "ceiling 4 h" in output, output
+
 
 # Fig 2b took each attempt's routes from the harvest, which has every route once: the hours in which
 # an attempt repeated routes, or was reclaimed later, showed no routes and no busy GPU.

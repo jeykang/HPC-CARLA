@@ -683,6 +683,13 @@ def test_paper_tables_are_about_the_campaign_in_the_state_root(manager, tmp_path
     expect(seen, {"current": ([3], [0.25], [90], [60]), "earlier": ([1], [0.5], [10], [3600])},
            "valid routes, simulation speed, GPU load and job durations of each campaign")
 
+    # A campaign without durations left those of the one before it.
+    completed["jobs"][0].pop("duration")
+    manager.completed_file.write_text(json.dumps(completed))
+    out = tmp_path / "earlier"
+    assert paper_artifacts.main(["--dataset", "dataset", "--state-root", str(manager.state_dir), "--outdir", str(out)]) == 0
+    expect(sorted(path.name for path in out.glob("job_duration*")), ["job_durations.csv"], "tables of the durations")
+
     # A mistyped --dataset gave a set of empty tables.
     capsys.readouterr()
     assert paper_artifacts.main(["--dataset", "elsewhere", "--state-root", str(earlier), "--outdir", "empty"]) == 1

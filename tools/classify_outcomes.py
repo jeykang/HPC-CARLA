@@ -412,7 +412,7 @@ def main(argv):
     print_report(per_agent)
     if campaign_note():
         print(campaign_note())
-    if args.json:
+    if args.json and per_agent:
         serial = {a: {"outcomes": dict(v["outcomes"]), "runs": v["runs"],
                       "n_scores": len(v["scores"]),
                       "mean_score": (sum(v["scores"]) / len(v["scores"])) if v["scores"] else None}

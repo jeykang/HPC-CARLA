@@ -770,7 +770,6 @@ def print_summary(rows, counters, out_paths):
     if total == 0:
         print("No route-evals harvested. (No finished jobs, or no readable "
               "results.json yet.)")
-        print(f"\nWrote {out_paths[0]}\nWrote {out_paths[1]}")
         return
 
     # ---- per-agent breakdown ----
@@ -840,12 +839,17 @@ def main(argv):
 
     jobs = load_finished_jobs(args.queue)
     rows, counters = harvest(jobs, args.dataset_dir, args.routes_dir, all_campaigns=args.all_campaigns)
-    out_paths = write_outputs(rows, args.out_dir)
+    # Without results, those of an earlier harvest stay: the path of the queue may be mistyped.
+    out_paths = write_outputs(rows, args.out_dir) if rows else ()
     print_summary(rows, counters, out_paths)
-    listing = write_doubts(counters, args.out_dir)
+    listing = write_doubts(counters, args.out_dir) if rows or counters.in_doubt else None
     if listing:
         print(f"Wrote {listing} (the result files counted above as older than the queue, "
               f"or as holding more driving than their attempt lasted)")
+    if not rows:
+        print(f"error: {args.queue} {'has no route results' if os.path.exists(args.queue) else 'does not exist'}; "
+              f"no harvest was written", file=sys.stderr)
+        return 1
     return 0
 
 

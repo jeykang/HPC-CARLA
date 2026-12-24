@@ -405,11 +405,6 @@ def render_markdown(recs, result, plot_path,
       "same sign for all of them is not a separate confirmation from each.")
     A("")
 
-    if not recs:
-        A("> **No scored completed jobs found.** Re-run once collection has "
-          "produced completions with a numeric `score_composed`.")
-        return "\n".join(L)
-
     # ---- pooled + per-agent difficulty vs score ----
     A("## Difficulty vs. score_composed")
     A("")
@@ -604,13 +599,13 @@ def main(argv):
         jobs = load_completed(state_root)
         granularity = "completed file-level job"
     recs = build_records(jobs, model)
-    if args.per_route and not recs:
-        print("No eligible scored episodes in the supplied per-route harvest.", file=sys.stderr)
+    if not recs:
+        print(f"error: no {granularity} with a score in {args.per_route or state_root}", file=sys.stderr)
         return 1
-    result = analyze(recs) if recs else {"n_scored": 0}
+    result = analyze(recs)
 
     plot_path = None
-    if not args.no_write and recs:
+    if not args.no_write:
         plot_path = make_scatter(recs, result, os.path.join(args.outdir, "difficulty_vs_score.png"))
 
     md = render_markdown(recs, result, plot_path, granularity,

@@ -182,6 +182,9 @@ def main(argv):
                     help="count every non-Completed record as a failure, including simulator "
                          "crashes and agent errors (the behaviour before those were excluded)")
     args = ap.parse_args(argv)
+    if not os.path.exists(args.csv):
+        print(f"error: {args.csv} not found — run tools/harvest_results.py first", file=sys.stderr)
+        return 2
 
     model = DifficultyModel(args.routes_dir, args.scenarios_dir)
     stats = {}

@@ -607,8 +607,14 @@ agents. **None of them has run on a cluster yet.**
   because each of their jobs has one directory.
 - **Reports on one campaign, also during a run.** Routes that a job had yet to drive counted as
   infrastructure failures. `paper_artifacts.py` took GPU load and simulation speed from every campaign
-  on the disk, and `--state-root` did not choose the campaign. Both are corrected, and the tools end with
-  an error when they find no results.
+  on the disk, and `--state-root` did not choose the campaign. Both are corrected. The simulation speed now
+  comes from the route records, so the option `--logs` is gone.
+- **Tools without data.** With a mistyped path, several tools replaced the files of an earlier run by empty
+  ones and reported success, `harvest_results.py` among them. They now end with an error and leave these
+  files as they were. `figure_data_export.py --out paper_artifacts` emptied the harvest that it copies.
+  `run_cluster.sh export` no longer mixes the files of two campaigns in one bundle.
+- **GPU hours.** `gpu_hours_audit.py` cuts each attempt at the time limit on its record, not at that of the
+  shell in which the tool runs.
 - **Figures.** `genfig.py` looked for durations, images and scores under names that nothing writes. Its
   throughput figure showed one job of an hour for any number of GPUs, and the sensor mosaic and the
   topology map were empty. These three images are removed from `paper_figures/`. A figure without data is

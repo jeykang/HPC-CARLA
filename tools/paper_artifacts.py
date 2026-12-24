@@ -202,6 +202,9 @@ def main(argv):
         print(f"No run output of this campaign under {args.dataset}", file=sys.stderr)
         return 1
     os.makedirs(args.outdir, exist_ok=True)
+    # Not every campaign has these, and those of an earlier one must not stay beside its tables.
+    for name in ("sim_ratio_overall.csv", "job_durations.csv", "job_duration_values.csv", "job_duration_concentration.csv"):
+        Path(args.outdir, name).unlink(missing_ok=True)
     summary = {}
     summary["run_dirs"] = len(rows)
     t_outcomes(rows, args.outdir)
