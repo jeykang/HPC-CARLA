@@ -600,6 +600,10 @@ agents. **None of them has run on a cluster yet.**
   only the weather is (−0.10, p = 0.002), and only for CILRS (−0.20) and Roach (−0.15). That the score does
   not justify dropping conditions still holds. Numbers:
   [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md), B1.
+- **Intervals of the failure model.** `tools/sensitivity_matrix.py` took every drive for independent, although
+  an agent mostly has the same result on a route in all weathers. With junction and scenario counts drawn at
+  random, 20 to 45% of their weights came out as significant in simulated campaigns (2.5% is the aim); now it
+  is 0 to 6%. The one weight of the final campaign that was still significant, Roach's for fog, no longer is.
 - **Which attempt counts.** Where several attempts had driven a route, the result tools took the one that
   had got through the most routes. Under a time limit that is the attempt that lost the least time, so
   its routes timed out less often: 25 to 27% in a simulation, against 36 to 37% over all attempts. The

@@ -146,7 +146,7 @@ def campaign(failure_probability, drives=2000):
     for weather in range(21):
         feat = dict(dict.fromkeys(sensitivity.FIT_AXES, 0.0), **weather_axes.axes(weather))
         failures = round(drives * failure_probability(feat))
-        rows += [{"feat": feat, "fail": float(drive < failures)} for drive in range(drives)]
+        rows += [{"feat": feat, "fail": float(drive < failures), "route": drive, "weather": weather} for drive in range(drives)]
     return rows
 
 
@@ -182,6 +182,43 @@ def test_effect_of_darkness_is_told_from_the_general_failure_rate():
 
 # The comparison of difficulty models used the same fit, and predicted that hardly
 # any drive fails where a model's inputs are close to 0.
+# Every drive counted as independent, but an agent mostly has the same result on a route in all weathers,
+# and a weather can be hard for a reason that is none of the axes. Significant by chance were 20 to 45%
+# of the weights of the routes' axes; it should be 2.5%.
+def test_intervals_allow_for_hard_routes_and_weathers():
+    from tools import sensitivity_matrix as sensitivity
+    from tools import weather_axes
+
+    def significant(seed, effect=0.0):
+        numbers = random.Random(seed)
+        hard = {("route", n): numbers.gauss(0, 1.5) for n in range(60)}
+        hard.update({("weather", n): numbers.gauss(0, 0.7) for n in range(21)})
+        rows = []
+        for route in range(60):
+            junctions = numbers.random()
+            for weather in range(21):
+                odds = math.exp(hard["route", route] + hard["weather", weather] + effect * (junctions - 0.5))
+                rows.append({"feat": dict(weather_axes.axes(weather), geom=junctions, scen=0.0), "route": route, "weather": weather,
+                             "fail": float(numbers.random() < odds / (1 + odds))})
+        axes = sensitivity.analyze_agent(rows, min_n=20)["axes"]
+        return [axis for axis, entry in axes.items() if entry.get("significant")]
+
+    by_chance = [axis for seed in range(40) for axis in significant(seed)]
+    assert by_chance.count("geom") <= 4, "significant without an effect in 40 campaigns: " + str(by_chance)
+    assert len(by_chance) - by_chance.count("geom") <= 10, "of 5 weather axes in 40 campaigns: " + str(by_chance)
+    assert "geom" in significant(0, effect=6.0), "a strong effect of the routes' axis"
+
+
+# Two routes cannot tell the effect of their length from everything else in which they differ.
+def test_no_interval_without_enough_routes():
+    from tools import sensitivity_matrix as sensitivity
+
+    rows = [dict(row, route=row["route"] % 2, feat=dict(row["feat"], geom=float(row["route"] % 2)))
+            for row in campaign(lambda feat: 0.5, drives=20)]
+    entry = sensitivity.analyze_agent(rows, min_n=20)["axes"]["geom"]
+    expect((entry["ci"], entry["significant"]), ((-math.inf, math.inf), False), "interval of the routes' axis")
+
+
 def test_model_comparison_predicts_the_general_failure_rate():
     from tools import difficulty_model_comparison as comparison
 

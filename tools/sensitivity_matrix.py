@@ -23,6 +23,12 @@ left hardly any room for failures, and the fit spread the agent's general failur
 rate over the axes: darkness came out as significant for every agent, also in
 simulated campaigns in which weather had no effect at all.
 
+THE INTERVALS allow for routes, and for weathers, that fail more or less often than
+the axes explain. An agent drives each route in up to 21 weathers, mostly with the same
+result. Before 2026-12-24 every drive counted as independent. Junction and scenario
+counts drawn at random then came out as significant in 20 to 45% of simulated campaigns
+(instead of 2.5%); now it is 0 to 6%.
+
 WHAT COUNTS AS A FAILURE. Only driving outcomes enter the fit: a route the agent
 completed (success) or failed by driving (timed out, blocked, deviated, ...).
 Route records that are simulator crashes or agent code/config errors say nothing
@@ -54,6 +60,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
 from classify_outcomes import is_driving_outcome  # noqa: E402
 from route_difficulty import DifficultyModel  # noqa: E402
+from route_geometry import geometry_ids  # noqa: E402
 
 # Fit axes: route geometry + scenario density (from the route XML), then the
 # physical weather axes (already normalised [0,1] by the harvester).
@@ -106,7 +113,7 @@ def episode_axes(row, table, model):
 
 
 def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=None):
-    """Read the harvested per-route CSV -> list of {agent, feat{axis:val}, fail}.
+    """Read the harvested per-route CSV -> list of {agent, feat{axis:val}, fail, route, weather}.
 
     Geometry and scenario exposure are joined by episode. The weather axes are
     read from the harvester's columns, falling back to recomputing from the
@@ -143,7 +150,11 @@ def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=No
                 continue
             status = (r.get("status") or "").strip().lower()
             fail = 0.0 if status.startswith("completed") else 1.0
-            rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail, "reconstruction": source})
+            # Route files have the same route under several numbers.
+            name = r.get("route_file") or "", r.get("route_id")
+            route = r.get("route_geometry_id") or geometry_ids(Path(model.routes_dir) / name[0]).get(name[1], name)
+            rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail, "reconstruction": source,
+                         "route": route, "weather": r.get("weather")})
     rows = reconstruction_sample(rows, stats, features_path is not None or bool(table))
     if stats is not None:
         stats["excluded_non_driving"] = excluded
@@ -198,11 +209,14 @@ def _solve_inv(H, g):
 
 
 # --------------------------------------------------------- noisy-OR Newton MLE
-def fit_noisy_or(X, y, iters=100, ridge=1e-8):
+def fit_noisy_or(X, y, iters=100, ridge=1e-8, alike=()):
     """Bound-constrained Newton fit of P(fail) = 1 - exp(-(base + sum_j lam_j * x_j)).
 
     Returns (lam, their standard errors, (base, its standard error)). All weights
-    are >= 0; one that is zero can re-enter the fit.
+    are >= 0; one that is zero can re-enter the fit. `alike` holds lists of labels, one
+    label per row: rows with the same label, such as the drives of one route, are not
+    independent. The standard error is the largest that any of these lists, or taking
+    all rows for independent, gives.
     """
     size = 1 + len(X[0])
     grouped = Counter(((1.0, *x), outcome) for x, outcome in zip(X, y))
@@ -265,7 +279,28 @@ def fit_noisy_or(X, y, iters=100, ridge=1e-8):
             break
     _, h = derivatives(lam)
     _, inv = _solve_inv(h, [0.0] * size)
+
+    def clustered(labels):
+        """Cluster-robust ("sandwich") standard errors."""
+        first, gradients, varies = {}, {}, [False] * size
+        for label, row, failed in zip(labels, X, y):
+            x = (1.0, *row)
+            hazard = sum(a * b for a, b in zip(x, lam))
+            slope = math.exp(-hazard) / math.expm1(-hazard) if failed else 1.0
+            start = first.setdefault(label, x)
+            gradient = gradients.setdefault(label, [0.0] * size)
+            for i, xi in enumerate(x):
+                gradient[i] += slope * xi
+                varies[i] = varies[i] or xi != start[i]
+        # A weight whose axis is the same for all rows of a label uses up one of the labels.
+        spare = len(gradients) - varies.count(False)
+        if spare <= 0:
+            return [math.inf] * size
+        return [math.sqrt(len(gradients) / spare * sum(sum(a * b for a, b in zip(line, gradient)) ** 2
+                                                       for gradient in gradients.values())) for line in inv]
+
     se = [math.sqrt(max(inv[i][i], 0)) for i in range(size)]
+    se = [max(errors) for errors in zip(se, *map(clustered, alike))]
     return lam[1:], se[1:], (lam[0], se[0])
 
 
@@ -319,7 +354,7 @@ def analyze_agent(rows, min_n):
     # fit on active axes only (keeps the Hessian well-conditioned)
     X = [[r["feat"][a] for a in active] for r in rows]
     y = [r["fail"] for r in rows]
-    lam, se, (base, base_se) = fit_noisy_or(X, y)
+    lam, se, (base, base_se) = fit_noisy_or(X, y, alike=[[r[same] for r in rows] for same in ("route", "weather")])
     out["base"] = {"lambda": base, "ci": (base - 1.96 * base_se, base + 1.96 * base_se)}
     for idx, a in enumerate(active):
         mxr, partner = confound[a]
@@ -395,6 +430,8 @@ def render(results, out_path=None, sample_note=None):
 
     # per-agent CIs (detail)
     P("\n## λ with 95% CIs on identifiable axes\n")
+    P("The intervals allow for routes and weathers that fail more or less often than the axes explain. They are "
+      "infinite if there are too few of them to tell.\n")
     for ag in agents:
         r = results[ag]
         if r.get("skip"):
