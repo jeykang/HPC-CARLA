@@ -42,7 +42,7 @@ class QueueRecord:
     def __init__(self, rows=(), campaign_id=None):
         self.campaign_id = campaign_id
         self.attempts = set()
-        starts = []
+        starts, ends, running = [], [], False
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -50,7 +50,10 @@ class QueueRecord:
             started = epoch(row.get("start_time"))
             if started is not None:
                 starts.append(started)
+            ends.extend(filter(None, (epoch(row.get("end_time")), epoch(row.get("reclaimed_at")))))
+            running = running or row.get("status") == "running"
         self.first_start = min(starts) if starts else None
+        self.last_end = max(ends) if ends and not running else None      # None: not over yet
 
 
 def queue_record(queue_path):

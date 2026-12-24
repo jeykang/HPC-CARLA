@@ -16,10 +16,12 @@ Usage:
   python3 tools/figure_data_export.py [--out paper_figures_data] \
       [--state collection_state] [--logs logs] [--harvest paper_artifacts/per_route_results.csv]
 
+--state and --logs default to $STATE_DIR and $LOG_DIR where these are set.
+
 If the harvest CSV is missing, run `python3 tools/harvest_results.py` first
 (it writes paper_artifacts/per_route_results.csv).
 """
-import argparse, csv, glob, json, os, re, collections
+import argparse, csv, glob, json, os, re, sys, collections
 from datetime import datetime, timedelta, timezone
 
 
@@ -53,8 +55,10 @@ except ImportError:  # direct script invocation
 
 def load_terminal_jobs(state_dir):
     """Union completed_jobs + job_queue; keep terminal (completed/failed) jobs
-    that have both start and end timestamps."""
-    jobs = {}
+    that have a start and an end. When an attempt ended whose worker died is not
+    known: at the latest when it was reclaimed, which can be days later, and not
+    after the longest finished attempt would have, since all have one time limit."""
+    jobs, died = {}, []
     for fn in ("completed_jobs.json", "job_queue.json"):
         p = os.path.join(state_dir, fn)
         if not os.path.exists(p):
@@ -64,7 +68,7 @@ def load_terminal_jobs(state_dir):
         for j in rows:
             if j.get("status") not in ("completed", "failed"):
                 continue
-            st, en = _parse_ts(j.get("start_time")), _parse_ts(j.get("end_time"))
+            st, en = _parse_ts(j.get("start_time")), _parse_ts(j.get("end_time") or j.get("reclaimed_at"))
             if not (st and en) or en <= st:
                 continue
             jid = j["id"]
@@ -76,7 +80,14 @@ def load_terminal_jobs(state_dir):
                 "job_id": jid, "agent": j.get("agent"), "node": j.get("node"),
                 "gpu": j.get("gpu"), "status": j.get("status"),
                 "start": st, "end": en, "duration_s": int((en - st).total_seconds()),
+                "recorded": j.get("score_n_routes"),
             }
+            if not j.get("end_time"):
+                died.append(jobs[attempt_key(j)])
+    longest = max((j["end"] - j["start"] for j in jobs.values() if j not in died), default=None)
+    for j in died:
+        if longest is not None and j["end"] - j["start"] > longest:
+            j.update(end=j["start"] + longest, duration_s=int(longest.total_seconds()))
     return jobs
 
 
@@ -107,7 +118,7 @@ def load_harvest(csv_path):
 # ----------------------------------------------------------------------------
 def build_2b(jobs, evals_per_job, out_dir):
     if not jobs:
-        return 0, 0
+        return 0, 0, 0
     js = list(jobs.values())
     t0 = min(j["start"] for j in js)
     t1 = max(j["end"] for j in js)
@@ -132,6 +143,10 @@ def build_2b(jobs, evals_per_job, out_dir):
     # terminal interval, rather than duplicating them across every retry.
     last = {j["job_id"]: j for j in sorted(js, key=lambda j: j["end"])}
     def episode_count(j):
+        # What the attempt recorded itself. The harvest has each route once, so it
+        # shows nothing for an attempt whose routes another attempt drove as well.
+        if j["recorded"] is not None:
+            return j["recorded"]
         jid = j["job_id"]
         return (evals_per_job.get((jid, j["attempt_id"]), 0)
                 + (evals_per_job.get(jid, 0) if last[jid] is j else 0))
@@ -169,7 +184,7 @@ def build_2b(jobs, evals_per_job, out_dir):
                         j["start"].strftime("%Y-%m-%dT%H:%M:%SZ"),
                         j["end"].strftime("%Y-%m-%dT%H:%M:%SZ"),
                         j["duration_s"], episode_count(j), j["attempt_id"]])
-    return len(hours), len(js)
+    return len(hours), len(js), sum(per_hour_evals.values())
 
 
 # ----------------------------------------------------------------------------
@@ -305,7 +320,10 @@ Provenance summary (read before plotting):
   active_gpu_mean, active_gpu_max, nodes_active_max`. Concurrency is a 1-minute-
   resolution sweep over terminal-job [start,end] intervals (a job occupies one GPU),
   averaged per hour — this IS the "effective active GPU count" (it drops when GPUs
-  are down/parked, without needing park markers).
+  are down/parked, without needing park markers). `route_evals` counts what each
+  attempt recorded, in the hour it ended. A route that a job repeated after a failure
+  counts each time, so the sum can exceed the harvest, which has every route once. The end
+  of an attempt whose worker died is an upper bound.
 - `fig2b_job_intervals.csv` — raw per-job intervals (`start_utc,end_utc,duration_s,
   node,gpu,status,route_evals`) so you can recompute concurrency any other way.
 - **Suggested plot:** scatter `active_gpu_mean` (x) vs `route_evals` (y), one point
@@ -315,7 +333,7 @@ Provenance summary (read before plotting):
 ### Fig L5 — failure taxonomy (tracker item 14)
 - `figL5_outcome_taxonomy.csv` — leaderboard per-route outcome (`Completed`,
   `Failed - Agent timed out`, `... deviated`, `... got blocked`, `... Simulation
-  crashed`) with counts and % of the 1648 route-evals. **Primary taxonomy.**
+  crashed`) with counts and % of the @TOTAL@ route-evals. **Primary taxonomy.**
 - `figL5_outcome_by_agent.csv` — outcome x agent matrix (stacked-bar ready).
 - `figL5_exceptions_from_logs.csv` — Python exception classes seen in worker logs.
 - **Suggested plot:** horizontal bar of `figL5_outcome_taxonomy`, or a per-agent
@@ -328,7 +346,7 @@ Provenance summary (read before plotting):
   (current). See provenance caveat above re: which run.
 
 ### Reference
-- `per_route_results.csv` — the full n=1648 harvest (one row per route-eval) this
+- `per_route_results.csv` — the full n=@TOTAL@ harvest (one row per route-eval) this
   bundle was aggregated from, in case you want a different cut.
 
 ## Building
@@ -411,8 +429,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--allocation", help="SLURM allocation for the current boot table")
     ap.add_argument("--out", default="paper_figures_data")
-    ap.add_argument("--state", default="collection_state")
-    ap.add_argument("--logs", default="logs")
+    ap.add_argument("--state", default=os.environ.get("STATE_DIR") or "collection_state")
+    ap.add_argument("--logs", default=os.environ.get("LOG_DIR") or "logs")
     ap.add_argument("--harvest", default="paper_artifacts/per_route_results.csv")
     a = ap.parse_args()
 
@@ -421,8 +439,10 @@ def main():
 
     jobs = load_terminal_jobs(a.state)
     evals_per_job, outcome, by_agent, rows = load_harvest(a.harvest)
+    if not rows:
+        print(f"No route results in {a.harvest}: run python3 tools/harvest_results.py first", file=sys.stderr)
 
-    n_hours, n_jobs = build_2b(jobs, evals_per_job, a.out)
+    n_hours, n_jobs, attributed = build_2b(jobs, evals_per_job, a.out)
     total_evals, exc = build_L5(outcome, by_agent, log_glob, a.out)
     boots, n_hist = build_L4(log_glob, a.state, a.out, a.allocation)
 
@@ -432,13 +452,13 @@ def main():
             dst.write(src.read())
 
     with open(os.path.join(a.out, "README.md"), "w") as f:
-        f.write(README)
+        f.write(README.replace("@TOTAL@", str(len(rows))))
     with open(os.path.join(a.out, "build_figures.py"), "w") as f:
         f.write(BUILD)
 
     print("=== figure data bundle written to %s/ ===" % a.out)
-    print("Fig 2b : %d hourly rows, %d terminal jobs, %d route-evals attributed"
-          % (n_hours, n_jobs, sum(evals_per_job.values())))
+    print("Fig 2b : %d hourly rows, %d terminal jobs, %d recorded routes attributed (%d in the harvest)"
+          % (n_hours, n_jobs, attributed, len(rows)))
     print("Fig L5 : %d route-evals across %d outcome classes; log exceptions=%s"
           % (total_evals, len(outcome), exc))
     print("Fig L4 : current boots per gpu=%s" % boots)

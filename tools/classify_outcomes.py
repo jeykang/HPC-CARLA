@@ -25,10 +25,12 @@ Data sources (per run dir <agent>/weather_N/map_NN/<route>/):
 
 A job that ran more than once left one such directory per attempt: the latest at
 that path, the others under .previous_attempts/. Each of its routes is counted
-once, with the record that record_rank() prefers.
+once, with the record that record_rank() prefers. Of a job that is running, or
+that waits to be driven again, only the routes that have a record are counted:
+the others are not lost yet.
 
 Usage:
-  python3 tools/classify_outcomes.py [--dataset DIR] [--json OUT]
+  python3 tools/classify_outcomes.py [--dataset DIR] [--state-root DIR] [--json OUT]
   python3 tools/classify_outcomes.py --paths results/simulation_results.2n16g.json
 """
 import argparse
@@ -88,30 +90,33 @@ def is_driving_outcome(status):
     return classify_route(status) in ("valid_pass", "valid_fail")
 
 
-def record_rank(status, routes_done, records):
+def record_rank(status, age):
     """Which record of a route to keep when several attempts have one: the highest.
+    `age` is larger the earlier the attempt was.
 
-    A route that was driven comes before one that was not. A setup error or a
-    simulator crash says nothing about the driving, however many routes its
-    attempt went through. Otherwise the attempt that went through more routes
-    comes first, so that one attempt speaks for as many routes as possible.
+    A route that was driven comes before one that was not: a setup error or a
+    simulator crash says nothing about the driving. Of the attempts that drove
+    it the first counts. The one that got furthest must not be preferred: under
+    a time limit that is the one that lost the least time, so with the fewest
+    timed-out routes, and the agent would look better than it is. If no attempt
+    drove the route, the last says what stands in the way now.
     """
-    return is_driving_outcome(status), routes_done, records
+    driven = is_driving_outcome(status)
+    return driven, age if driven else -age
 
 
 def merge_results(attempts):
     """One results.json dict from those of a job's attempts (newest first)."""
     best, total, entries = {}, 0, []
-    for results in attempts:
+    for age, results in enumerate(attempts):
         cp = results.get("_checkpoint") or {}
         records = cp.get("records") or []
         progress = cp.get("progress") or []
-        done, expected = progress if len(progress) == 2 else (len(records), len(records))
-        total = max(total, expected)
+        total = max(total, progress[1] if len(progress) == 2 else len(records))
         entries.append(((results.get("entry_status") or "").strip(), bool(records)))
         for record in records:
             route = record.get("route_id"), record.get("index")
-            rank = record_rank(record.get("status"), done, len(records))
+            rank = record_rank(record.get("status"), age)
             if route not in best or rank > best[route][0]:
                 best[route] = rank, record
     # "Rejected" speaks for every route of the job, unless another attempt got to a
@@ -124,14 +129,16 @@ def merge_results(attempts):
     }
 
 
-def classify_results(results):
+def classify_results(results, unfinished=False):
     """Classify a parsed results.json dict.
 
     Returns dict: outcomes Counter, scores list (composed over valid routes),
-    entry_status, expected, recorded.
+    speeds list (game time / system time of each recorded route), entry_status,
+    expected, recorded, waiting (routes without a record of a job that is
+    `unfinished`).
     """
     out = Counter()
-    scores = []
+    scores, speeds = [], []
     entry = (results.get("entry_status") or "").strip()
     cp = results.get("_checkpoint", {}) or {}
     records = cp.get("records", []) or []
@@ -141,8 +148,8 @@ def classify_results(results):
     # Whole-run agent-setup rejection: no usable evaluations.
     if entry == "Rejected":
         out["agent_error"] += max(expected, 1)
-        return {"outcomes": out, "scores": scores, "entry_status": entry,
-                "expected": expected, "recorded": len(records)}
+        return {"outcomes": out, "scores": scores, "speeds": speeds, "entry_status": entry,
+                "expected": expected, "recorded": len(records), "waiting": 0}
 
     for r in records:
         cat = classify_route(r.get("status"))
@@ -151,19 +158,24 @@ def classify_results(results):
             sc = (r.get("scores") or {}).get("score_composed")
             if isinstance(sc, (int, float)):
                 scores.append(float(sc))
+        meta = r.get("meta") or {}
+        simulated, taken = meta.get("duration_game") or 0, meta.get("duration_system") or 0
+        if simulated > 0 and taken > 0:        # both are -1 for a route that did not start
+            speeds.append(simulated / taken)
 
     # Routes that should have run but have no record => run was cut short (infra).
     missing = max(0, expected - len(records))
-    if missing:
+    if missing and not unfinished:
         out["infra_fail"] += missing
-    return {"outcomes": out, "scores": scores, "entry_status": entry,
-            "expected": expected, "recorded": len(records)}
+    return {"outcomes": out, "scores": scores, "speeds": speeds, "entry_status": entry,
+            "expected": expected, "recorded": len(records), "waiting": missing if unfinished else 0}
 
 
-def classify_run(attempts):
+def classify_run(attempts, unfinished=False):
     """Classify one job by the directories of its attempts (newest first),
     preferring results.json, falling back to run_summary.json (coarse
     ran-vs-infra) when the leaderboard wrote no checkpoint in any of them.
+    `unfinished`: the job is running or will be driven again.
     """
     def read_all(name):
         contents = (_read_json(os.path.join(directory, name)) for directory in attempts)
@@ -171,25 +183,28 @@ def classify_run(attempts):
 
     results = read_all("results.json")
     if results:
-        info = classify_results(results[0] if len(results) == 1 else merge_results(results))
+        info = classify_results(results[0] if len(results) == 1 else merge_results(results), unfinished)
         info["source"] = "results.json"
         return info
 
     # Degraded mode: no leaderboard checkpoint. Use run_summary global_steps.
     summaries = read_all("run_summary.json")
     out = Counter()
+    if unfinished:
+        return {"outcomes": out, "scores": [], "speeds": [], "entry_status": "unfinished",
+                "expected": 1, "recorded": 0, "waiting": 1, "source": "none"}
     if not summaries:
         out["infra_fail"] += 1
-        return {"outcomes": out, "scores": [], "entry_status": "no_output",
-                "expected": 1, "recorded": 0, "source": "none"}
+        return {"outcomes": out, "scores": [], "speeds": [], "entry_status": "no_output",
+                "expected": 1, "recorded": 0, "waiting": 0, "source": "none"}
     steps = [summary.get("global_steps", -1) for summary in summaries]
     if any(isinstance(gs, int) and gs > 0 for gs in steps):
         out["ran_no_metrics"] += 1            # agent ticked but no scored result
     else:
         out["infra_fail"] += 1                # never ticked => infra
-    return {"outcomes": out, "scores": [], "entry_status": "run_summary_only",
+    return {"outcomes": out, "scores": [], "speeds": [], "entry_status": "run_summary_only",
             "expected": 1, "recorded": 1 if out.get("ran_no_metrics") else 0,
-            "source": "run_summary.json"}
+            "waiting": 0, "source": "run_summary.json"}
 
 
 def _agent_of(run_dir, dataset_root):
@@ -202,12 +217,18 @@ def _agent_of(run_dir, dataset_root):
 LAST_SCAN = {"campaign_id": None, "other_campaign": 0, "first_start": None, "older": 0}
 
 
+def default_state_dir():
+    """Where the scheduler keeps the campaign, by the same variables."""
+    return os.environ.get("STATE_DIR") or os.path.join(
+        os.environ.get("PROJECT_ROOT") or os.getcwd(), "collection_state")
+
+
 def _written_by(manifest):
     """Which campaign's job a manifest belongs to. Job ids restart at every `reset`."""
     return manifest.get("campaign_id") or ("no campaign id", manifest.get("job_id"))
 
 
-def discover_runs(dataset_root, all_campaigns=False):
+def discover_runs(dataset_root, all_campaigns=False, state_dir=None):
     """{run directory: directories of the job's attempts, newest first}.
 
     A bounded glob of the <agent>/weather_*/map_*/<route>/ dirs holding output
@@ -223,16 +244,23 @@ def discover_runs(dataset_root, all_campaigns=False):
     record are left out (attempt_history.written_before_queue). With
     `all_campaigns=True`, and when no queue is found, every run directory is
     returned, with the attempts of the campaign that ran the job last.
+
+    `state_dir` holds the campaign's job_queue.json: the current one unless it
+    is given, for example one that `reset` put away under previous_queues/.
     """
     found, skipped, older = defaultdict(list), 0, 0
-    queue_path = os.path.join(os.environ.get("STATE_DIR", os.path.join(
-        os.environ.get("PROJECT_ROOT", os.getcwd()), "collection_state")), "job_queue.json")
-    queue = _read_json(queue_path) or {}
+    queue_path = os.path.join(state_dir or default_state_dir(), "job_queue.json")
+    queue = _read_json(queue_path)
+    LAST_SCAN["no_queue"] = None if queue is not None or all_campaigns else queue_path
+    queue = queue or {}
     jobs = queue.get("jobs", []) if isinstance(queue, dict) else queue
     campaign = None
     if isinstance(queue, dict) and not all_campaigns:
         campaign = queue.get("campaign_id") or None
-    live = {j.get("attempt_id") for j in jobs if isinstance(j, dict) and j.get("status") == "running"}
+    jobs = [job for job in jobs if isinstance(job, dict)]
+    live = {job.get("attempt_id") for job in jobs if job.get("status") == "running"}
+    unfinished = {job.get(key) for job in jobs if job.get("status") in ("running", "pending")
+                  for key in ("attempt_id", "previous_attempt_id")} - {None}
     record = None if all_campaigns or campaign else queue_record(queue_path)
 
     for archived in (False, True):
@@ -265,14 +293,37 @@ def discover_runs(dataset_root, all_campaigns=False):
         latest = next((_written_by(manifest) for _, _, manifest in attempts if manifest), None)
         runs[run_dir] = [directory for _, directory, manifest in attempts
                          if not manifest or _written_by(manifest) == latest]
+    LAST_SCAN["unfinished"] = {run_dir for run_dir, attempts in found.items()
+                               if any(manifest.get("attempt_id") in unfinished for _, _, manifest in attempts)}
+    LAST_SCAN["waiting"] = 0
     return runs
 
 
+def classified_runs(dataset_root, all_campaigns=False, state_dir=None):
+    """(run directory, its classify_run() result) of every job discover_runs() finds."""
+    for run_dir, attempts in discover_runs(dataset_root, all_campaigns, state_dir).items():
+        info = classify_run(attempts, unfinished=run_dir in LAST_SCAN["unfinished"])
+        LAST_SCAN["waiting"] += info["waiting"]
+        yield run_dir, info
+
+
 def campaign_note():
-    """One line about directories the latest scan left out, or ''."""
+    """What the latest scan left out, one line each, or ''."""
+    notes = []
+    if LAST_SCAN.get("no_queue"):
+        notes.append(f"NOTE: there is no {LAST_SCAN['no_queue']}, so the output of every campaign under the "
+                     f"dataset root was counted. Name the campaign's state directory with --state-root.")
+    if LAST_SCAN.get("waiting"):
+        jobs = len(LAST_SCAN["unfinished"])
+        notes.append(f"NOTE: {jobs} job{' is' if jobs == 1 else 's are'} running or will be driven again. Their "
+                     f"routes without a record ({LAST_SCAN['waiting']}) were not counted.")
+    if LAST_SCAN["other_campaign"] or LAST_SCAN["older"]:
+        notes.append(_left_out_note())
+    return "\n".join(notes)
+
+
+def _left_out_note():
     count = LAST_SCAN["other_campaign"] or LAST_SCAN["older"]
-    if not count:
-        return ""
     if LAST_SCAN["other_campaign"]:
         reason = f"not written by the current campaign ({LAST_SCAN['campaign_id']}, from job_queue.json)"
     else:
@@ -282,12 +333,11 @@ def campaign_note():
             f"were left out: {reason}. Pass --all-campaigns to count everything.")
 
 
-def aggregate(dataset_root, all_campaigns=False):
+def aggregate(dataset_root, all_campaigns=False, state_dir=None):
     """Classify every run dir under dataset_root; return per-agent aggregates."""
     per_agent = defaultdict(lambda: {"outcomes": Counter(), "scores": [], "runs": 0})
-    for run_dir, attempts in discover_runs(dataset_root, all_campaigns=all_campaigns).items():
+    for run_dir, info in classified_runs(dataset_root, all_campaigns, state_dir):
         agent = _agent_of(run_dir, dataset_root)
-        info = classify_run(attempts)
         per_agent[agent]["outcomes"] += info["outcomes"]
         per_agent[agent]["scores"].extend(info["scores"])
         per_agent[agent]["runs"] += 1
@@ -336,6 +386,8 @@ def main(argv):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default=os.environ.get("DATASET_DIR", "dataset"),
                     help="dataset root to scan (default: $DATASET_DIR or ./dataset)")
+    ap.add_argument("--state-root", help="directory of the campaign's job_queue.json (default: $STATE_DIR or "
+                                         "./collection_state)")
     ap.add_argument("--paths", nargs="+", help="classify specific results.json files instead")
     ap.add_argument("--json", help="write the per-agent summary as JSON to this path")
     ap.add_argument("--all-campaigns", action="store_true",
@@ -356,7 +408,7 @@ def main(argv):
                   ", ".join(f"{k}={o.get(k,0)}" for k in CATEGORIES if o.get(k)))
         return 0
 
-    per_agent = aggregate(args.dataset, all_campaigns=args.all_campaigns)
+    per_agent = aggregate(args.dataset, args.all_campaigns, args.state_root)
     print_report(per_agent)
     if campaign_note():
         print(campaign_note())
@@ -368,7 +420,7 @@ def main(argv):
         with open(args.json, "w") as f:
             json.dump(serial, f, indent=2)
         print(f"\nWrote {args.json}")
-    return 0
+    return 0 if per_agent else 1
 
 
 if __name__ == "__main__":

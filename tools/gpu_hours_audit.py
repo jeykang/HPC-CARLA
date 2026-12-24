@@ -12,15 +12,12 @@ Stdlib only. Run against the original-campaign backup (default) or any queue sta
       --queue collection_state/job_queue.prezerowsmoke_20260715.json \
       --completed collection_state/completed_jobs.prezerowsmoke_20260715.json
 """
-import argparse, json, statistics
+import argparse, collections, json, os, statistics
 from datetime import datetime
 try:
     from .attempt_history import attempt_key
 except ImportError:
     from attempt_history import attempt_key
-
-CAP_S = 3600  # JOB_TIMEOUT
-
 
 def _load(p):
     d = json.load(open(p))
@@ -39,6 +36,8 @@ def main():
     ap.add_argument("--queue", default="collection_state/job_queue.prezerowsmoke_20260715.json")
     ap.add_argument("--completed", default="collection_state/completed_jobs.prezerowsmoke_20260715.json")
     ap.add_argument("--boots", type=int, help="Observed successful boots for the supplied campaign")
+    ap.add_argument("--time-limit", type=int, default=int(os.environ.get("JOB_TIMEOUT_SEC") or 3600), metavar="SECONDS",
+                    help="the campaign's time limit for an attempt (default: $JOB_TIMEOUT_SEC or 3600)")
     a = ap.parse_args()
     if a.boots is not None and a.boots < 0:
         ap.error("--boots must be nonnegative")
@@ -52,7 +51,6 @@ def main():
         pass
     allj = list(byid.values())
 
-    import collections
     status = collections.Counter(j["status"] for j in q)
     term = [j for j in allj if j.get("status") in ("completed", "failed")]
 
@@ -60,26 +58,31 @@ def main():
     print("ATTEMPTS EXECUTED (terminal) = %d ; running = %d ; pending = %d"
           % (len(term), status.get("running", 0), status.get("pending", 0)))
 
-    # duration field (failed jobs carry it; completed are null)
+    # duration field (in July 2026 the failed jobs had it and the completed ones did not)
     durs = [j["duration"] for j in term if isinstance(j.get("duration"), (int, float))]
     if durs:
         print("\n'duration' field: present on %d/%d terminal attempts, "
               "mean=%.0fs median=%.0fs" % (len(durs), len(term),
                                            statistics.mean(durs), statistics.median(durs)))
 
-    # DEFENSIBLE active compute: per job = min(duration or span, CAP)
-    comp = []
+    # DEFENSIBLE active compute: per attempt = min(duration or span, time limit)
+    comp, died = [], []
     for j in term:
         d = j.get("duration")
+        s, e, seen = (_parse(j.get(key)) for key in ("start_time", "end_time", "reclaimed_at"))
         if isinstance(d, (int, float)):
-            comp.append(min(d, CAP_S))
-        else:
-            s, e = _parse(j.get("start_time")), _parse(j.get("end_time"))
-            if s and e and e > s:
-                comp.append(min((e - s).total_seconds(), CAP_S))
-    print("\n>>> ACTIVE GPU-COMPUTE = %.1f GPU-h  (sum of observed attempt walltimes capped at 1h; "
-          "mean %.2f h/attempt over %d timed attempts; ceiling %d h)"
-          % (sum(comp) / 3600, (statistics.mean(comp) if comp else 0) / 3600, len(comp), len(term)))
+            comp.append(min(d, a.time_limit))
+        elif s and e and e > s:
+            comp.append(min((e - s).total_seconds(), a.time_limit))
+        elif s and seen and seen > s:
+            died.append(min((seen - s).total_seconds(), a.time_limit))
+    limit_h = a.time_limit / 3600
+    print("\n>>> ACTIVE GPU-COMPUTE = %.1f GPU-h  (sum of observed attempt walltimes capped at %.3gh; "
+          "mean %.2f h/attempt over %d timed attempts; ceiling %.0f h)"
+          % (sum(comp) / 3600, limit_h, (statistics.mean(comp) if comp else 0) / 3600, len(comp), len(term) * limit_h))
+    if died:
+        print("    and at most %.1f GPU-h more in %d attempts whose worker died, so that their end is not known"
+              % (sum(died) / 3600, len(died)))
 
     # raw spans (the ~1006 occupancy proxy) + campaign wall-clock
     spans = []

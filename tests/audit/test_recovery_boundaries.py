@@ -86,6 +86,13 @@ def test_ratio_report_requires_a_measurement(tmp_path):
     assert main([str(log)]) == 0
 
 
+# A name that fits no file was listed as a log without data.
+def test_ratio_report_says_when_there_is_no_log(tmp_path, capsys):
+    from tools.parse_sim_ratio import main
+    assert main([str(tmp_path / "worker_*.log")]) != 0
+    assert f"No log file: {tmp_path}/worker_*.log" in capsys.readouterr().err
+
+
 def test_harvest_survives_retry_reservation_before_output_move(manager, tmp_path):
     from tools.harvest_results import harvest, load_finished_jobs
 

@@ -98,15 +98,24 @@ def rejected(total):
     return data
 
 
+def give_up(manager):
+    """The job has used up its attempts."""
+    jobs = read_jobs(manager.queue_file)
+    for job in jobs:
+        job["status"] = "failed"
+    write_jobs(manager.queue_file, jobs)
+
+
 # A job that crashed is repeated from its first route, and each attempt moves the
 # directory of the one before aside. The outcome tables read the latest directory
 # only: ten routes of which six had been finished came out as one valid route and
 # nine infrastructure failures. The harvest did look at every attempt, but took
 # ten failed set-ups for more progress than eight routes driven.
+# (attempts_used: how many attempts the harvested rows come from.)
 @pytest.mark.parametrize("attempts,outcomes,attempts_used", [
     ([crashed(6, 10), crashed(2, 10), crashed(1, 10)], {"valid_pass": 6, "infra_fail": 4}, 1),
     ([crashed(6, 10), None], {"valid_pass": 6, "infra_fail": 4}, 1),
-    ([crashed(6, 10), crashed(8, 10), setup_failed(10), crashed(7, 10)], {"valid_pass": 8, "agent_error": 2}, 2),
+    ([crashed(6, 10), crashed(8, 10), setup_failed(10), crashed(7, 10)], {"valid_pass": 8, "agent_error": 2}, 3),
     ([setup_failed(10), checkpoint(10, 10)], {"valid_pass": 10}, 1),
     ([crashed(6, 10), rejected(10)], {"valid_pass": 6, "infra_fail": 4}, 1),
     ([rejected(10), rejected(10)], {"agent_error": 10}, 1),
@@ -122,6 +131,7 @@ def test_every_route_counts_once_over_all_attempts(manager, tmp_path, attempts, 
         if read_jobs(manager.queue_file)[0]["status"] == "failed":
             manager.retry_failed()
         evaluate(manager, result, rc=0 if result == checkpoint(10, 10) else 1)
+    give_up(manager)
     table, (report,) = classify_outcomes.aggregate(dataset)["tcp"], verification_report.collect_rows(dataset)
     rows = harvest(manager, dataset)
     expect((dict(table["outcomes"]), table["runs"]), (outcomes, 1), "outcome table and number of runs")
@@ -143,7 +153,68 @@ def test_routes_of_earlier_attempts_survive_an_attempt_without_a_manifest(manage
     evaluate(manager, crashed(6, 10), rc=1)
     evaluate(manager, None, rc=1, after_save=lambda: (latest / "manifest.json").unlink())
     evaluate(manager, crashed(1, 10), rc=1)
+    give_up(manager)
     expect(dict(classify_outcomes.aggregate(dataset)["tcp"]["outcomes"]), {"valid_pass": 6, "infra_fail": 4}, "outcomes")
+
+
+# The routes that a job has not reached yet counted as infrastructure failures. With 442
+# routes in a file, a healthy campaign had 99 % of them for as long as it ran.
+def test_routes_still_to_be_driven_are_not_failures(manager, tmp_path):
+    from tools import classify_outcomes, verification_report
+
+    dataset, seen = tmp_path / "dataset", {}
+
+    def look(when):
+        outcomes = dict(classify_outcomes.aggregate(dataset)["tcp"]["outcomes"])
+        note = classify_outcomes.campaign_note()
+        row, = verification_report.collect_rows(dataset)
+        seen[when] = outcomes, dict(row["outcomes"]) == outcomes, "routes without a record (7) were not counted" in note
+
+    evaluate(manager, crashed(2, 10), rc=255, after_save=lambda: look("running"))
+    expect(read_jobs(manager.queue_file)[0]["status"], "pending", "the job waits for its next attempt")
+    look("waiting")
+    give_up(manager)
+    look("given up")
+    soon = {"valid_pass": 2, "infra_fail": 1}, True, True
+    expect(seen, {"running": soon, "waiting": soon, "given up": ({"valid_pass": 2, "infra_fail": 8}, True, False)},
+           "outcomes, the same in the report, routes named in the note")
+
+
+# The attempt that got furthest spoke for the routes that several attempts had driven.
+# Under the time limit that is the one with the fewest time-outs, so every table showed
+# fewer of them than the agent has.
+def test_first_attempt_that_drove_a_route_counts(manager, tmp_path):
+    from tools import classify_outcomes
+
+    def attempt(statuses, score):
+        data = checkpoint(len(statuses), 10)
+        for record, status in zip(data["_checkpoint"]["records"], statuses):
+            record.update(status=status, scores={"score_composed": score})
+        return data
+
+    dataset, late = tmp_path / "dataset", "Failed - Agent timed out"
+    evaluate(manager, attempt(["Completed", late, "Failed - Simulation crashed"], 1), rc=255)
+    evaluate(manager, attempt(["Completed"] * 4 + ["Failed - Simulation crashed"], 2), rc=255)
+    rows = {row["route_index"]: (row["status"], row["score_composed"]) for row in harvest(manager, dataset)}
+    expect([rows[route] for route in range(4)],
+           [("Completed", 1), (late, 1), ("Completed", 2), ("Completed", 2)], "harvested routes")
+    table = classify_outcomes.aggregate(dataset)["tcp"]
+    expect((dict(table["outcomes"]), sorted(table["scores"])),
+           ({"valid_pass": 3, "valid_fail": 1, "infra_fail": 1}, [1, 1, 2, 2]), "outcome table")
+
+
+# `add` can queue a condition a second time. The two jobs share one path, so each one's
+# output ends up beneath the attempts of the other, where the harvest did not look.
+def test_two_jobs_for_the_same_condition_keep_their_routes(manager, tmp_path):
+    first, = read_jobs(manager.queue_file)
+    queue = json.loads(manager.queue_file.read_text())
+    queue["jobs"].append(dict(first, id=1))
+    manager.queue_file.write_text(json.dumps(queue))
+    for size in (6, 1, 2, 1):          # they take turns: 0, 1, 0, 1
+        evaluate(manager, crashed(size, 10), rc=255)
+    expect([job["attempts"] for job in read_jobs(manager.queue_file)], [2, 2], "attempts of each job")
+    driven = [row["route_index"] for row in harvest(manager, tmp_path / "dataset") if row["status"] == "Completed"]
+    expect(driven, list(range(6)), "routes driven")
 
 
 # The archive also holds what an earlier campaign had left at the same path.
@@ -156,11 +227,14 @@ def test_attempts_of_an_earlier_campaign_are_not_mixed_in(manager, tmp_path, sco
     manager.reset_queue(["tcp"], [0], [ROUTE])
     evaluate(manager, crashed(2, 3), rc=1)
     evaluate(manager, crashed(1, 3), rc=1)
+    give_up(manager)
     if scope == "no queue":
         manager.queue_file.unlink()
     table = classify_outcomes.aggregate(dataset, all_campaigns=scope == "all campaigns")["tcp"]
     expect((dict(table["outcomes"]), table["runs"]), ({"valid_pass": 2, "infra_fail": 1}, 1), "outcomes and runs")
-    expect(classify_outcomes.campaign_note(), "", "note about output left out")
+    note = classify_outcomes.campaign_note()
+    expect("so the output of every campaign" in note, scope == "no queue", "says that the queue is missing")
+    expect("left out" in note, False, "says that output was left out")
 
 
 # Audit #1: a first-attempt checkpoint disappears across worker death and reclaim.
@@ -192,6 +266,7 @@ def test_manifest_only_failure_counts(manager, tmp_path):
     from tools import classify_outcomes
 
     assert evaluate(manager, None, rc=1) == 5
+    give_up(manager)
     groups = classify_outcomes.aggregate(tmp_path / "dataset")
     expect(sum(g["outcomes"]["infra_fail"] for g in groups.values()), 1, "failed attempted runs")
 
@@ -355,6 +430,53 @@ def test_both_execution_intervals_contribute(manager, tmp_path, same_job, report
     record_two_hours(manager, same_job)
     actual = interval_seconds(manager, tmp_path) if report == "timeline" else active_hours(manager)
     expect(actual, expected, f"{report} total for two disjoint one-hour attempts")
+
+
+# The time limit was one hour whatever the campaign's, and an attempt whose worker died left no trace.
+def test_gpu_hours_follow_the_time_limit_and_name_dead_workers(manager, monkeypatch):
+    record_two_hours(manager, same_job=False)
+    attempts = read_jobs(manager.completed_file)
+    attempts[0]["duration"] = 9000
+    attempts.append(dict(attempts[1], id=2, attempt_id="attempt-2", duration=None, status="failed", end_time=None,
+                         start_time="2026-01-01T04:00:00Z", reclaimed_at="2026-01-03T04:00:00Z"))
+    write_jobs(manager.completed_file, attempts)
+    write_jobs(manager.queue_file, attempts)
+    expect(active_hours(manager), 2.0, "GPU hours with the default limit of an hour")
+    monkeypatch.setenv("JOB_TIMEOUT_SEC", "7200")
+    expect(active_hours(manager), 3.0, "GPU hours with a limit of two hours")
+    command = [sys.executable, str(ROOT / "tools/gpu_hours_audit.py"), "--queue", str(manager.queue_file),
+               "--completed", str(manager.completed_file)]
+    output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    assert "at most 2.0 GPU-h more in 1 attempts whose worker died" in output
+
+
+# Fig 2b took each attempt's routes from the harvest, which has every route once: the hours in which
+# an attempt repeated routes, or was reclaimed later, showed no routes and no busy GPU.
+def test_hourly_throughput_counts_what_each_attempt_recorded(manager, tmp_path):
+    record_two_hours(manager, same_job=True)
+    attempts = read_jobs(manager.completed_file)
+    attempts[0].update(score_n_routes=6)
+    attempts[1].update(score_n_routes=4)
+    died = dict(attempts[0], attempt_id="attempt-2", attempts=3, score_n_routes=3, duration=None, end_time=None,
+                start_time="2026-01-01T03:00:00Z", reclaimed_at="2026-01-05T00:00:00Z")
+    write_jobs(manager.completed_file, [*attempts, died])
+    harvest = tmp_path / "per_route_results.csv"
+    with harvest.open("w", newline="") as target:
+        rows = csv.writer(target)
+        rows.writerow(["job_id", "attempt_id", "agent", "status"])
+        rows.writerows([attempts[0]["id"], f"attempt-{number}", "tcp", "Completed"] for number in (0, 0, 0, 0, 0, 0, 1))
+    result = subprocess.run([sys.executable, str(ROOT / "tools/figure_data_export.py"), "--harvest", str(harvest),
+                             "--logs", str(tmp_path / "logs"), "--out", str(tmp_path / "figures")],
+                            capture_output=True, text=True, env=dict(os.environ, STATE_DIR=str(manager.state_dir)))
+    expect(result.returncode, 0, "exit status")
+    with (tmp_path / "figures/fig2b_hourly.csv").open() as source:
+        hours = [(row["hour_utc"][11:13], int(row["route_evals"]), row["active_gpu_max"]) for row in csv.DictReader(source)]
+    # The end of the third attempt is not known: the longest of the others took an hour.
+    expect(hours, [("00", 0, "1"), ("01", 6, "1"), ("02", 4, "0"), ("03", 0, "1"), ("04", 3, "0")],
+           "recorded routes and busy GPUs in each hour")
+    assert "13 recorded routes attributed (7 in the harvest)" in result.stdout
+    readme = (tmp_path / "figures/README.md").read_text()
+    assert "n=7 harvest" in readme and "1648" not in readme and "@" not in readme
 
 
 def test_harvest_multiset_is_invariant_to_terminal_status_and_order(tmp_path):

@@ -39,7 +39,8 @@ We enumerate the expected paths from the job records (NOT by walking the huge
 
 Rows carry the status of the latest finished attempt. A retry archives the previous
 directory and starts a fresh one. For jobs with attempt IDs the harvester also
-follows the retry archive chain and checks each manifest. Checkpoints from\nrunning or reclaimed jobs are included as soon as the evaluator saves them.
+follows the retry archive chain and checks each manifest. Checkpoints from
+running or reclaimed jobs are included as soon as the evaluator saves them.
 
 RESULTS.JSON FORMAT (confirmed against real files on 2026-07-07)
 ---------------------------------------------------------------
@@ -403,14 +404,12 @@ def _doubts(job, record, manifest, abspath, driven):
 def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
     """Harvest saved route records from active and archived checkpoints.
 
-    Dedupe key: (agent, weather, town, route_file, route_id, route_index, repeat). When the
-    same route-eval recurs across resumes/retries (same condition -> same file,
-    or a retry that overwrote the file), keep a record of the route being driven
-    over a setup error or simulator crash, then the record from the
-    FURTHEST-PROGRESSED file (largest ``_checkpoint.progress[0]``), tie-broken by
-    more records (classify_outcomes.record_rank). ``repeat`` is None except for
+    Dedupe key: (agent, weather, town, route_file, route_id, route_index, repeat). Of the
+    attempts that recorded a route, keep the first that drove it
+    (classify_outcomes.record_rank says why). ``repeat`` is None except for
     repeat-variance jobs, whose repeats are distinct evals and must not collapse
-    into one.
+    into one. With ``all_campaigns`` a record of this queue comes before an
+    earlier queue's.
 
     Output that an earlier queue left in the dataset tree is not this queue's
     result. A queue with a campaign id is matched against each manifest's. One
@@ -437,9 +436,9 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
     doubted = {}       # result file -> (when written if before the queue, reasons, records)
 
     # Parse each unique path once (several jobs can map to one condition/path).
-    parse_cache = {}   # abs path -> (rows, progress_done, n_records, manifest) | None(corrupt/missing)
+    parse_cache = {}   # abs path -> (rows, n_records, manifest, seconds driven) | None(corrupt/missing)
 
-    by_key = {}        # dedupe key -> {"rank": record_rank(...), "row": row}
+    by_key = {}        # dedupe key -> {"rank": (of this queue, record_rank(...)), "row": row}
 
     taken, recovered = set(), set()
 
@@ -504,20 +503,24 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
                 manifest = json.loads(prior.with_name("manifest.json").read_text())
             except (OSError, ValueError):
                 continue
-            if not isinstance(manifest, dict) or manifest.get("job_id") != job.get("id"):
+            if not isinstance(manifest, dict):
                 continue
-            # Job ids restart from 0 at every `reset`, and the dataset tree is
-            # kept, so the directory a new campaign's first attempt archives can
-            # be the PREVIOUS campaign's output for the same id. `reset` stamps
-            # a campaign id on the queue rows and each manifest; require it to
-            # match. (Rows from a queue built before that have none: unchanged.)
-            if job.get("campaign_id") and manifest.get("campaign_id") != job["campaign_id"]:
+            # The dataset tree outlives a `reset`, so the directory a campaign's
+            # first attempt archives can be the PREVIOUS campaign's output for
+            # the same condition. `reset` stamps a campaign id on the queue rows
+            # and each manifest; require it to match. (Rows from a queue built
+            # before that have none: unchanged.)
+            earlier = bool(job.get("campaign_id")) and manifest.get("campaign_id") != job["campaign_id"]
+            if earlier:
                 counters.other_campaign += 1
                 if not all_campaigns:
                     continue
             predecessor = manifest.get("attempt_id")
             successors.append(predecessor)
-            yield prior, {predecessor}
+            # A second job for the same condition (`add` can make one) shares the path, and
+            # its attempts are part of the chain. The other job yields those itself.
+            if earlier or manifest.get("job_id") == job.get("id"):
+                yield prior, {predecessor}
 
     sources = ((job, path, attempt) for job in jobs for path, attempt in checkpoints(job))
     for job, path, allowed_attempts in sources:
@@ -533,14 +536,16 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
         # Re-extract rows with THIS job's status/id (the file content is shared,
         # but job_status/job_id are per-job — matters when a path is referenced
         # by more than one finished job).
-        data_rows, progress_done, n_rec, manifest, driven = parsed
+        data_rows, n_rec, manifest, driven = parsed
         attempt = manifest.get("attempt_id")
         if attempt not in allowed_attempts:
             counters.attempt_mismatches += 1
             continue
+        own = not job.get("campaign_id") or manifest.get("campaign_id") == job["campaign_id"]
         if record is not None and not job.get("campaign_id"):
             before, reasons, held_against = _doubts(job, record, manifest, abspath, driven)
-            left_out = before is not None and not all_campaigns
+            own = before is None
+            left_out = not own and not all_campaigns
             if reasons and abspath not in doubted:
                 doubted[abspath] = (before, reasons, n_rec)
                 if len(reasons) > 1 or reasons[0] != "newer than the attempt on record":
@@ -556,6 +561,7 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
                     })
             if left_out:
                 continue
+        started = epoch(manifest.get("created_at")) or _file_time(abspath) or 0.0
         seed = manifest.get("seed", job.get("effective_seed", job.get("seed")))
         geometries = geometry_ids(routes_dir / job["route"])
         for base in data_rows:
@@ -574,7 +580,7 @@ def harvest(jobs, dataset_dir, routes_dir=None, all_campaigns=False):
 
             key = (row["agent"], str(row["weather"]), str(row["town"]),
                    row["route_file"], row["route_id"], row["route_index"], job.get("repeat"))
-            rank = record_rank(row["status"], progress_done, n_rec)
+            rank = own, record_rank(row["status"], -started)
             if key in by_key:
                 counters.dupes_dropped += 1
                 if rank <= by_key[key]["rank"]:
@@ -613,8 +619,8 @@ def _route_id_sort(rid):
 
 
 def _parse_file(abspath, counters):
-    """Parse one results.json. Returns (rows, progress_done, n_records, manifest, seconds
-    of driving its records add up to) or None."""
+    """Parse one results.json. Returns (rows, n_records, manifest, seconds of driving
+    its records add up to) or None."""
     if not os.path.isfile(abspath):
         counters.files_missing += 1
         return None
@@ -638,20 +644,12 @@ def _parse_file(abspath, counters):
     if n_rec == 0:
         counters.files_empty += 1
 
-    progress = data["_checkpoint"].get("progress")
-    if isinstance(progress, (list, tuple)) and progress:
-        try:
-            progress_done = int(progress[0])
-        except Exception:
-            progress_done = n_rec
-    else:
-        progress_done = n_rec
     try:
         with open(Path(abspath).with_name("manifest.json")) as f:
             manifest = json.load(f)
     except (OSError, ValueError):
         manifest = {}
-    return rows, progress_done, n_rec, manifest if isinstance(manifest, dict) else {}, driven
+    return rows, n_rec, manifest if isinstance(manifest, dict) else {}, driven
 
 
 # =============================================================================

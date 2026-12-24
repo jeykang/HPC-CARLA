@@ -140,8 +140,9 @@ def test_queue_without_a_campaign_id_leaves_out_what_was_written_before_it(earli
     expect((counters.older_sources, counters.older_records), (1, 2), "result files and records from before the queue")
 
     rows, counters = harvest(manager, tmp_path / "dataset", all_campaigns=True)
-    expect(sorted(row["route_id"] for row in rows), ["RouteScenario_0", "RouteScenario_1"], "routes with --all-campaigns")
-    expect(current in {row["attempt_id"] for row in rows}, False, "rows from this queue's shorter attempt")
+    expect([(row["route_id"], row["attempt_id"] == current) for row in rows],
+           [("RouteScenario_0", True), ("RouteScenario_1", False)],
+           "routes with --all-campaigns, taken from this queue's attempt where it got to them")
     expect((counters.older_sources, counters.older_records), (1, 2), "what --all-campaigns reports having kept")
 
 
@@ -637,6 +638,56 @@ def test_verification_report_counts_the_current_campaign(two_campaigns):
 
     expect(len(verification_report.collect_rows(two_campaigns)), 1, "rows for the current campaign")
     expect(len(verification_report.collect_rows(two_campaigns, all_campaigns=True)), 2, "rows with --all-campaigns")
+
+
+# --state-root chose the durations. The outcome tables took the campaign from $STATE_DIR, the
+# simulation speeds came from the logs of all campaigns and the GPU load from every sample.
+def test_paper_tables_are_about_the_campaign_in_the_state_root(manager, tmp_path, monkeypatch, capsys):
+    from tools import paper_artifacts
+
+    def campaign(weather, routes, speed):
+        if weather:
+            assert manager.reset_queue(["tcp"], [weather], [ROUTE]) == 1
+        data = checkpoint(routes, routes)
+        for record in data["_checkpoint"]["records"]:
+            record["meta"] = {"duration_game": speed * 100, "duration_system": 100}
+        assert evaluate(manager, data) == 0
+
+    campaign(0, routes=1, speed=0.5)
+    campaign(1, routes=3, speed=0.25)
+    earlier, = (manager.state_dir / "previous_queues").iterdir()
+    for name in ("job_queue.json", "completed_jobs.json"):
+        queue = json.loads((earlier / name).read_text())
+        for job in queue["jobs"]:
+            job.update(start_time="2026-07-01T08:00:00Z", end_time="2026-07-01T09:00:00Z", duration=3600)
+        (earlier / name).write_text(json.dumps(queue))
+    completed = json.loads(manager.completed_file.read_text())
+    completed["jobs"][0]["duration"] = 60
+    manager.completed_file.write_text(json.dumps(completed))
+    node = manager.state_dir / "metrics/node/node-A"
+    node.mkdir(parents=True, exist_ok=True)
+    (node / "gpu.jsonl").write_text("".join(json.dumps({"ts": ts, "index": 0, "util_sm": load}) + "\n" for ts, load in (
+        ("2026-07-01T08:30:00+00:00", 10), ("2026-07-20T08:30:00+00:00", 50), (datetime.utcnow().isoformat(), 90))))
+
+    monkeypatch.delenv("STATE_DIR")
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    for name, state in (("current", manager.state_dir), ("earlier", earlier)):
+        out = tmp_path / name
+        assert paper_artifacts.main(["--dataset", "dataset", "--state-root", str(state), "--outdir", str(out)]) == 0
+        def column(table, name):
+            with (out / table).open() as source:
+                return [float(row[name]) for row in csv.DictReader(source)]
+        seen[name] = (column("agent_headline.csv", "valid"), column("sim_ratio_overall.csv", "mean"),
+                      column("gpu_util_summary.csv", "mean"), column("job_duration_values.csv", "seconds"))
+    expect(seen, {"current": ([3], [0.25], [90], [60]), "earlier": ([1], [0.5], [10], [3600])},
+           "valid routes, simulation speed, GPU load and job durations of each campaign")
+
+    # A mistyped --dataset gave a set of empty tables.
+    capsys.readouterr()
+    assert paper_artifacts.main(["--dataset", "elsewhere", "--state-root", str(earlier), "--outdir", "empty"]) == 1
+    assert "No run output of this campaign under elsewhere" in capsys.readouterr().err
+    assert not (tmp_path / "empty").exists()
 
 
 # The same for the tools that scan the tree: weather 0 holds an earlier queue's
