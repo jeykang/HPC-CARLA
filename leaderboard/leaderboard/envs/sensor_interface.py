@@ -16,7 +16,7 @@ from srunner.scenariomanager.timer import GameTime
 def threaded(fn):
     def wrapper(*args, **kwargs):
         thread = Thread(target=fn, args=args, kwargs=kwargs)
-        thread.setDaemon(True)
+        thread.daemon = True
         thread.start()
 
         return thread
