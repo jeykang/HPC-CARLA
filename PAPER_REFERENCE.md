@@ -305,7 +305,8 @@ Each tick follows four stages:
    `COLLECT_DATA=1`
 3. Pipeline execution: `pipeline.run(ctx)` → `ctx['control']`
 4. `_postprocess_control(control)` — coerces output to `carla.VehicleControl` and clamps it.
-   Until 2026-12-23 it also dropped the throttle whenever the brake was above 0
+   Until 2026-12-23 it also dropped the throttle whenever the brake was above 0. Since 2026-12-24 a
+   control of which a part is not a number becomes a full stop
 
 Context dict keys injected before pipeline execution:
 

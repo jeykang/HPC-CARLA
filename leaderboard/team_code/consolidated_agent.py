@@ -30,6 +30,7 @@ preserving near-original behaviour for InterFuser, LAV, TCP, etc.
 import gc
 import inspect
 import io
+import math
 import os
 import json
 import datetime
@@ -459,6 +460,7 @@ class ConsolidatedAgent(AutonomousAgent):
 
         control = self._coerce_control(control)
         if self._pipeline is not None:
+            control = self._brake_on_nan(control)
             # A copy: an extension may change the control it is given in place,
             # and some pipelines give out the previous control once more.
             self._pipeline_last_control = carla.VehicleControl(
@@ -1275,8 +1277,22 @@ class ConsolidatedAgent(AutonomousAgent):
     # Stage 4 – Global control post-processing
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _postprocess_control(control: Optional[carla.VehicleControl]) -> carla.VehicleControl:
+    def _brake_on_nan(self, control: carla.VehicleControl) -> carla.VehicleControl:
+        """The control itself, or a full stop when a part of it is not a number.
+
+        No range check catches such a value, and nobody can say what the simulator
+        makes of it. The car stands until the agent gives numbers again.
+        """
+        if any(math.isnan(float(v)) for v in (control.steer, control.throttle, control.brake)):
+            self._nan_controls = count = getattr(self, "_nan_controls", 0) + 1
+            if count == 1 or count % 1000 == 0:
+                print("[consolidated_agent] control #%d that is not a number (steer %s, throttle %s, "
+                      "brake %s) at step %d: braking instead" % (
+                          count, control.steer, control.throttle, control.brake, self._global_step), flush=True)
+            control.steer, control.throttle, control.brake = 0.0, 0.0, 1.0
+        return control
+
+    def _postprocess_control(self, control: Optional[carla.VehicleControl]) -> carla.VehicleControl:
         """
         Apply global safety/sanity adjustments to the returned control.
 
@@ -1287,6 +1303,7 @@ class ConsolidatedAgent(AutonomousAgent):
         """
         if control is None:
             control = carla.VehicleControl()
+        control = self._brake_on_nan(control)
 
         # Clamp basic ranges
         control.steer = float(np.clip(control.steer, -1.0, 1.0))

@@ -249,6 +249,35 @@ def test_interfuser_holds_every_control_for_two_ticks():
     expect(agent._pipeline_last_control.throttle, 0.5, "throttle of the agent's own last control")
 
 
+# Clipping passes on what is not a number, and the simulator got it. It is also the
+# steering that LAV's position filter reads on the next tick, and would never leave it.
+@pytest.mark.parametrize("part", ["steer", "throttle", "brake"])
+@pytest.mark.parametrize("source", ["pipeline", "extension"])
+def test_control_that_is_not_a_number_brakes(source, part, capsys):
+    given, seen = {"steer": 0.2, "throttle": 0.6, "brake": 0.0}, []
+
+    class Tick:
+        def run(self, context):
+            seen.append(context["last_control"])
+            bad = source == "pipeline" and context["global_step"] == 1
+            context["control"] = dict(given, **{part: math.nan}) if bad else dict(given)
+            return context
+
+    def extension(name, value, *_):
+        if source == "extension" and name == "on_after_run_step" and agent._global_step == 1:
+            setattr(value, part, math.nan)
+        return value
+
+    agent = wrapped_agent(Tick())
+    agent._call_extension_hook_chain = extension
+    controls = [agent.run_step({}, float(tick)) for tick in range(3)]
+    expect([(c.steer, c.throttle, c.brake) for c in controls],
+           [(0.2, 0.6, 0.0), (0.0, 0.0, 1.0), (0.2, 0.6, 0.0)], "what the car gets")
+    assert not any(math.isnan(value) for c in seen[1:] for value in (c.steer, c.throttle, c.brake)), seen
+    said = capsys.readouterr().out
+    assert said.count("not a number") == 1 and "at step 1" in said, said
+
+
 # The option's name used to be brake_wins_over_throttle, and it did the opposite. A
 # configuration that still says so is refused rather than driven the other way round.
 def test_clamp_says_which_pedal_wins():

@@ -21,6 +21,8 @@ write `context['control']`.
 
 The values are clamped to their ranges and otherwise reach the car as they are, also when throttle
 and brake are both positive. `ClampControl` with `zero_throttle_when_braking_over: 0` rules that out.
+A control of which any part is not a number (NaN) is replaced by a full stop, and the log says so. Until
+2026-12-24 it was given to the simulator.
 
 **Fixed context keys injected before pipeline runs:**
 
