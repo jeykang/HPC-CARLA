@@ -435,7 +435,9 @@ def _build_run_args(gpu_id: int, rpc: int, tm: int) -> List[str]:
     # Renderer and quality are env-configurable so we can A/B them without code
     # edits while chasing the uniform Signal-11 segfaults. Defaults preserve the
     # historical launch (-opengl, Epic). Set CARLA_RENDER_FLAG="-vulkan" or ""
-    # (empty => UE4's Vulkan default) and CARLA_QUALITY=Low to experiment.
+    # (empty => UE4's Vulkan default) and CARLA_QUALITY=Low to experiment. Low
+    # changes what the cameras see, so do not compare its scores with others: on a
+    # route where CILRS sets off at once with Epic, it stood still with Low.
     render_flag = os.environ.get("CARLA_RENDER_FLAG", "-opengl")
     quality     = os.environ.get("CARLA_QUALITY", "Epic")
     carla_args = [
