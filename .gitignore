@@ -218,6 +218,7 @@ install-dir/
 wandb/
 
 # weights / model checkpoints
+leaderboard/team_code/*/.fetch.*/
 *.tar
 *.th
 *.pt

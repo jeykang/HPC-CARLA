@@ -14,7 +14,7 @@ set -euo pipefail
 
 DST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 URL="https://s3.eu-central-1.amazonaws.com/avg-projects/neat/models.zip"
-TMPDIR="$(mktemp -d)"
+TMPDIR="$(mktemp -d -p "${DST}" .fetch.XXXXXX)"      # here, so that the last step is a rename
 ZIP="${TMPDIR}/models.zip"
 
 cleanup() { rm -rf "${TMPDIR}"; }
@@ -32,7 +32,8 @@ fi
 
 echo "[neat] extracting neat/* -> ${DST}"
 # Extract only the neat/ entries, flatten into DST.
-unzip -o -j "${ZIP}" "neat/best_encoder.pth" "neat/best_decoder.pth" "neat/args.txt" -d "${DST}"
+unzip -o -j "${ZIP}" "neat/best_encoder.pth" "neat/best_decoder.pth" "neat/args.txt" -d "${TMPDIR}"
+mv -f "${TMPDIR}/best_encoder.pth" "${TMPDIR}/best_decoder.pth" "${TMPDIR}/args.txt" "${DST}"
 
 echo "[neat] done:"
 ls -la "${DST}/best_encoder.pth" "${DST}/best_decoder.pth" "${DST}/args.txt"

@@ -165,6 +165,8 @@ def test_ready_bundle_requires_successful_exports(bundle, child):
     result, dest = bundle(
         failed_child=child, real_child=child if child.endswith("difficulty_validation.py") else None
     )
+    assert child in result.stderr or child == "continuous_cli.py", "the step that failed is named"
+    assert (dest / "cluster_meta.txt").read_text().startswith("cluster_name: fixture")
     ready = result.returncode == 0 and "bundle ready" in result.stdout
     detail = "failed required export " + child
     if ready and child.endswith("difficulty_validation.py"):
@@ -186,3 +188,78 @@ def test_ready_bundle_reports_measured_ratio(bundle):
         True,
         "one measured ratio of 0.2",
     )
+
+
+# Without a worker log there is no simulation speed to report. The export ended there,
+# without a word, before the difficulty report and the description of the cluster.
+def test_bundle_without_worker_logs(bundle):
+    result, dest = bundle(failed_child="tools/parse_sim_ratio.py")
+    assert result.returncode == 0 and "bundle ready" in result.stdout, result.stderr
+    assert "goes without the simulation speed" in result.stderr
+    expect((dest / "difficulty_validation.md").exists(), True, "report made after it")
+
+
+@pytest.fixture
+def submitted(tmp_path):
+    """Runs a command of the launcher; returns the arguments that continuous_cli.py got, and the result."""
+    script = launcher(tmp_path)
+    (tmp_path / "leaderboard/data").mkdir(parents=True)
+    (tmp_path / "leaderboard/data/routes_town07_tiny.xml").touch()
+    (tmp_path / "continuous_cli.py").write_text(
+        "import json, sys\njson.dump(sys.argv[1:], open('arguments', 'w'))\n")
+
+    def run(*command, edit=lambda text: text, **settings):
+        script.write_text(edit((ROOT / "examples/run_cluster.sh").read_text()))
+        (tmp_path / "arguments").unlink(missing_ok=True)
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+        result = subprocess.run(["bash", str(script), *command], cwd=tmp_path, env=dict(environment, **settings),
+                                capture_output=True, text=True, check=False)
+        got = tmp_path / "arguments"
+        return (json.loads(got.read_text()) if got.exists() else None), result
+
+    return run
+
+
+# A misspelled kind ended the launcher without a word. A kind without files queued every
+# route file there is.
+@pytest.mark.parametrize("kind, complaint", [("long", "unknown ROUTES_KIND=long"), ("short", "no route files of kind 'short'")])
+def test_launcher_says_what_is_wrong_with_the_routes(submitted, kind, complaint):
+    arguments, result = submitted("run", ROUTES_KIND=kind)
+    expect((arguments, result.returncode), (None, 2), "nothing submitted")
+    assert complaint in result.stderr, result.stderr
+    arguments, _ = submitted("run", ROUTES_KIND="tiny")
+    expect(arguments[arguments.index("--routes") + 1], "routes_town07_tiny.xml", "routes of the kind that has files")
+
+
+# Started from an interactive job, the launcher took that job's nodes and GPUs for the new one.
+def test_launcher_does_not_copy_the_job_it_is_started_from(submitted):
+    inside = dict(SLURM_JOB_ID="77", SLURM_NODELIST="gpu01", SLURM_GPUS_PER_NODE="1")
+    arguments, result = submitted("run", **inside)
+    expect(("--slurm-nodelist" in arguments, arguments[arguments.index("--slurm-gpus") + 1]), (False, "8"),
+           "nodes pinned, GPUs per node")
+    assert "inside SLURM job 77" in result.stderr
+    arguments, _ = submitted("run", SLURM_NODELIST="gpu01", SLURM_GPUS_PER_NODE="4")
+    expect((arguments[arguments.index("--slurm-nodelist") + 1], arguments[arguments.index("--slurm-gpus") + 1]),
+           ("gpu01", "4"), "settings given to the launcher itself")
+
+
+def test_launcher_passes_other_options_on(submitted):
+    def edit(text):
+        assert text.count("\nSLURM_EXTRA=()") == 1
+        return text.replace("\nSLURM_EXTRA=()", '\nSLURM_EXTRA=(--constraint=l40s "--gres=gpu:$SLURM_GPUS_PER_NODE")')
+
+    arguments, _ = submitted("resume", edit=edit)
+    expect([a for a in arguments if a.startswith("--slurm-extra")],
+           ["--slurm-extra=--constraint=l40s", "--slurm-extra=--gres=gpu:8"], "options")
+
+
+# "harvest_results.py not present" was the answer to every failure of it.
+def test_summary_shows_why_a_part_is_missing(submitted, tmp_path):
+    (tmp_path / "tools").mkdir()
+    for name in ("harvest_results", "verification_report", "classify_outcomes", "parse_sim_ratio", "difficulty_validation"):
+        (tmp_path / f"tools/{name}.py").write_text("import sys\nsys.exit('the reason of ' + sys.argv[0])\n")
+    _, result = submitted("summary")
+    expect(result.returncode, 0, "exit status")
+    for name in ("harvest_results", "difficulty_validation"):
+        assert f"the reason of tools/{name}.py" in result.stderr
+        assert f"(no result: 'python3 tools/{name}.py' ended with status 1)" in result.stdout

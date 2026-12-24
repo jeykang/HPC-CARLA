@@ -1,0 +1,285 @@
+"""The shell scripts around the pipeline, run as they are: weight downloads, the SLURM stand-ins,
+and the two tools for looking at a dataset."""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from audit_support import ROOT, expect, wait_until
+from PIL import Image
+
+TEAM_CODE = ROOT / "leaderboard/team_code"
+
+
+def run(*argv, **options):
+    return subprocess.run([str(a) for a in argv], capture_output=True, text=True, timeout=60, **options)
+
+
+def executable(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+# ------------------------------------------------------------- weight downloads
+
+
+@pytest.fixture
+def server():
+    """A web server; `replies` maps a path to (status, announced length, body)."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, length, body = self.server.replies[self.path]
+            self.send_response(status)
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    web = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    web.replies, web.url = {}, f"http://127.0.0.1:{web.server_port}"
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    yield web
+    web.shutdown()
+    web.server_close()
+
+
+def direct(environment):
+    """Without the proxies of this machine: the server above is on it."""
+    return {k: v for k, v in environment.items() if not k.lower().endswith("_proxy")}
+
+
+@pytest.fixture
+def scripts(tmp_path):
+    """The download script of an agent, in a copy of its directory."""
+
+    def copy(agent):
+        target = tmp_path / "team_code" / agent
+        target.mkdir(parents=True)
+        shutil.copy(TEAM_CODE / "fetch_checkpoint.py", target.parent)
+        shutil.copy(TEAM_CODE / agent / "fetch_weights.sh", target)
+        return target
+
+    return copy
+
+
+PICKLE = b"\x80\x02" + b"weights" * 1000
+
+
+# Nothing was compared with the announced length. Of the older checkpoint format only the
+# first byte is looked at, so half a file was installed, and taken for the whole from then on.
+def test_download_that_breaks_off_is_not_installed(server, scripts):
+    target = scripts("tcp")
+    env = dict(direct(os.environ), TCP_WEIGHTS_SOURCE=server.url + "/tcp")
+    server.replies["/tcp"] = 200, len(PICKLE), PICKLE[:3000]
+    assert run("bash", target / "fetch_weights.sh", env=env).returncode != 0
+    expect(sorted(p.name for p in target.iterdir()), ["fetch_weights.sh"], "files after half a download")
+    server.replies["/tcp"] = 200, len(PICKLE), PICKLE
+    result = run("bash", target / "fetch_weights.sh", env=env)
+    expect((result.returncode, (target / "tcp_model.ckpt").read_bytes() == PICKLE), (0, True), "whole file")
+
+
+# Roach's script wrote to the final name, whatever it received. After a time-out, or an
+# error page, the next `setup` said "Already present" and every route failed.
+@pytest.mark.parametrize("reply", [(200, len(PICKLE), PICKLE[:3000]), (403, 15, b"<html>no</html>")])
+def test_roach_weights_are_complete_or_absent(server, scripts, tmp_path, reply):
+    target = scripts("roach")
+    listing = {"data": {"project": {"run": {"files": {"edges": [
+        {"node": {"name": f"ckpt/ckpt_{n}.pth", "sizeBytes": len(PICKLE), "directUrl": f"{server.url}/{n}?a=1&b=2"}}
+        for n in (3, 24)]}}}}}
+    (tmp_path / "listing.json").write_text(json.dumps(listing))
+    curl = shutil.which("curl") or "/bin/false"
+    executable(tmp_path / "bin/curl", "#!/bin/bash\n"
+               f'[[ "$*" == *api.wandb.ai/graphql* ]] && exec cat {tmp_path}/listing.json\nexec {curl} "$@"\n')
+    env = dict(direct(os.environ), PATH=f"{tmp_path}/bin:{os.environ['PATH']}")
+    server.replies["/24?a=1&b=2"] = reply
+    run("bash", target / "fetch_weights.sh", env=env)
+    expect(sorted(p.name for p in target.iterdir()), ["fetch_weights.sh"], "files after a failed download")
+    server.replies["/24?a=1&b=2"] = 200, len(PICKLE), PICKLE
+    result = run("bash", target / "fetch_weights.sh", env=env)
+    expect(result.returncode, 0, "second download")
+    expect((target / "cilrs_ckpt_lk_12uzu2lu.pth").read_bytes() == PICKLE, True, "whole file installed")
+
+
+# unzip leaves behind what it could write, for example on a full disk, and the script
+# stops at a file that exists.
+@pytest.mark.skipif(not shutil.which("unzip"), reason="needs unzip")
+@pytest.mark.parametrize("agent, names", [
+    ("cilrs", ["best_model.pth"]), ("neat", ["best_encoder.pth", "best_decoder.pth", "args.txt"])])
+def test_unpacked_weights_are_complete_or_absent(scripts, tmp_path, agent, names):
+    target = scripts(agent)
+    good, bad = tmp_path / "good.zip", tmp_path / "bad.zip"
+    with zipfile.ZipFile(good, "w") as archive:
+        for name in names:
+            archive.writestr(f"{agent}/{name}", f"content of {name} " * 50)
+    data = bytearray(good.read_bytes())
+    at = data.index(f"content of {names[-1]}".encode())
+    data[at:at + 7] = b"corrupt"                           # the last file fails its checksum
+    bad.write_bytes(data)
+    executable(tmp_path / "bin/curl", '#!/bin/bash\nwhile [ "$1" != -o ]; do shift; done\ncp "$ARCHIVE" "$2"\n')
+    env = dict(os.environ, PATH=f"{tmp_path}/bin:{os.environ['PATH']}")
+    assert run("bash", target / "fetch_weights.sh", env=dict(env, ARCHIVE=str(bad))).returncode != 0
+    expect(sorted(p.name for p in target.iterdir()), ["fetch_weights.sh"], "files after a failed unpacking")
+    result = run("bash", target / "fetch_weights.sh", env=dict(env, ARCHIVE=str(good)))
+    expect((result.returncode, sorted(p.name for p in target.iterdir())),
+           (0, sorted(["fetch_weights.sh", *names])), "files after a good download")
+
+
+# ------------------------------------------------------------ the SLURM stand-ins
+
+
+@pytest.fixture
+def stand_ins(tmp_path, monkeypatch):
+    if not shutil.which("jq"):
+        pytest.skip("needs jq")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", f"{ROOT}/slurm-shim:{os.environ['PATH']}")
+    yield tmp_path
+    for record in (tmp_path / "home/.slurm-shim/state/jobs").glob("*.pids"):
+        for line in record.read_text().splitlines():
+            try:
+                os.killpg(int(line.split()[0]), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+# scancel ended without a word when the job's process was gone, so `stop` could never
+# forget such a job, and it signalled the process group that sbatch had been called from.
+def test_launcher_submits_and_cancels_with_the_stand_ins(stand_ins, manager, capfd):
+    from continuous_cli import ContinuousCLI, SLURMConfig
+
+    cli, told = ContinuousCLI(None), stand_ins / "told"
+    cli.coordinator_script = stand_ins / "coordinator.sh"
+    cli.coordinator_script.write_text(
+        f'echo "$SLURM_JOB_ID $GPUS_PER_NODE ${{SLURM_ARRAY_TASK_ID-no array}}" > {told}\nsleep 60\n')
+    config = SLURMConfig()
+    config.gpus_per_node = 2
+    with patch.object(cli, "check_prerequisites", return_value=True):
+        assert cli.start(use_slurm=True, slurm_config=config)
+    wait_until(lambda: told.exists() and told.read_text())
+    job, = cli._recorded_slurm_jobs()
+    expect(told.read_text().split(None, 2), [job, "2", "no array\n"], "what the job was given")
+    assert job in run("squeue", "-h", "-j", job).stdout
+    assert cli.stop()
+    wait_until(lambda: run("squeue", "-h", "-j", job).stdout == "")
+    expect(cli._recorded_slurm_jobs(), [], "jobs still on record")
+
+    # A job that ended by itself.
+    cli.coordinator_script.write_text("exit 0\n")
+    with patch.object(cli, "check_prerequisites", return_value=True):
+        assert cli.start(use_slurm=True, slurm_config=config)
+    job, = cli._recorded_slurm_jobs()
+    wait_until(lambda: run("squeue", "-h", "-j", job).stdout == "")
+    capfd.readouterr()
+    assert cli.stop()
+    assert "has already ended" in capfd.readouterr().out
+    assert "Invalid job id" in run("scancel", "12345").stderr
+
+
+# exec "$@" took the first option for the program to run.
+def test_srun_stand_in_takes_options(stand_ins, monkeypatch):
+    monkeypatch.setenv("SLURM_GPU_LIST", "2,5")
+    script = 'echo "$SLURM_PROCID $CUDA_VISIBLE_DEVICES $1"'
+    result = run("srun", "--nodes=2", "--ntasks-per-node=1", "bash", "-c", script, "_", "a b")
+    expect((result.returncode, result.stdout), (0, "0 2,5 a b\n"), "one task")
+    result = run("srun", "-N", "1", "-n3", "--label", "--", "bash", "-c", script + "; exit $SLURM_PROCID", "_", "x")
+    expect((result.returncode, sorted(result.stdout.splitlines())), (2, ["0 2 x", "1 5 x", "2 2 x"]), "three tasks")
+
+
+# ------------------------------------------------------- looking at a dataset
+
+
+# It stopped at the first folder it wanted to list as "like the one above", and the folders
+# inside the shown one overwrote the list of those beside it.
+def test_listing_groups_folders_on_every_level(tmp_path):
+    for weather in range(6):
+        for town in range(5):
+            folder = tmp_path / f"tcp/weather_{weather}/map_{town}/rgb"
+            folder.mkdir(parents=True)
+            for frame in range(12):
+                (folder / f"{frame:02d}.png").touch()
+    (tmp_path / "zz").mkdir()
+    (tmp_path / "zz/last").touch()
+    result = run("bash", ROOT / "list_limited.sh", tmp_path)
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    expect(result.returncode, 0, "exit status")
+    expect([line for line in lines if line.startswith("like: weather")],
+           [f"like: weather_{n}/ (same structure)" for n in range(1, 5)], "folders like the first weather")
+    expect([line for line in lines if line.startswith("like: map")],
+           [f"like: map_{n}/ (same structure)" for n in range(1, 5)], "folders like the first map")
+    assert "... (+1 more with same structure)" in lines and "... (+9 more files)" in lines
+    expect(lines[-2:], ["zz/", "last"], "the rest of the tree")
+
+
+# The search for the images was one long word to find, which refused it. The script said
+# "Done" and had made nothing.
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
+@pytest.mark.parametrize("video", ["mp4", "gif"])
+def test_time_lapse_of_every_folder_of_images(tmp_path, video):
+    def picture(path, size=(8, 6)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", size, "red").save(path)
+
+    for number in range(3):
+        picture(tmp_path / "run a/rgb" / f"{number:04d}.jpg")
+        picture(tmp_path / "run a/odd" / f"{number}.PNG", size=(9, 7))
+    picture(tmp_path / "mixed/0.jpg")
+    picture(tmp_path / "mixed/1.png")
+    result = run("bash", ROOT / "make_timelapses.sh", tmp_path, "--format", video, "--fps", "5")
+    expect(result.returncode, 0, "exit status")
+    expect(sorted(p.name for p in tmp_path.rglob(f"*.{video}")), [f"odd.{video}", f"rgb.{video}"], "videos")
+    frames = run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+                 tmp_path / f"run a/rgb.{video}").stdout.strip()
+    expect(frames, "3", "frames of the video")
+    before = (tmp_path / f"run a/rgb.{video}").stat().st_mtime_ns
+    again = run("bash", ROOT / "make_timelapses.sh", tmp_path, "--format", video)
+    expect((again.stdout.count("up-to-date"), (tmp_path / f"run a/rgb.{video}").stat().st_mtime_ns), (2, before),
+           "second run rebuilds nothing")
+
+
+# ------------------------------------------------------------- scenario files
+
+
+# `--towns all` pooled the trigger points of all towns and gave every town all of them.
+def test_dense_scenarios_stay_in_their_town(tmp_path):
+    def scenario(kind, *points):
+        return {"scenario_type": kind, "available_event_configurations": [
+            {"transform": {"x": str(x), "y": str(y), "z": "1.5", "yaw": "90", "pitch": "0"}} for x, y in points]}
+
+    given = tmp_path / "scenarios.json"
+    given.write_text(json.dumps({"available_scenarios": [{
+        "Town01": [scenario("Scenario1", (0, 0)), scenario("Scenario3", (0, 0), (500, 0))],
+        "Town07": [scenario("Scenario4", (-900, -900))]}]}))
+
+    def dense(towns):
+        result = run(sys.executable, ROOT / "tools/generate_scenarios.py", "--scenarios_file", given,
+                     "--save_file", tmp_path / "dense.json", "--towns", towns)
+        if result.returncode:
+            return result.stderr
+        return {town: {scenario["scenario_type"]: {
+            (event["transform"]["x"], event["transform"]["y"]) for event in scenario["available_event_configurations"]}
+            for scenario in scenarios}
+            for entry in json.loads((tmp_path / "dense.json").read_text())["available_scenarios"]
+            for town, scenarios in entry.items()}
+
+    def around(*points):
+        return {(x + dx, y + dy) for x, y in points for d in (-10, -5, 0, 5, 10) for dx, dy in ((d, 0), (0, d))}
+
+    kinds = ["Scenario1", "Scenario10", "Scenario3", "Scenario4", "Scenario7", "Scenario8", "Scenario9"]
+    both = {"Town01": dict.fromkeys(kinds, around((0, 0), (500, 0))), "Town07": dict.fromkeys(kinds, around((-900, -900)))}
+    expect(dense("all"), both, "trigger points of each town")
+    expect(dense("Town07"), {"Town07": both["Town07"]}, "trigger points of the one town asked for")
+    assert "has no scenarios for Town02, only for Town01, Town07" in dense("Town02")

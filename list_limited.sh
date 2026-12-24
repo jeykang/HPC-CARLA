@@ -115,7 +115,8 @@ group_repeated_structures() {
           members+=("$p")
         fi
       done
-      # Sort members; choose representative.
+      # Sort members; choose representative. Local, because printing it comes back here for its subfolders.
+      local -a members_sorted=()
       IFS=$'\n' read -r -d '' -a members_sorted < <(printf '%s\n' "${members[@]}" | LC_ALL=C sort && printf '\0')
       local rep="${members_sorted[0]}"
       local rep_abs="$dir/$rep"
@@ -135,7 +136,7 @@ group_repeated_structures() {
         SKIP["$other_abs"]=1
         if (( shown < to_show )); then
           echo "${indent}    like: ${other}/ (same structure)"
-          ((shown++))
+          shown=$(( shown + 1 ))
         fi
       done
       local remaining=$(( cnt - 1 - shown ))

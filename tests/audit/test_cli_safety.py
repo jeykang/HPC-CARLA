@@ -1,6 +1,7 @@
 """The operator CLI: which campaign it addresses, what `stop` is allowed to signal
 and cancel, and what `start` does with filters on an existing queue."""
 
+import argparse
 import fcntl
 import json
 import os
@@ -647,6 +648,40 @@ def test_extra_scheduler_options_reach_the_job_script(cli, monkeypatch):
     script = cli.generate_slurm_script(seen[0]).read_text()
     for option in ("--constraint=v100", "--gres-flags=enforce-binding"):
         assert f"#SBATCH {option}\n" in script
+
+
+def slurm_options(*given):
+    from continuous_cli import SLURMConfig, add_slurm_arguments
+
+    parser = argparse.ArgumentParser()
+    add_slurm_arguments(parser)
+    return SLURMConfig.from_args(parser.parse_args(given))
+
+
+# The cluster guide says to give --gres as an extra option to a SLURM that takes nothing
+# else. The script then asked for the GPUs twice, in both ways.
+@pytest.mark.parametrize("given, directive, workers", [
+    (["--slurm-gpus=4"], "--gpus-per-node=4", 4),
+    (["--slurm-gpus=4", "--slurm-extra=--gres=gpu:4"], "--gres=gpu:4", 4),
+    (["--slurm-extra=--gres=gpu:l40s:2"], "--gres=gpu:l40s:2", 2),
+    ([], "--gres=gpu:8", 8),
+])
+def test_gres_takes_the_place_of_our_own_request(cli, given, directive, workers):
+    script = cli.generate_slurm_script(slurm_options(*given)).read_text()
+    asked = [line for line in script.splitlines() if line.startswith("#SBATCH") and "gpu" in line and "output" not in line]
+    expect(asked, [f"#SBATCH {directive}"], "GPUs asked for")
+    assert f"export GPUS_PER_NODE={workers}\n" in script
+
+
+# The queue had been replaced by then.
+def test_contradicting_requests_are_refused_before_a_reset(queued, manager, capsys):
+    before = manager.queue_file.read_text()
+    with patch.object(queued, "check_prerequisites", return_value=True), \
+            patch("continuous_cli.shutil.which", return_value="/usr/bin/sbatch"):
+        assert not queued.start(use_slurm=True, reset_queue=True,
+                                slurm_config=slurm_options("--slurm-gpus=8", "--slurm-extra=--gres=gpu:4"))
+    assert "4 GPU(s) per node and --slurm-gpus for 8" in capsys.readouterr().err
+    expect(manager.queue_file.read_text(), before, "the queue")
 
 
 # total_runtime of a GPU holds its failed attempts as well. Divided by the number of

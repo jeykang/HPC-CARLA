@@ -20,10 +20,9 @@
 #   --help              Show help
 #
 # Examples:
-#   ./make_timelapses.sh data/images --format gif --fps 30 --recursive
+#   ./make_timelapses.sh data/images --format gif --fps 30
 #   ./make_timelapses.sh /data/root --dry-run
 set -euo pipefail
-IFS=$'\n\t'
 
 ROOT=""
 FORMAT="mp4"
@@ -35,7 +34,7 @@ SORT_MODE="name"
 
 log() { printf "[%s] %s\n" "$(date +'%H:%M:%S')" "$*"; }
 err() { printf "[ERROR] %s\n" "$*" >&2; }
-usage() { grep '^#' "$0" | sed -e 's/^# //'; exit 0; }
+usage() { sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit "${1:-0}"; }
 
 have_ffmpeg() {
   command -v ffmpeg >/dev/null 2>&1
@@ -61,13 +60,13 @@ parse_args() {
       ;;
     esac
   done
-  if [[ -z "$ROOT" ]]; then err "ROOT_DIR required"; usage; fi
+  if [[ -z "$ROOT" ]]; then err "ROOT_DIR required"; usage 1 >&2; fi
   if [[ ! -d "$ROOT" ]]; then err "ROOT_DIR '$ROOT' not found"; exit 1; fi
   if [[ "$FORMAT" != "mp4" && "$FORMAT" != "gif" ]]; then err "--format must be mp4 or gif"; exit 1; fi
 }
 
 collect_candidate_dirs() {
-  find "$ROOT" -type d ! -path "$ROOT" -print
+  find "$ROOT" -mindepth 1 -type d -print0 | sort -z
 }
 
 # Determine if a directory contains only images (and at least MIN_IMAGES)
@@ -78,7 +77,7 @@ is_image_only_dir() {
   for f in "${files[@]}"; do
     [[ -f "$f" ]] || continue
     if is_image_ext "$f"; then
-      ((count++))
+      count=$(( count + 1 ))
     else
       # Encountered non-image file -> not pure image dir
       return 1
@@ -88,14 +87,24 @@ is_image_only_dir() {
   return 0
 }
 
-# Build sorted list of image files
+# Build sorted list of image files, each ended by a NUL
 list_images() {
-  local d="$1"
-  if [[ "$SORT_MODE" == "mtime" ]]; then
-    find "$d" -maxdepth 1 -type f \( $(printf -- '-iname *.%s -o ' jpg jpeg png bmp webp tif tiff | sed 's/ -o $//') \) -printf '%T@ %p\n' | sort -n | awk '{print $2}'
-  else
-    find "$d" -maxdepth 1 -type f \( $(printf -- '-iname *.%s -o ' jpg jpeg png bmp webp tif tiff | sed 's/ -o $//') \) -print | sort
-  fi
+  local d="$1" key='' order=(-z)
+  if [[ "$SORT_MODE" == "mtime" ]]; then key='%T@'; order=(-z -n); fi
+  find "$d" -maxdepth 1 -type f -regextype posix-extended \
+       -iregex '.*\.(jpg|jpeg|png|bmp|webp|tif|tiff)' -printf "$key\t%p\0" | sort "${order[@]}" | cut -z -f2-
+}
+
+# The images' type, by the name ffmpeg knows it under. Fails if there are several.
+common_type() {
+  local f ext type=""
+  for f in "$@"; do
+    ext="${f##*.}"; ext="${ext,,}"
+    case "$ext" in jpeg) ext=jpg ;; tif) ext=tiff ;; esac
+    [[ -z "$type" || "$type" == "$ext" ]] || return 1
+    type="$ext"
+  done
+  printf '%s' "$type"
 }
 
 needs_rebuild() {
@@ -113,76 +122,63 @@ needs_rebuild() {
   if (( out_mtime >= newest_src )); then return 1; else return 0; fi
 }
 
-build_mp4() {
-  local out="$1"; shift
-  local dir="$1"; shift
-  local pattern_type="$1"; shift
-  local input_pattern="$1"; shift
-  local fps="$1"; shift
-  local extra_args=("-y" "-hide_banner" "-loglevel" "error" "-framerate" "$fps" "-pattern_type" "$pattern_type" "-i" "$input_pattern" "-c:v" "libx264" "-pix_fmt" "yuv420p" "-vf" "fps=$fps" "$out")
-  if (( DRYRUN )); then
-    log "DRY-RUN mp4 ffmpeg ${extra_args[*]}"
+# build <output> <image type> <images in order...>
+build() {
+  local out="$1" type="$2"; shift 2
+  local quiet=(ffmpeg -nostdin -y -hide_banner -loglevel error)
+  # Numbered links: ffmpeg then takes the images in our order, whatever they are called.
+  local links n=0 f
+  links="$(mktemp -d)"
+  for f in "$@"; do
+    ln -s "$(realpath "$f")" "$(printf '%s/%08d.%s' "$links" "$n" "$type")"; n=$(( n + 1 ))
+  done
+  local input=(-framerate "$FPS" -i "$links/%08d.$type") status=0
+  # Complete or not there: a partial file would count as up to date the next time.
+  local partial="${out%.*}.partial.$FORMAT"
+  if [[ "$FORMAT" == "mp4" ]]; then    # yuv420p needs an even width and height
+    "${quiet[@]}" "${input[@]}" -c:v libx264 -pix_fmt yuv420p -vf "pad=ceil(iw/2)*2:ceil(ih/2)*2" "$partial" || status=$?
   else
-    ffmpeg "${extra_args[@]}"
+    "${quiet[@]}" "${input[@]}" -vf palettegen "$links/palette.png" &&
+      "${quiet[@]}" "${input[@]}" -i "$links/palette.png" -lavfi "[0:v][1:v] paletteuse" "$partial" || status=$?
   fi
-}
-
-build_gif() {
-  local out="$1"; shift
-  local dir="$1"; shift
-  local pattern_type="$1"; shift
-  local input_pattern="$1"; shift
-  local fps="$1"; shift
-  local palette="$dir/.palette.png"
-  if (( DRYRUN )); then
-    log "DRY-RUN gif (palettegen + paletteuse)"
-    return
-  fi
-  ffmpeg -y -hide_banner -loglevel error -framerate "$fps" -pattern_type "$pattern_type" -i "$input_pattern" -vf "fps=$fps,scale=iw:-1:flags=lanczos,palettegen" "$palette"
-  ffmpeg -y -hide_banner -loglevel error -framerate "$fps" -pattern_type "$pattern_type" -i "$input_pattern" -i "$palette" -lavfi "fps=$fps,scale=iw:-1:flags=lanczos [x]; [x][1:v] paletteuse" "$out"
-  rm -f "$palette"
+  if (( status == 0 )); then mv -f "$partial" "$out" || status=$?; else rm -f "$partial"; fi
+  rm -rf "$links"
+  return "$status"
 }
 
 main() {
   parse_args "$@"
   have_ffmpeg || { err "ffmpeg not found in PATH"; exit 1; }
   log "Root: $ROOT | format: $FORMAT | fps: $FPS | force: $FORCE | dry-run: $DRYRUN | min: $MIN_IMAGES | sort: $SORT_MODE | depth: unlimited"
-  local dirs=( $(collect_candidate_dirs) )
+  local dirs images type failed=0
+  mapfile -d '' -t dirs < <(collect_candidate_dirs)
   [[ ${#dirs[@]} -gt 0 ]] || { err "No subdirectories found"; exit 1; }
 
   for d in "${dirs[@]}"; do
     if is_image_only_dir "$d"; then
-      local images=( $(list_images "$d") )
-      [[ ${#images[@]} -ge MIN_IMAGES ]] || continue
+      mapfile -d '' -t images < <(list_images "$d")
+      if ! type="$(common_type "${images[@]}")"; then
+        log "Skip (images of several types): $d"
+        continue
+      fi
       local out_ext="$FORMAT"
       local out="$d.$out_ext"
       if ! needs_rebuild "$out" "${images[@]}"; then
         log "Skip (up-to-date): $out"
         continue
       fi
-      # Use first file extension pattern to build glob
-      local first="${images[0]}"
-      local ext="${first##*.}"; ext=${ext,,}
-      local pattern_type="glob"
-      local glob_pattern="$d/*.${ext}"
-      # Check numeric sequence possibility (e.g., frame%05d.jpg)
-      # If filenames share prefix and vary by number we can switch to sequence pattern for robustness
-      if printf '%s\n' "${images[@]}" | grep -Eq '_[0-9]+\.'; then
-        # Extract prefix from first
-        local base="$(basename "$first")"
-        local prefix="${base%%_[0-9]*}.${ext}" # Not reliable for all cases, keep glob.
+      if (( DRYRUN )); then
+        log "DRY-RUN $FORMAT: $out (images: ${#images[@]}, ${images[0]##*/} to ${images[-1]##*/})"
+        continue
       fi
       log "Building $FORMAT: $out (images: ${#images[@]})"
-      if [[ "$FORMAT" == "mp4" ]]; then
-        build_mp4 "$out" "$d" "$pattern_type" "$glob_pattern" "$FPS"
-      else
-        build_gif "$out" "$d" "$pattern_type" "$glob_pattern" "$FPS"
-      fi
+      build "$out" "$type" "${images[@]}" || { err "ffmpeg failed for $d"; failed=1; }
     else
       log "Skip (not pure images): $d"
     fi
   done
   log "Done"
+  return "$failed"
 }
 
 main "$@"

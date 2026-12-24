@@ -1,3 +1,7 @@
+# This file does not work on its own. The two files it builds from and starts, docker/Dockerfile and
+# docker/node_entrypoint.sh, were never part of the repository (.gitignore leaves out docker/), and
+# VIRTUAL_GPUS, CARLA_LAUNCH_BACKEND, EXIT_ON_IDLE, AUTO_RESET and CARLA_ALLOWED_TOWNS are read by
+# nothing that is. It is kept for whoever still has that directory.
 services:
   node:
     build:

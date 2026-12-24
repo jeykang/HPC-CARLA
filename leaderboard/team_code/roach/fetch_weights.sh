@@ -46,7 +46,7 @@ EOF
 RESP="$(curl -sSL --max-time 60 -H 'Content-Type: application/json' \
   -X POST --data "${GQL}" https://api.wandb.ai/graphql)"
 
-DIRECT_URL="$(python3 - "$RESP" <<'PY'
+FILE="$(python3 - "$RESP" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 edges = d["data"]["project"]["run"]["files"]["edges"]
@@ -58,15 +58,12 @@ def step(n):
     try: return int(n["name"].split("_")[1].split(".")[0])
     except Exception: return -1
 best = max(ckpts, key=step)
-print(best["directUrl"])
+print(best["sizeBytes"], best["directUrl"])
 PY
 )"
 
-echo "Downloading ${OUT} ..."
-curl -sSL --max-time 600 -o "${OUT}" "${DIRECT_URL}"
+# Under its own name only once it is complete: a partial file or an error page
+# would pass for the checkpoint from then on.
+echo "Downloading ${OUT} (${FILE%% *} bytes) ..."
+python3 "${OUT_DIR}/../fetch_checkpoint.py" "${FILE#* }" "${OUT}" "${FILE%% *}"
 echo "Done: ${OUT}"
-python3 - "$OUT" <<'PY'
-import os, sys
-p = sys.argv[1]
-print("size: %.1f MB" % (os.path.getsize(p) / 1e6))
-PY

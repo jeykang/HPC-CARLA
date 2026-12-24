@@ -1,10 +1,38 @@
 #!/usr/bin/env bash
-set -euo pipefail
-# Optional: honor SLURM_GPU_LIST and SLURM_LOCALID
-if [[ -n "${SLURM_GPU_LIST:-}" ]]; then
-  IFS=',' read -ra GARR <<< "$SLURM_GPU_LIST"
-  idx="${SLURM_LOCALID:-0}"
-  dev="${GARR[$(( idx % ${#GARR[@]} ))]}"
-  export CUDA_VISIBLE_DEVICES="$dev"
+# Stand-in for SLURM's srun on one machine. Starts --ntasks (or --ntasks-per-node) copies of
+# the command here, one if neither is given; other options have no meaning on one machine.
+set -uo pipefail
+tasks=1
+while (( $# )); do
+  case "$1" in
+    --) shift; break ;;
+    -n|--ntasks|--ntasks-per-node) tasks="$2"; shift ;;
+    --ntasks=*|--ntasks-per-node=*) tasks="${1#*=}" ;;
+    -n[0-9]*) tasks="${1#-n}" ;;
+    # options whose value is the next word; the rest are switches or have it attached
+    -[ApqtJoeNcwxD]|--account|--partition|--qos|--time|--job-name|--output|--error|--nodes|--cpus-per-task|--nodelist|--exclude|--chdir|--gres|--gpus-per-node|--mem) shift ;;
+    -*) ;;
+    *) break ;;
+  esac
+  shift
+done
+(( $# )) || { echo "srun: error: no command" >&2; exit 1; }
+
+IFS=',' read -ra devices <<< "${SLURM_GPU_LIST:-}"
+if (( tasks == 1 )); then
+  # One task has all GPUs of the job.
+  [[ -n "${SLURM_GPU_LIST:-}" ]] && export CUDA_VISIBLE_DEVICES="$SLURM_GPU_LIST"
+  export SLURM_PROCID=0 SLURM_LOCALID=0 SLURM_NODEID=0
+  exec "$@"
 fi
-exec "$@"
+export SLURM_NTASKS="$tasks" SLURM_NODEID=0
+pids=()
+for (( i = 0; i < tasks; i++ )); do
+  if (( ${#devices[@]} )); then export CUDA_VISIBLE_DEVICES="${devices[i % ${#devices[@]}]}"; fi
+  SLURM_PROCID=$i SLURM_LOCALID=$i "$@" &
+  pids+=("$!")
+done
+trap 'kill -TERM "${pids[@]}" 2>/dev/null' TERM INT
+status=0
+for pid in "${pids[@]}"; do wait "$pid" || status=$?; done
+exit "$status"

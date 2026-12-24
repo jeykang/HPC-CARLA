@@ -43,6 +43,7 @@ section for your cluster:
 | `SLURM_TIME` | walltime (e.g. `48:00:00`) |
 | `SLURM_PARTITION` / `SLURM_ACCOUNT` / `SLURM_QOS` | your scheduler's requirements (leave `""` if not needed) |
 | `SLURM_NODELIST` | pin specific nodes, or `""` to let SLURM choose |
+| `SLURM_EXTRA` | any other `sbatch` options, one per entry: `(--constraint=l40s --reservation=mine)` |
 | `CARLA_SIF` | path to the image if not at the repo root |
 
 **Keep `AGENTS` and `ROUTES_KIND` at their defaults** (`tcp interfuser cilrs neat
@@ -67,8 +68,13 @@ comparison fair.
 > the same way, and the worker log says so.
 >
 > **`--gres` vs `--gpus-per-node`:** the CLI emits `--gpus-per-node=N`. If your SLURM
-> only accepts `--gres=gpu:N`, add it via `--slurm-extra` in `_slurm_args`, or use the
-> hand-written [`example_slurm_job.sh`](example_slurm_job.sh) as a template.
+> only accepts `--gres=gpu:N`, put `"--gres=gpu:$SLURM_GPUS_PER_NODE"` into `SLURM_EXTRA`
+> (for `continuous_cli.py start`: `--slurm-extra=--gres=gpu:8`). It then replaces the
+> `--gpus-per-node` line.
+>
+> **From inside an interactive job** (`salloc`, `srun --pty bash`) the script ignores the
+> variables `SLURM_NODELIST` and `SLURM_GPUS_PER_NODE`, because SLURM sets them to what that
+> job has. Set them in the block instead.
 
 ---
 

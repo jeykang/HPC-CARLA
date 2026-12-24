@@ -16,10 +16,9 @@ import shutil
 import time
 import argparse
 import re
-import tempfile
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
 
 # Settings that the scripts on the compute nodes read as numbers. Bash takes one that
 # is not a number for a syntax error or for 0, in the middle of the run and on every
@@ -87,10 +86,10 @@ class SLURMConfig:
             directives.append(f"#SBATCH --nodelist={self.nodelist}")
         if self.exclude:
             directives.append(f"#SBATCH --exclude={self.exclude}")
-        if self.gpus_per_node:
-            directives.append(f"#SBATCH --gpus-per-node={self.gpus_per_node}")
-        elif self.gres:
+        if self.gres:
             directives.append(f"#SBATCH --gres={self.gres}")
+        elif self.gpus_per_node:
+            directives.append(f"#SBATCH --gpus-per-node={self.gpus_per_node}")
         if self.time:
             directives.append(f"#SBATCH --time={self.time}")
         if self.partition:
@@ -158,8 +157,13 @@ class SLURMConfig:
             config.mail_type = args.slurm_mail_type
         if hasattr(args, 'slurm_mail_user') and args.slurm_mail_user:
             config.mail_user = args.slurm_mail_user
-        if hasattr(args, 'slurm_extra') and args.slurm_extra:
-            config.extra_directives = args.slurm_extra
+        for option in getattr(args, 'slurm_extra', None) or ():
+            # For a SLURM that takes only --gres: in place of our --gpus-per-node, not beside it
+            gres = re.fullmatch(r'(?:#SBATCH\s+)?--gres=(\S*gpu\S*)', option.strip())
+            if gres:
+                config.gres = gres.group(1)
+            else:
+                config.extra_directives.append(option)
         
         return config
 
@@ -245,15 +249,15 @@ class ContinuousCLI:
             slurm_config.gres = "gpu:8"
         
         # Calculate GPU counts for environment setup
-        if slurm_config.gpus_per_node:
-            gpus_per_node = slurm_config.gpus_per_node
-        elif slurm_config.gres:
-            # Extract number from gres (e.g., "gpu:8" -> 8)
-            import re
-            match = re.search(r'gpu:(\d+)', slurm_config.gres)
-            gpus_per_node = int(match.group(1)) if match else 8
-        else:
-            gpus_per_node = 8
+        gpus_per_node = slurm_config.gpus_per_node
+        if slurm_config.gres:
+            # "gpu:8", or with a type "gpu:a100:8". Without a number SLURM gives one.
+            match = re.search(r'gpu(?::[^:,]*[^:,\d][^:,]*)?(?::(\d+))?(?=,|$)', slurm_config.gres)
+            wanted = int(match.group(1) or 1) if match else gpus_per_node
+            if gpus_per_node and wanted != gpus_per_node:
+                raise ValueError(f"--gres={slurm_config.gres} asks for {wanted} GPU(s) per node and "
+                                 f"--slurm-gpus for {gpus_per_node}")
+            gpus_per_node = wanted
         
         # Calculate number of nodes and total GPUs
         num_nodes = 1
@@ -267,7 +271,6 @@ class ContinuousCLI:
                 num_nodes = int(nodes_str)
         elif slurm_config.nodelist:
             # Count nodes in nodelist
-            import re
             # Parse nodelist like "node[01-04]" or "node01,node02"
             if ',' in slurm_config.nodelist:
                 num_nodes = len(slurm_config.nodelist.split(','))
@@ -613,26 +616,30 @@ class ContinuousCLI:
             return False
         self._setup_eval_env()
 
-        # Initialize queue if needed
-        if reset_queue or smoke or limit is not None or not (self.state_dir / 'job_queue.json').exists():
-            print("Initializing job queue...")
-            if not self.reset(agents, weather, routes, smoke=smoke, limit=limit):
-                return False
-        elif not self._filters_match_queue(agents, weather, routes):
-            return False
-        
         if use_slurm:
-            print("Starting collection with SLURM...")
-            
             # Always submit a generated script. The coordinator carries no #SBATCH
             # header of its own, so submitting it raw would request no GPUs; the
             # generator applies every --slurm-* option on top of its defaults.
             slurm_config = slurm_config or SLURMConfig()
             try:
                 script_to_submit = self.generate_slurm_script(slurm_config, agents, weather, routes)
-            except ValueError as exc:
+            except ValueError as exc:       # before a --reset replaces the queue
                 print(f"Cannot start: {exc}", file=sys.stderr)
                 return False
+
+        # Initialize queue if needed
+        if reset_queue or smoke or limit is not None or not (self.state_dir / 'job_queue.json').exists():
+            print("Initializing job queue...")
+            ready = self.reset(agents, weather, routes, smoke=smoke, limit=limit)
+        else:
+            ready = self._filters_match_queue(agents, weather, routes)
+        if not ready:
+            if use_slurm:
+                script_to_submit.unlink()       # it would run on whatever queue there is
+            return False
+
+        if use_slurm:
+            print("Starting collection with SLURM...")
             print(f"Generated script: {script_to_submit}")
             
             # Show configuration
@@ -1319,7 +1326,7 @@ class ContinuousCLI:
             pending = _n('pending')
             running = _n('assigned', 'running')
 
-            print(f"\nOverall Statistics:")
+            print("\nOverall Statistics:")
             print(f"  Total jobs: {total}")
             if total > 0:
                 print(f"  Completed: {completed} ({100*completed/total:.1f}%)")
@@ -1335,7 +1342,7 @@ class ContinuousCLI:
             if durations:
                 total_time = sum(durations)
                 avg_time = total_time / len(durations)
-                print(f"\nTime Statistics:")
+                print("\nTime Statistics:")
                 print(f"  Total job runtime: {timedelta(seconds=int(total_time))}")
                 print(f"  Average duration:  {timedelta(seconds=int(avg_time))}")
                 print(f"  Min/Max:           {timedelta(seconds=int(min(durations)))} - "
@@ -1366,7 +1373,7 @@ class ContinuousCLI:
                         times = finished.get((str(node), str(gpu_id)))
                         rows.append((node, gpu_id, jobs_done, times and sum(times) / len(times)))
             if rows:
-                print(f"\nGPU Performance:")
+                print("\nGPU Performance:")
                 for node, gpu_id, jobs_done, avg in rows:
                     print(f"  {node} GPU {gpu_id}: {jobs_done} jobs"
                           + (f", avg {timedelta(seconds=int(avg))}" if avg else ""))

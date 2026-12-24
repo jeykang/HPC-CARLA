@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+# Stand-in for SLURM's sbatch, to try the launcher on a machine without SLURM: runs the script here,
+# in the background, with the GPUs its #SBATCH lines ask for. Put this directory first on PATH.
+# One machine means one node. squeue and scancel of this directory know the jobs. Needs jq.
 set -euo pipefail
 
+command -v jq >/dev/null || { echo "sbatch: error: this stand-in needs jq" >&2; exit 1; }
 STATE="$HOME/.slurm-shim/state"
 JOBDIR="$STATE/jobs"
 mkdir -p "$JOBDIR"
@@ -60,8 +64,9 @@ fi
 # Resolve output/error paths
 ts="$(date +%Y%m%d_%H%M%S)"
 jobid="$RANDOM$RANDOM"
-out="${SB[output]//%x/$jobname}"; out="${out//%A/$jobid}"
-err="${SB[error]//%x/$jobname}"; err="${err//%A/$jobid}"
+filename () { local f="${1//%x/$jobname}"; f="${f//%[Aj]/$jobid}"; printf '%s' "${f//%N/$(hostname -s)}"; }
+out="$(filename "${SB[output]}")"
+err="$(filename "${SB[error]}")"
 mkdir -p "$(dirname "$out")" "$(dirname "$err")"
 
 # Array support (e.g., "0-3%2", "1,3,7")
@@ -101,12 +106,12 @@ jq -n --arg id "$jobid" --arg name "$jobname" \
 
 # Launch function
 launch_one () {
-  local arr_id="$1"
+  local arr_id="$1"; shift
   # Export SLURM-like env
   export SLURM_JOB_ID="$jobid"
   export SLURM_JOB_NAME="$jobname"
   export SLURM_JOB_NUM_NODES="${SB[nodes]}"
-  export SLURM_ARRAY_TASK_ID="$arr_id"
+  if [[ -n "$arr_id" ]]; then export SLURM_ARRAY_TASK_ID="$arr_id"; fi
   export SLURM_NTASKS=1
   export SLURM_CPUS_PER_TASK="${SLURM_CPUS_PER_TASK:-$(nproc)}"
 
@@ -131,19 +136,21 @@ launch_one () {
 
   # Run the script
   # Stream stdout/stderr into files (like SLURM %o/%e)
-  bash "$script" "$@" >>"$out" 2>>"$err" &
-  echo $! >> "$JOBDIR/$jobid.pids"
+  # In a session of its own, so that scancel can end all of it and nothing else.
+  setsid bash "$script" "$@" >>"$out" 2>>"$err" </dev/null &
+  # With its start time: scancel must not mistake a later process of that number for it.
+  echo "$! $(awk '{sub(/.*\) /, ""); print $20}' "/proc/$!/stat")" >> "$JOBDIR/$jobid.pids"
 }
 
 # Launch array
 for item in "${ARRAY_ITEMS[@]}"; do
-  launch_one "$item"
+  launch_one "$item" "$@"
 done
 
 # Save PID list in meta
 if [[ -f "$JOBDIR/$jobid.pids" ]]; then
-  PIDS="$(tr '\n' ' ' < "$JOBDIR/$jobid.pids" | sed 's/ $//')"
+  PIDS="$(cut -d' ' -f1 "$JOBDIR/$jobid.pids" | paste -sd' ')"
   jq --arg p "$PIDS" '.pids=($p|split(" "))' "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta" || true
 fi
 
-echo "$jobid"
+echo "Submitted batch job $jobid"
