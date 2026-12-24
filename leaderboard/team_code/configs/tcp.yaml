@@ -1,13 +1,13 @@
 # TCP — modular pipeline implementation
 #
 # Replaces the legacy agent_config delegation with an explicit step-by-step
-# pipeline. Behaviour follows the original TCPAgent (README, "Changes to how the
-# agents drive", lists what still differs):
+# pipeline. Behaviour is that of the original TCPAgent:
 #   - Front RGB camera (900x256, fov=100) — no spatial resize/crop needed
 #   - State vector: [speed/12, target_x, target_y, cmd_one_hot(6)] shape (1,9)
 #   - Dual control: Beta-distribution ("ctrl path") + PID on waypoints ("traj path")
 #   - Blended based on turning status (rolling 20-frame |steer| window)
 #   - straight: 0.3*ctrl + 0.7*traj; turning: 0.7*ctrl + 0.3*traj
+#   - Zero control on the first tick, for which only the route planner runs
 #
 # To revert to legacy mode, delete the `pipeline:` block and restore:
 #   agent_config:
@@ -103,6 +103,15 @@ pipeline:
       next_waypoint_key: next_waypoint
       out_key: target_point
 
+  # ── First tick ─────────────────────────────────────────────────────────────
+  # The original returns a zero control while step < seq_len (1). Its route
+  # planner has run by then; network, controllers and turning status have not.
+
+  - module: team_code.pipeline_modules
+    class: WarmupAndFrameSkip
+    args:
+      warmup_steps: 1
+
   # ── Image transform ────────────────────────────────────────────────────────
   # TCP uses raw 900x256 front image: ToTensor + Normalize, no resize/crop.
 
@@ -169,10 +178,6 @@ pipeline:
     args:
       pred_key: tcp_pred
       out_key: ctrl_ctrl
-      brake_speed: 0.4
-      brake_ratio: 1.1
-      clip_delta: 0.25
-      max_throttle: 0.75
 
   - module: team_code.pipeline_modules
     class: TCPPIDControl

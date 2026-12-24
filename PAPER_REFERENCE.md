@@ -314,7 +314,7 @@ Context dict keys injected before pipeline execution:
 | `input_data` | dict | Leaderboard sensor dict `{sensor_id: (frame, raw)}` |
 | `timestamp` | float | Simulation timestamp |
 | `global_step` | int | 0-based frame counter |
-| `last_control` | carla.VehicleControl | Previous tick's output |
+| `last_control` | carla.VehicleControl | Previous tick's output, before extensions and clamping (`None` on the first tick) |
 | `config` | dict | Parsed YAML config |
 | `agent` | ConsolidatedAgent | Agent instance (carries `_global_plan`) |
 
@@ -405,7 +405,8 @@ if α ≤ 1 and β ≤ 1:  x = α / (α + β)                 # mean (bimodal ca
 action = x * 2 − 1  ∈ [−1, 1]
 ```
 
-Outputs: `acc = action[0]`, `steer = clip(action[1], −1, 1)`.
+Outputs: `steer = clip(action[1], −1, 1)`, and `acc = action[0]` as throttle (`max(acc, 0)`) and brake
+(`max(−acc, 0)`), unlimited: only the blend is.
 
 **PID path (`TCPPIDControl`):**
 
@@ -430,7 +431,7 @@ PID parameters: `turn_KP=0.75, turn_KI=0.75, turn_KD=0.3, turn_n=40`,
 **Blending (`TCPBlendControl`):**
 
 Turning status is detected using a 20-frame rolling window of `|steer|`:
-- Turning if at least 10 of the last 20 frames have `|steer| > 0.1`
+- Turning if more than 10 of the last 20 frames have `|steer| > 0.1`
 
 ```
 straight: control = 0.3 × Beta + 0.7 × PID
@@ -440,17 +441,14 @@ turning:  control = 0.7 × Beta + 0.3 × PID
 Output is clamped: `steer ∈ [−1, 1]`, `throttle ∈ [0, 0.75]`, `brake ∈ [0, 1]`. The throttle is
 dropped when the blended brake exceeds 0.5.
 
+The first tick of a route only advances the route planner and gives a zero control.
+
 > **The published TCP scores were not driven this way.** In that code `turn_KP` was 1.25
 > (InterFuser's value), the throttle was dropped at any brake above 0, and turns were never detected,
-> so the blend for straight roads applied throughout. See *Changes to how the agents drive* in
+> so the blend for straight roads applied throughout. The Beta path was limited before the blend
+> (throttle 0.75, no brake below 0.05), the controllers averaged over the ticks so far instead of 40,
+> and the first tick already drove. See *Changes to how the agents drive* in
 > [`README.md`](README.md#changes-since-the-paper).
-
-**Brake/throttle split:**
-```
-acc ≥ 0  → throttle = min(acc, max_throttle), brake = 0
-acc < 0  → throttle = 0, brake = |acc|
-if brake < 0.05: brake = 0
-```
 
 ---
 
@@ -1841,7 +1839,7 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `BlendControls` | Control | a_key, b_key, out_key, alpha |
 | `TCPStateAssemble` | TCP | speed_key, target_point_key, cmd_key, out_key |
 | `TCPModelRunner` | TCP | checkpoint_path, img_key, state_key, target_point_key |
-| `TCPBetaControl` | TCP | pred_key, brake_speed, brake_ratio |
+| `TCPBetaControl` | TCP | pred_key, out_key |
 | `TCPPIDControl` | TCP | pred_key, speed_key, target_point_key, aim_dist, angle_thresh |
 | `TurningStatusDetector` | TCP | last_control_key, window, threshold, count_thresh |
 | `TCPBlendControl` | TCP | ctrl_key, traj_key, status_key, out_key |

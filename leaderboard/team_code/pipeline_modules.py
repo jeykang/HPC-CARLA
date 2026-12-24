@@ -244,15 +244,15 @@ class TargetPointFromNextWaypoint:
         self.out_key = out_key
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
-        pos = np.array(context[self.pos_key], dtype=np.float32)
-        next_wp = np.array(context[self.next_waypoint_key], dtype=np.float32)
+        pos = np.array(context[self.pos_key], dtype=np.float64)
+        next_wp = np.array(context[self.next_waypoint_key], dtype=np.float64)
         compass = float(context.get(self.compass_key, 0.0))
         if np.isnan(compass):
             compass = 0.0
 
         theta = compass + np.pi / 2.0
-        R = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]], dtype=np.float32)
-        local_command_point = np.array([next_wp[0] - pos[0], next_wp[1] - pos[1]], dtype=np.float32)
+        R = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+        local_command_point = np.array([next_wp[0] - pos[0], next_wp[1] - pos[1]])
         target_point = R.T.dot(local_command_point)
 
         context[self.out_key] = target_point
@@ -1286,35 +1286,24 @@ class TCPStateAssemble:
 
 
 class TCPBetaControl:
-    """Sample Beta-distribution action from TCP pred dict → {steer, throttle, brake}.
+    """Mode of TCP's Beta-distributed action → {steer, throttle, brake}.
 
-    Mirrors TCP.process_action() using deterministic Beta mean for evaluation.
+    Mirrors TCP.process_action(), which has no settings: throttle and brake go to
+    the blend as the network gives them. TCPBlendControl limits the throttle.
     """
 
-    def __init__(
-        self,
-        pred_key: str = "tcp_pred",
-        out_key: str = "ctrl_ctrl",
-        brake_speed: float = 0.4,
-        brake_ratio: float = 1.1,
-        clip_delta: float = 0.25,
-        max_throttle: float = 0.75,
-    ):
+    def __init__(self, pred_key: str = "tcp_pred", out_key: str = "ctrl_ctrl"):
         self.pred_key = pred_key
         self.out_key = out_key
-        self.brake_speed = brake_speed
-        self.brake_ratio = brake_ratio
-        self.clip_delta = clip_delta
-        self.max_throttle = max_throttle
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         import torch
 
         pred = context[self.pred_key]
         # mu_branches and sigma_branches are Softplus outputs → they ARE α and β directly,
-        # not mean/sigma. Implement _get_action_beta from tcp/TCP/model.py lines 231-249.
-        alpha = pred["mu_branches"][0].clamp(min=1e-4)    # shape (2,), α ∈ (0, ∞)
-        beta_p = pred["sigma_branches"][0].clamp(min=1e-4)  # shape (2,), β ∈ (0, ∞)
+        # not mean/sigma. Same cases as _get_action_beta in tcp/TCP/model.py.
+        alpha = pred["mu_branches"][0]      # shape (2,), α ∈ (0, ∞)
+        beta_p = pred["sigma_branches"][0]  # shape (2,), β ∈ (0, ∞)
 
         x = torch.full_like(alpha, 0.5)
         # mode = (α-1)/(α+β-2) when both > 1
@@ -1331,18 +1320,7 @@ class TCPBetaControl:
         acc = float(action[0])
         steer = float(np.clip(action[1], -1.0, 1.0))
 
-        if acc >= 0.0:
-            throttle = acc
-            brake = 0.0
-        else:
-            throttle = 0.0
-            brake = abs(acc)
-
-        throttle = min(throttle, self.max_throttle)
-        if brake < 0.05:
-            brake = 0.0
-
-        context[self.out_key] = {"steer": steer, "throttle": throttle, "brake": brake}
+        context[self.out_key] = {"steer": steer, "throttle": max(acc, 0.0), "brake": max(-acc, 0.0)}
         return context
 
 
@@ -1386,37 +1364,10 @@ class TCPPIDControl:
         self.brake_ratio = brake_ratio
         self.clip_delta = clip_delta
         self.max_throttle = max_throttle
-        self._turn_KP = turn_KP
-        self._turn_KI = turn_KI
-        self._turn_KD = turn_KD
-        self._turn_n = turn_n
-        self._speed_KP = speed_KP
-        self._speed_KI = speed_KI
-        self._speed_KD = speed_KD
-        self._speed_n = speed_n
-        self._turn_window = None
-        self._speed_window = None
-
-    def _ensure_windows(self):
-        import collections
-        if self._turn_window is None:
-            self._turn_window = collections.deque(maxlen=self._turn_n)
-        if self._speed_window is None:
-            self._speed_window = collections.deque(maxlen=self._speed_n)
-
-    def _pid(self, window, KP, KI, KD, error):
-        window.append(error)
-        if len(window) >= 2:
-            integral = sum(window) / len(window)
-            derivative = window[-1] - window[-2]
-        else:
-            integral = error
-            derivative = 0.0
-        return KP * error + KI * integral + KD * derivative
+        self._turn = _SimplePID(turn_KP, turn_KI, turn_KD, turn_n)
+        self._speed = _SimplePID(speed_KP, speed_KI, speed_KD, speed_n)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
-        self._ensure_windows()
-
         pred = context[self.pred_key]
         speed = float(context[self.speed_key])
 
@@ -1450,14 +1401,10 @@ class TCPPIDControl:
         )
         angle_final = angle_target if use_target else angle
 
-        steer_delta = self._pid(self._turn_window, self._turn_KP, self._turn_KI,
-                                self._turn_KD, angle_final)
-        steer = float(np.clip(steer_delta, -1.0, 1.0))
+        steer = float(np.clip(self._turn.step(angle_final), -1.0, 1.0))
 
         delta = float(np.clip(desired_speed_dyn - speed, 0.0, self.clip_delta))
-        throttle_delta = self._pid(self._speed_window, self._speed_KP, self._speed_KI,
-                                   self._speed_KD, delta)
-        throttle = float(np.clip(throttle_delta, 0.0, self.max_throttle))
+        throttle = float(np.clip(self._speed.step(delta), 0.0, self.max_throttle))
         brake = bool(desired_speed_dyn < self.brake_speed or (
             desired_speed_dyn > 1e-3 and speed / desired_speed_dyn > self.brake_ratio
         ))
@@ -1476,13 +1423,13 @@ class TCPPIDControl:
 class TurningStatusDetector:
     """Classify current driving as turning (1) or straight (0).
 
-    Rolling 20-frame window of |steer| from the previously emitted control dict.
+    Rolling 20-frame window of |steer| from the previous tick's control.
     Status=1 when >10 of the last 20 frames have |steer| > 0.1.
     """
 
     def __init__(
         self,
-        last_control_key: str = "control",
+        last_control_key: str = "last_control",
         out_key: str = "turning_status",
         window: int = 20,
         threshold: float = 0.1,
@@ -1520,7 +1467,7 @@ class TCPBlendControl:
 
     straight (status=0): 0.3*ctrl + 0.7*traj
     turning  (status=1): 0.7*ctrl + 0.3*traj
-    Post-blend: brake > 0.5 → throttle = 0.
+    Post-blend: throttle at most 0.75, and 0 when brake > 0.5.
     """
 
     def __init__(
@@ -2080,7 +2027,11 @@ class WaypointTrackingPID:
 
 
 class _SimplePID:
-    """Internal stateful PID used by WaypointTrackingPID."""
+    """Stateful PID of WaypointTrackingPID and TCPPIDControl.
+
+    The same as the PIDController of LAV and TCP: the average runs over all n
+    errors, which are 0 at the start of a route.
+    """
     def __init__(self, KP, KI, KD, n):
         import collections
         self.KP, self.KI, self.KD = KP, KI, KD

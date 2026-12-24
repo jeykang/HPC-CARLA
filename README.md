@@ -577,11 +577,14 @@ towns have their own scenarios (see *Headlights* and *Town07 and Town10HD* above
   any brake above 0. TCP itself does so only above 0.5 and often brakes a little: with synthetic
   network output its throttle was cut on a third of the ticks. CILRS lost its throttle when it was not
   larger than the brake. The other agents never return both.
-- **What still differs in TCP.** Four small things. The averages of the controller that follows the
-  planned path start empty instead of with zeros, which changed the steering by up to 0.29 in the first
-  two seconds of a synthetic drive that begins in a turn. The network's throttle is limited to 0.75
-  before the two controllers are blended instead of after. A brake below 0.05 from the network is
-  dropped. The pipeline drives from the first tick, the original agent from the second.
+- **TCP's start and small brakes (2026-12-24).** Four smaller differences are gone, too. The averages of
+  the controller that follows the planned path started empty instead of with zeros, which changed the
+  steering by up to 0.29 in the first two seconds of a synthetic drive that begins in a turn. The
+  network's throttle was limited to 0.75 before the two controllers were blended instead of after. A
+  brake below 0.05 from the network was dropped. The pipeline drove from the first tick, the original
+  agent from the second. On synthetic drives, TCP now gets the original agent's network inputs and
+  gives its controls on every tick. `TCPBetaControl` lost four arguments with this; a copy of
+  `tcp.yaml` that still names them stops at the start with a message that says so.
 - **LiDAR of InterFuser and LAV (2026-12-23).** Neither YAML says what LiDAR the agent needs. Since
   2026-12-01 the Leaderboard lets an agent choose, and the pipeline then filled the gaps with a weaker
   one: 32 channels, 50 m and 100,000 points per second. The agents now get the Leaderboard's own again

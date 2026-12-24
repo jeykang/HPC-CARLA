@@ -25,7 +25,7 @@ and brake are both positive. `ClampControl` with `zero_throttle_when_braking_ove
 | `input_data` | dict | Raw Leaderboard sensor dict `{sensor_id: (frame, raw)}` |
 | `timestamp` | float | Simulation timestamp |
 | `global_step` | int | Step counter (0-based) |
-| `last_control` | carla.VehicleControl | Previous step's output control |
+| `last_control` | carla.VehicleControl | The control the pipeline gave on the previous tick, before extensions and clamping. `None` on the first tick |
 | `config` | dict | Parsed YAML config |
 | `agent` | ConsolidatedAgent | Agent instance (carries `_global_plan`) |
 
@@ -250,16 +250,17 @@ Derive a control action from the Beta-distribution head of TCP.
 
 `mu_branches` and `sigma_branches` are Softplus outputs (range (0,∞)) — they are the α and β
 parameters directly, not mean/sigma. Implements `_get_action_beta` from the original model: mode
-`= (α-1)/(α+β-2)` when both > 1, scaled to [-1, 1].
+`= (α-1)/(α+β-2)` when both > 1, scaled to [-1, 1]. Throttle and brake are passed on as they are;
+`TCPBlendControl` limits the result.
 
-- **Args**: `pred_key='tcp_pred'`, `out_key='ctrl_ctrl'`, `brake_speed=0.4`,
-  `brake_ratio=1.1`, `clip_delta=0.25`, `max_throttle=0.75`
+- **Args**: `pred_key='tcp_pred'`, `out_key='ctrl_ctrl'`
 - **Writes**: `context[out_key]` — `{steer, throttle, brake}` dict
 
 ### `TCPPIDControl`
 PID control on TCP's predicted waypoints. Faithful reimplementation of `TCP.control_pid()`,
 including the three-angle outlier-rejection logic that suppresses noisy waypoints on straight roads
-by falling back to the GPS-derived angle.
+by falling back to the GPS-derived angle. Both controllers average over their whole window from the
+first tick on, with zeros for the ticks before, as the original's do.
 
 - **Args**: `pred_key='tcp_pred'`, `speed_key='speed'`, `target_point_key='target_point'`,
   `out_key='ctrl_traj'`, `aim_dist=4.0`, `angle_thresh=0.3`, `dist_thresh=10.0`,
@@ -270,15 +271,17 @@ by falling back to the GPS-derived angle.
 
 ### `TurningStatusDetector`
 Classify the current driving situation as turning (1) or straight (0) using a rolling window of
-the previous control's steer magnitude.
+the previous control's steer magnitude: turning when more than `count_thresh` of the last `window`
+ticks steered by more than `threshold`.
 
-- **Args**: `last_control_key='control'`, `out_key='turning_status'`, `window=20`,
+- **Args**: `last_control_key='last_control'`, `out_key='turning_status'`, `window=20`,
   `threshold=0.1`, `count_thresh=10`
 - **Writes**: `context[out_key]` — `int` (0 or 1)
 
 ### `TCPBlendControl`
 Blend the Beta-distribution control and the PID-trajectory control based on turning status.
-Straight: 0.3×Beta + 0.7×PID. Turning: 0.7×Beta + 0.3×PID. Clamps all outputs to valid ranges.
+Straight: 0.3×Beta + 0.7×PID. Turning: 0.7×Beta + 0.3×PID. The throttle is limited to 0.75 and dropped
+when the brake exceeds 0.5.
 
 - **Args**: `ctrl_key='ctrl_ctrl'`, `traj_key='ctrl_traj'`, `status_key='turning_status'`,
   `out_key='control'`
@@ -566,7 +569,7 @@ python3 continuous_cli.py new-agent myagent          # scaffold a starter config
 `validate-config` hard-fails on malformed shape, a missing `module`/`class`, bad
 `args`, or a step whose class doesn't exist in its module (catching typos before
 a cluster round-trip), and prints each step with its args so the key flow is
-reviewable. The same checks run in CI via `tests/test_config_schema.py`.
+reviewable. `tests/test_config_schema.py` runs the same checks on every config.
 
 A step's `args` are passed to its class's constructor by name and have to match it.
 An argument the constructor does not declare (a misspelled name, for instance) or a
