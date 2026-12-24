@@ -113,7 +113,19 @@ class ContinuousManager:
             error = ValueError("no job list")
         raise RuntimeError(f"{self.queue_file} is unreadable after {retries} reads: {error}")
 
-    def _with_lock(self, func):
+    def _read_history(self) -> Dict[str, Any]:
+        """The record of all attempts. FileNotFoundError if there is none yet."""
+        problem = "no job list"
+        try:
+            history = json.loads(self.completed_file.read_text())
+            if isinstance(history, dict) and isinstance(history.get('jobs'), list):
+                return history
+        except ValueError as exc:
+            problem = exc
+        raise ValueError(f"{self.completed_file} is damaged: {problem}. Repair it, or start a new queue "
+                         f"with `reset`, which keeps the old files.")
+
+    def _with_lock(self, func, finish_commit=True):
         """Execute function with file lock.
 
         Every node of a run takes this lock on the shared state directory, so
@@ -127,6 +139,8 @@ class ContinuousManager:
         Only a real overlap can trip this (each identity is fsynced before its
         holder goes on), but an overlap whose traces this node cannot see is
         missed: tools/fs_lock_selftest.py is the check to run before a campaign.
+
+        A commit that was cut off is carried out first (`finish_commit`).
         """
         self.lock_file.parent.mkdir(parents=True, exist_ok=True)
         intruder = None
@@ -135,8 +149,8 @@ class ContinuousManager:
             _settle_after_lock(self.state_dir)
             token = self._sign_lock()
             try:
-                if self.journal.exists():
-                    self._publish_terminal(json.loads(self.journal.read_text()))
+                if finish_commit and self.journal.exists():
+                    self._finish_commit()
                 result = func()
             finally:
                 intruder = self._lock_intruder(token)
@@ -204,13 +218,27 @@ class ContinuousManager:
         _atomic_write_json(self.journal, intent)
         self._publish_terminal(intent, queue)
 
+    def _finish_commit(self):
+        """Carry out what a process had begun to commit when it was killed."""
+        try:
+            intent = json.loads(self.journal.read_text())
+            wanted = {'queue_rows', 'attempts', 'gpu_state', 'event_offset'}
+            problem = None if isinstance(intent, dict) and wanted <= set(intent) else "it is not complete"
+        except ValueError as exc:
+            problem = exc
+        if problem is not None:
+            raise ValueError(f"{self.journal} is damaged: {problem}. It holds the end of an attempt that was being "
+                             f"recorded. Move it away, and the attempt is repeated if the queue does not have its "
+                             f"end yet, or start a new queue with `reset`, which keeps the old files.")
+        self._publish_terminal(intent)
+
     def _publish_terminal(self, intent, queue=None):
         replay = queue is None
         if replay:
-            queue = json.loads(self.queue_file.read_text())
+            queue = self._read_queue()
             by_id = {row['id']: row for row in intent['queue_rows']}
             queue['jobs'] = [by_id.get(row['id'], row) for row in queue['jobs']]
-        history = json.loads(self.completed_file.read_text()) if self.completed_file.exists() else {'jobs': []}
+        history = self._read_history() if self.completed_file.exists() else {'jobs': []}
         known = {attempt_key(row) for row in history['jobs']}
         new_entries = [row for row in intent['attempts'] if attempt_key(row) not in known]
         history['jobs'].extend(new_entries)
@@ -565,6 +593,11 @@ class ContinuousManager:
         route_scores = self._route_scores(j['route'] for j in combinations)
 
         def _reset(combinations):
+            if self.journal.exists():
+                try:
+                    self._finish_commit()
+                except Exception as exc:        # whatever is wrong with it: it is kept beside the queue
+                    print(f"The end of an attempt could not be recorded: {exc}")
             if self.queue_file.exists():
                 try:
                     started = [j['id'] for j in self._read_queue()['jobs'] if j.get('status') == 'running']
@@ -617,6 +650,8 @@ class ContinuousManager:
             # of the campaign that ends here ran. Keep them: nothing else tells
             # that campaign's output from older output in the same dataset tree.
             kept = self._keep_previous_queue()
+            if self.journal.exists():
+                self.journal.unlink()       # first: it would be carried out on the new queue
 
             _atomic_write_json(self.queue_file, {'jobs': jobs, 'total': len(jobs), 'completed': 0,
                                                  'campaign_id': campaign_id,
@@ -656,7 +691,7 @@ class ContinuousManager:
                     print(line)
             return len(jobs)
         
-        return self._with_lock(lambda: _reset(combinations))
+        return self._with_lock(lambda: _reset(combinations), finish_commit=False)
 
     def _keep_previous_queue(self):
         """Copy the queue and its attempt history aside before `reset` replaces them.
@@ -669,7 +704,7 @@ class ContinuousManager:
         """
         started = False
         present = []
-        for path in (self.queue_file, self.completed_file):
+        for path in (self.queue_file, self.completed_file, self.journal):
             try:
                 text = path.read_text()
             except FileNotFoundError:
@@ -791,7 +826,7 @@ class ContinuousManager:
             now = datetime.utcnow()
             terminal = []
             # A pre-journal worker may already have published its final queue row.
-            history = json.loads(self.completed_file.read_text()) if self.completed_file.exists() else {"jobs": []}
+            history = self._read_history() if self.completed_file.exists() else {"jobs": []}
             known = {attempt_key(r) for r in history["jobs"]}
             missing = [dict(r) for r in q["jobs"] if r.get("status") in ("completed", "failed")
                        and attempt_key(r) not in known]
@@ -1045,7 +1080,7 @@ class ContinuousManager:
     def export_results(self, output_file: str = 'collection_results.json'):
         """Export completed job results"""
         try:
-            completed_data = self._with_lock(lambda: json.loads(self.completed_file.read_text()))
+            completed_data = self._with_lock(self._read_history)
             latest = {row['id']: row for row in completed_data['jobs']}
             completed = [row for row in latest.values() if row.get('status') == 'completed']
             results = {
@@ -1110,8 +1145,7 @@ class ContinuousManager:
     def optimize_runtime_estimates(self):
         """Optimize runtime estimates based on completed jobs"""
         def _optimize():
-            with open(self.completed_file, 'r') as f:
-                completed_data = json.load(f)
+            completed_data = self._read_history()
             with open(self.runtime_file, 'r') as f:
                 runtime_data = json.load(f)
             
@@ -1144,8 +1178,7 @@ class ContinuousManager:
     def show_runtime_analysis(self):
         """Show detailed runtime analysis"""
         try:
-            with open(self.completed_file, 'r') as f:
-                completed_data = json.load(f)
+            completed_data = self._read_history()
             with open(self.runtime_file, 'r') as f:
                 runtime_data = json.load(f)
             with open(self.queue_file, 'r') as f:
@@ -2538,9 +2571,12 @@ def main():
                   f"sharing it. Check the filesystem with tools/fs_lock_selftest.py, then remove "
                   f"that file to run again.")
     elif args.command == 'reset':
-        count = manager.reset_queue(args.agents, args.weather, args.routes,
-                            smoke=getattr(args, 'smoke', False),
-                            limit=getattr(args, 'limit', None))
+        try:
+            count = manager.reset_queue(args.agents, args.weather, args.routes,
+                                smoke=getattr(args, 'smoke', False),
+                                limit=getattr(args, 'limit', None))
+        except RuntimeError as exc:
+            sys.exit(f"Not reset: {exc}")
         sys.exit(0 if count else 1)
     elif args.command == 'retry':
         manager.retry_failed(args.max_attempts)

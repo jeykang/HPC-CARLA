@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -211,6 +211,63 @@ def test_a_damaged_queue_can_be_replaced(tmp_path, monkeypatch, damaged):
     assert (kept / "job_queue.json").read_text() == damaged
 
 
+def cut_off_while_it_was_recorded(tmp_path, monkeypatch):
+    """A campaign whose only job was completed. The process was killed while it recorded that."""
+    monkeypatch.setenv("PROJECT_ROOT", str(ROOT))
+    monkeypatch.setattr("manage_continuous.time.sleep", lambda seconds: None)
+    manager = ContinuousManager(tmp_path / "state")
+    manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"])
+    queue = json.loads(manager.queue_file.read_text())
+    done = dict(queue["jobs"][0], status="completed", attempt_id="first", node="node-A", gpu=0, duration=60)
+    queue["jobs"][0].update(status="running", attempt_id="first")
+    manager.queue_file.write_text(json.dumps(queue))
+    with patch.object(manager, "_publish_terminal"):
+        manager._commit_terminal(queue, [done], [done])
+    assert manager.journal.exists()
+    return manager
+
+
+# `reset` then carried the record out on the queue that it was there to replace, and could not
+# replace a damaged one. The job numbers of a new queue begin at 0 again: carried out there,
+# the record would settle a job that was never driven.
+def test_reset_carries_out_what_was_being_recorded(tmp_path, monkeypatch):
+    manager = cut_off_while_it_was_recorded(tmp_path, monkeypatch)
+    assert manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"]) == 1
+    kept, = (tmp_path / "state" / "previous_queues").iterdir()
+    assert [job["status"] for job in json.loads((kept / "job_queue.json").read_text())["jobs"]] == ["completed"]
+    assert [job["attempt_id"] for job in json.loads((kept / "completed_jobs.json").read_text())["jobs"]] == ["first"]
+    assert [job["status"] for job in json.loads(manager.queue_file.read_text())["jobs"]] == ["pending"]
+
+
+@pytest.mark.parametrize("name", ["job_queue.json", "completed_jobs.json", ".terminal-commit.json"])
+@pytest.mark.parametrize("damaged", ["{", '{"jobs": 1}', None])
+def test_reset_replaces_a_queue_whose_records_are_damaged(tmp_path, monkeypatch, capsys, name, damaged):
+    manager = cut_off_while_it_was_recorded(tmp_path, monkeypatch)
+    path = manager.state_dir / name
+    if damaged is None:
+        path.unlink()
+    else:
+        path.write_text(damaged)
+    assert manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"]) == 1
+    if damaged is not None:
+        assert str(path) in capsys.readouterr().out
+        kept, = (tmp_path / "state" / "previous_queues").iterdir()
+        assert (kept / name).read_text() == damaged and (kept / ".terminal-commit.json").exists()
+    assert not manager.journal.exists()
+    assert manager.reclaim_stale(0) == (0, 0)
+    assert [job["status"] for job in json.loads(manager.queue_file.read_text())["jobs"]] == ["pending"]
+    assert json.loads(manager.completed_file.read_text()) == {"jobs": []}
+
+
+# Every other command ended with "Expecting value: line 1 column 1" and named no file.
+@pytest.mark.parametrize("name", ["completed_jobs.json", ".terminal-commit.json"])
+def test_a_damaged_record_is_named(tmp_path, monkeypatch, name):
+    manager = cut_off_while_it_was_recorded(tmp_path, monkeypatch)
+    (manager.state_dir / name).write_text("")
+    with pytest.raises(ValueError, match=f"{name} is damaged: .*`reset`"):
+        manager.reclaim_stale(0)
+
+
 def test_launcher_checks_selected_image_before_reset_and_propagates_failures(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
@@ -224,7 +281,8 @@ def test_launcher_checks_selected_image_before_reset_and_propagates_failures(tmp
     sif = tmp_path / "external image.sif"
     state = project / "collection_state"
     state.mkdir()
-    (state / "job_queue.json").write_text("original")
+    original = '{"jobs": []}'
+    (state / "job_queue.json").write_text(original)
     submit = tmp_path / "sbatch"
     submit.write_text("#!/bin/sh\necho 'submission rejected' >&2\nexit 17\n")
     submit.chmod(0o755)
@@ -233,7 +291,7 @@ def test_launcher_checks_selected_image_before_reset_and_propagates_failures(tmp
                "start", "--slurm", "--sif", str(sif)]
     result = subprocess.run(command + ["--reset"], capture_output=True, text=True, env=env)
     assert result.returncode and "Missing required files" in result.stdout
-    assert (state / "job_queue.json").read_text() == "original"
+    assert (state / "job_queue.json").read_text() == original
     sif.touch()
     result = subprocess.run(command + ["--reset"], capture_output=True, text=True, env=env)
     assert result.returncode and "prerequisites found" in result.stdout
