@@ -38,7 +38,11 @@ BASE_RPC_PORT=${BASE_RPC_PORT:-$((2000 + NODE_ID * 1000))}
 # Workers from overlapping allocations on the same node would share RPC ports.
 # (`start --local` sets a time to wait for one that is shutting down.)
 exec 9>"$STATE_DIR/coordinator_${NODE_NAME}.lock"
-flock -n 9 || { (( ${COORDINATOR_LOCK_WAIT_SEC:-0} > 0 )) && flock -w "$COORDINATOR_LOCK_WAIT_SEC" 9; } || {
+flock -n 9 || {
+  (( ${COORDINATOR_LOCK_WAIT_SEC:-0} > 0 )) &&
+    echo "[coordinator] waiting for an earlier coordinator of $NODE_NAME to end" &&
+    flock -w "$COORDINATOR_LOCK_WAIT_SEC" 9
+} || {
   echo "A coordinator already owns $NODE_NAME" >&2
   # The other nodes of this job end the run when none of them is left to work on it.
   if (( ALLOCATION_NODES > 1 )); then : > "$GAVE_UP_MARKER" || true; fi

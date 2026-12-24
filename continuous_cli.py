@@ -710,9 +710,11 @@ class ContinuousCLI:
                 self._forget_coordinator(process.pid)
                 print(f"✗ Not started: the coordinator ended at once (exit status {process.returncode}):",
                       file=sys.stderr)
-                for line in log_file.read_text(errors='replace').splitlines()[-5:]:
+                said = log_file.read_text(errors='replace')
+                for line in said.splitlines()[-5:]:
                     print(f"    {line}", file=sys.stderr)
-                print("  If another run owns this machine, stop it first.", file=sys.stderr)
+                if 'A coordinator already owns' in said:
+                    print("  Another run owns this machine. Stop it first.", file=sys.stderr)
                 return False
             print(f"✓ Started with PID: {process.pid}")
             print(f"✓ Log file: {log_file}")
@@ -764,18 +766,18 @@ class ContinuousCLI:
 
         It ends when another coordinator does not let go of the node's lock, or
         when it cannot read the queue. It reports `[coordinator] ready` in its log
-        once both are done. One that does neither within `patience` seconds counts
-        as started.
+        once both are done, and before that whether it has to wait for the lock.
+        One that does neither within `patience` seconds counts as started.
         """
         began, told = time.monotonic(), False
         while True:
             ended = process.poll() is not None
-            if '[coordinator] ready' in log_file.read_text(errors='replace'):
+            said = log_file.read_text(errors='replace')
+            if '[coordinator] ready' in said:
                 return False
-            waited = time.monotonic() - began
-            if ended or waited > patience:
+            if ended or time.monotonic() - began > patience:
                 return ended
-            if waited > 2 and not told:
+            if not told and '[coordinator] waiting' in said:
                 print("Waiting for an earlier coordinator on this machine to end...", flush=True)
                 told = True
             time.sleep(0.05)

@@ -238,6 +238,7 @@ def test_start_fails_while_another_coordinator_owns_the_node(cli, capsys):
         said = capsys.readouterr()
         assert "Started" not in said.out
         assert "Not started" in said.err and "A coordinator already owns node-A" in said.err
+        assert "Another run owns this machine" in said.err
         after = {name: (cli.state_dir / name).read_text() for name in before}
         expect(after, before, "records of the coordinator that is running")
         expect(cli._coordinator_check(running.pid)[0], "ours", "verdict `stop` would come to")
@@ -262,7 +263,7 @@ def own_the_node(cli, seconds):
 # servers down, so `stop` followed by `start` left nothing running. One whose queue
 # is done does the same by itself, and is still on record then.
 @pytest.mark.parametrize("on_record", [False, True], ids=["after stop", "queue done"])
-def test_start_waits_for_a_coordinator_that_is_shutting_down(cli, on_record):
+def test_start_waits_for_a_coordinator_that_is_shutting_down(cli, on_record, capsys):
     ending = own_the_node(cli, 1)
     try:
         if on_record:
@@ -271,6 +272,7 @@ def test_start_waits_for_a_coordinator_that_is_shutting_down(cli, on_record):
         began = time.monotonic()
         assert start_locally(cli)
         expect(0.3 < time.monotonic() - began < 8, True, "start returned once the coordinator owned the node")
+        assert "Waiting for an earlier coordinator" in capsys.readouterr().out
         pid = int((cli.state_dir / "coordinator.pid").read_text())
         expect((pid != ending.pid, cli._coordinator_check(pid)[0]), (True, "ours"), "coordinator on record")
         os.killpg(pid, signal.SIGKILL)
@@ -298,11 +300,14 @@ def test_stop_ends_a_start_that_is_still_waiting(cli):
 
 
 # With a queue that cannot be read the coordinator ends right after it has the node.
+# Reading it several times takes a while, and `start` said that it was waiting for an
+# earlier coordinator, and in the end that another run might own the machine.
 def test_start_fails_if_the_coordinator_ends_after_taking_the_node(cli, capsys):
-    cli.coordinator_script.write_text("echo '[coordinator] node=here'\necho 'no queue' >&2\nexit 1\n")
+    cli.coordinator_script.write_text("echo '[coordinator] node=here'\nsleep 2.5\necho 'no queue' >&2\nexit 1\n")
     expect(start_locally(cli), False, "result of the start")
     said = capsys.readouterr()
     assert "Started" not in said.out and "no queue" in said.err
+    assert "earlier coordinator" not in said.out and "Another run" not in said.err
     expect(records(cli), [], "coordinator records")
 
 
