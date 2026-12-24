@@ -137,6 +137,40 @@ def test_likelihood_no_worse_than_feasible_point(tmp_path):
     )
 
 
+# Three sunset presets had another cloudiness than in CARLA 0.9.10.1. The weathers here are those that the
+# evaluator gives the simulator, so this needs CARLA's Python module, and its `agents`: run it in the container.
+def test_the_weather_table_is_that_of_the_evaluator():
+    from tools import weather_axes
+
+    if pytest.importorskip("carla").__name__ != "carla":
+        pytest.skip("needs CARLA's Python module")
+    from leaderboard.utils import route_parser
+
+    given = {index: (name, *(round(getattr(weather, key), 3) for key in (
+        "cloudiness", "precipitation", "precipitation_deposits", "sun_altitude_angle", "fog_density")))
+        for index, (name, weather) in enumerate(route_parser._WEATHERS.items())}
+    assert weather_axes.WEATHER_RAW == given
+
+
+# A harvest has columns for the axes. They hold what the table said when the harvest was made.
+def test_the_axes_are_those_of_the_table_not_of_the_harvest(tmp_path):
+    from tools import sensitivity_matrix as sensitivity
+    from tools import weather_axes
+    from tools.route_difficulty import DifficultyModel
+
+    harvest, weathers = tmp_path / "harvest.csv", (9, 11, 13, 20)
+    with open(harvest, "w", newline="") as f:
+        table = csv.DictWriter(f, ["agent", "route_file", "route_id", "weather", "status", *sensitivity.WX_AXES])
+        table.writeheader()
+        for weather in weathers:
+            table.writerow(dict(dict.fromkeys(sensitivity.WX_AXES, 0.25), agent="tcp", route_file="routes_town03_tiny.xml",
+                                route_id="RouteScenario_0", weather=weather, status="Completed"))
+    rows = sensitivity.load_rows(str(harvest), DifficultyModel(ROOT / "leaderboard/data/training_routes",
+                                                              ROOT / "leaderboard/data/scenarios"))
+    expect([{axis: row["feat"][axis] for axis in sensitivity.WX_AXES} for row in rows],
+           [weather_axes.axes(weather) for weather in weathers], "weather axes of the four drives")
+
+
 def campaign(failure_probability, drives=2000):
     """The same number of drives in each of the 21 weathers, failing exactly as often as given."""
     from tools import sensitivity_matrix as sensitivity

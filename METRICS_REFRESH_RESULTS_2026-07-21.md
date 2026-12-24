@@ -231,24 +231,26 @@ Roach. Full table written to `paper_artifacts/sensitivity_matrix.md`.
 >
 > | agent | n | λ₀ | λ(illum_dark) [95% CI] | λ(fog) [95% CI] |
 > |---|---:|---:|---|---|
-> | CILRS | 4,037 | 1.40 | 0.00 [−0.90, 0.90] | 0.00 [−1.00, 1.00] |
+> | CILRS | 4,037 | 1.40 | 0.00 [−0.89, 0.89] | 0.00 [−1.00, 1.00] |
 > | InterFuser | 1,133 | 0.60 | 0.00 [−0.34, 0.34] | 0.02 [−0.42, 0.46] |
 > | NEAT | 1,755 | 0.32 | 0.05 [−0.15, 0.25] | 0.00 [−0.26, 0.26] |
 > | TCP | 2,410 | 0.57 | 0.01 [−0.46, 0.48] | 0.06 [−0.44, 0.55] |
-> | Roach | 3,199 | 0.14 | 0.09 [−0.11, 0.29] | 0.16 [−0.12, 0.44] |
+> | Roach | 3,199 | 0.14 | 0.09 [−0.11, 0.30] | 0.16 [−0.12, 0.44] |
 >
 > No weight is significant for any agent, `precip`, `road_water` and `cloud` included. The intervals allow
 > for routes and weathers that are hard for other reasons than these axes (since 2026-12-24). Before, every
 > drive counted as independent, and Roach's `fog` came out as significant ([0.02, 0.30]). It is above 0 only
 > in the night presets, so this sample cannot tell fog from darkness anyway. Counting simulator crashes as
 > failures and adding July's geometry and scenario axes, as in the table above, gives the same picture.
+> The cloudiness of three sunset weathers was wrong in `tools/weather_axes.py` until 2026-12-24. The table
+> here has the right one, which moved no number by more than 0.05; the July table above has the wrong one.
 >
 > *NEAT on L40S (added 2026-12-24).* The harvest of its August campaign (3,027 evaluations, 2,880 of them
 > driving outcomes) gives λ₀ = 0.31 [0.15, 0.47] and `illum_dark` 0.00 [−0.15, 0.15]; `precip` is 0.11
 > [−0.05, 0.26], and `road_water`, `cloud` and `fog` are 0.00 with intervals of up to ±0.19. The 0.50
 > [0.35, 0.66] quoted in [`README.md`](README.md#l40s-cross-hardware-run) came from the July model, which had
 > no constant, counted simulator crashes as failures and had axes for the routes as well. Leaving out only
-> the constant gives 0.23 [−0.11, 0.57].
+> the constant gives 0.23 [−0.12, 0.57].
 >
 > The failure shares show the same without a model (driving outcomes of the same harvest; intervals
 > from a bootstrap over routes):

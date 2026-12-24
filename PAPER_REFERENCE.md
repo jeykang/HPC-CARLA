@@ -1196,7 +1196,7 @@ causes, both since diagnosed.
 
 **1 — Illumination dominates, against a low ceiling.** Decomposing the 0–20 weather ordinal into
 physical axes (`tools/weather_axes.py`: `illum_dark / precip / road_water / cloud / fog`; Night
-params exact from `consolidated_agent.py`) and fitting a per-agent noisy-OR
+params from the evaluator's `route_parser.py`, the others from CARLA) and fitting a per-agent noisy-OR
 `P(fail)=1−exp(−Σ λ_j x_j)` (`tools/sensitivity_matrix.py`, Newton MLE + Hessian CIs; validated on
 synthetic ground truth in `tools/noisy_or_sanity.py`) shows the recoverable signal is
 **illumination** — "dark = hard." A cross-validated head-to-head
@@ -1947,7 +1947,7 @@ coarse. (§7)
 
 ## Appendix A — Weather Presets
 
-Order matches `_WEATHER_IDS` in `consolidated_agent.py` (0-indexed).
+Order matches `_WEATHER_IDS` in `leaderboard/leaderboard/utils/route_parser.py` (0-indexed).
 
 | Index | Name | Category | Difficulty Score |
 |-------|------|----------|-----------------|

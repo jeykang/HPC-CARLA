@@ -64,7 +64,7 @@ from route_difficulty import DifficultyModel  # noqa: E402
 from route_geometry import geometry_ids  # noqa: E402
 
 # Fit axes: route geometry + scenario density (from the route XML), then the
-# physical weather axes (already normalised [0,1] by the harvester).
+# physical weather axes (normalised to [0,1] in tools/weather_axes.py).
 GEOM_AXES = ["geom", "scen"]
 WX_AXES = ["illum_dark", "precip", "road_water", "cloud", "fog"]
 FIT_AXES = GEOM_AXES + WX_AXES
@@ -116,9 +116,9 @@ def episode_axes(row, table, model):
 def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=None):
     """Read the harvested per-route CSV -> list of {agent, feat{axis:val}, fail, route, weather}.
 
-    Geometry and scenario exposure are joined by episode. The weather axes are
-    read from the harvester's columns, falling back to recomputing from the
-    weather index if an older CSV lacks them.
+    Geometry and scenario exposure are joined by episode. The weather axes come from
+    tools/weather_axes.py by the number of the weather. The harvester's columns hold
+    what that table said when the harvest was made, and it has been corrected since.
 
     Rows that are not driving outcomes (simulator crash, agent error, unknown
     status) are skipped unless count_crashes is set, in which case every
@@ -136,18 +136,10 @@ def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=No
                 continue
             measured, source = episode_axes(r, table, model)
             feat = dict(zip(GEOM_AXES, measured or (0.0, 0.0)))
-            have_wx = all(r.get(k) not in (None, "") for k in WX_AXES)
-            if have_wx:
-                for k in WX_AXES:
-                    feat[k] = _num(r.get(k))
-            else:  # older CSV: recompute from the weather index
-                try:
-                    ax = weather_axes.axes(int(r.get("weather")))
-                    for k in WX_AXES:
-                        feat[k] = ax[k]
-                except Exception:
-                    for k in WX_AXES:
-                        feat[k] = None
+            try:
+                feat.update(weather_axes.axes(int(r.get("weather"))))
+            except (KeyError, TypeError, ValueError):       # a weather that is none of ours
+                feat.update({k: _num(r.get(k)) for k in WX_AXES})
             if any(feat[k] is None for k in FIT_AXES):
                 continue
             status = (r.get("status") or "").strip().lower()

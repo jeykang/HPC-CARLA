@@ -614,6 +614,12 @@ agents. **None of them has run on a cluster yet.**
   an agent mostly has the same result on a route in all weathers. With junction and scenario counts drawn at
   random, 20 to 45% of their weights came out as significant in simulated campaigns (2.5% is the aim); now it
   is 0 to 6%. The one weight of the final campaign that was still significant, Roach's for fog, no longer is.
+- **Cloudiness of three weathers.** For WetCloudySunset, HardRainSunset and SoftRainSunset (9, 11 and 13)
+  `tools/weather_axes.py` had a cloudiness of 80, 90 and 70. In CARLA 0.9.10.1 it is 90, 80 and 90. The
+  runs themselves had the right weathers, because the evaluator uses the simulator's own presets; only the
+  failure model was given the wrong numbers. A harvest holds what the table said when it was made, so
+  `tools/sensitivity_matrix.py` now looks up the axes itself. Little changes: the weight of the clouds for
+  CILRS is 0.23 instead of 0.24, and still no weight is significant.
 - **Which attempt counts.** Where several attempts had driven a route, the result tools took the one that
   had got through the most routes. Under a time limit that is the attempt that lost the least time, so
   its routes timed out less often: 25 to 27% in a simulation, against 36 to 37% over all attempts. The
