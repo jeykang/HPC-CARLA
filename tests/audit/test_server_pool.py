@@ -1,16 +1,19 @@
 """CARLA server pool and evaluator launch: per-GPU HOME, device selection, the
 driver-library bind, forced restarts and stopping servers with clients attached."""
 
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from audit_support import expect, spawn
+from audit_support import ROOT, expect, spawn, wait_until
 
 SLEEPER = "import time; time.sleep(120)"
 
@@ -174,6 +177,25 @@ def test_evaluator_binds_the_library_found_on_its_node(manager, tmp_path, monkey
     expect(in_env, [f"{library}:{library}"] if library else [], "driver library bound through the environment")
 
 
+# DATASET_DIR on a scratch filesystem, HPC_CARLA_STAGE_ROOT on a local disk. The container
+# shows the project tree and nothing else of the host, so the agent wrote its results to a
+# directory that went away with the container.
+def test_evaluator_sees_the_directories_it_writes_to(manager, tmp_path, monkeypatch):
+    import manage_continuous
+
+    dataset, stage = tmp_path / "scratch" / "dataset", tmp_path / "local" / "stage"
+    monkeypatch.setenv("DATASET_DIR", str(dataset))
+    monkeypatch.setenv("HPC_CARLA_STAGE_ROOT", str(stage))
+    monkeypatch.setenv("SINGULARITY_BINDPATH", "/site/data,/opt")
+    with patch("manage_continuous.find_gpucomp", return_value=None):
+        env = launch(manager)["env"]
+    wanted = [f"{dataset}:{dataset}", f"{stage}:{stage}"]
+    expect(env["SINGULARITY_BINDPATH"].split(","), ["/site/data", "/opt"] + wanted, "binds for Singularity")
+    expect(env["APPTAINER_BINDPATH"].split(","), wanted, "binds for Apptainer")
+    expect((dataset.is_dir(), stage.is_dir()), (True, True), "directories to bind exist")
+    expect(manage_continuous._dirs_outside(tmp_path, str(dataset), None), [], "directories to bind inside the project")
+
+
 @pytest.mark.parametrize(
     "configured,exists,expected",
     [("", False, None), ("/site/libnvidia-gpucomp.so.1", True, "/site/libnvidia-gpucomp.so.1"),
@@ -283,8 +305,6 @@ def boots(server, monkeypatch):
 
 
 def boot_events(server):
-    import json
-
     log = server.STATE_DIR / "metrics" / "servers" / server.NODE_NAME / "carla_pool.jsonl"
     if not log.exists():
         return []
@@ -356,6 +376,7 @@ def test_unconfirmed_home_flag_adds_no_launch(server, boots, monkeypatch):
 def listening(server, monkeypatch):
     """A server whose RPC port answers and whose process looks healthy."""
     actions = []
+    server._write_state({"servers": {"0": {"gpu": 0, "rpc_port": 2000, "tm_port": 7000, "pid": 1}}})
     monkeypatch.setattr(server, "is_port_open", lambda host, port: port == 2000)
     monkeypatch.setattr(server, "_wedged_pid_on_port", lambda rpc: None)
     monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc: actions.append(("kill", gpu, rpc)))
@@ -410,6 +431,8 @@ def test_a_server_with_an_evaluator_is_kept_and_reported(server, monkeypatch, ca
     monkeypatch.setattr(server, "_wedged_pid_on_port", lambda rpc: None)
     monkeypatch.setattr(server, "ensure", lambda *_: pytest.fail("the server was started again"))
     monkeypatch.setattr(server, "_evaluator_pids_on_port", lambda rpc: [41] if rpc == 2000 else [])
+    server._write_state({"servers": {
+        str(gpu): {"gpu": gpu, "rpc_port": 2000 + 100 * gpu, "tm_port": 7000 + 100 * gpu, "pid": 1} for gpu in (0, 1)}})
     started = server.start_pool([0, 1], 2000, 100, 5000)
     expect([started[gpu].get("in_use_by") for gpu in "01"], [[41], None], "evaluators reported per GPU")
     assert "gpu0: evaluator pid(s) [41] of an earlier run" in capsys.readouterr().out
@@ -417,45 +440,245 @@ def test_a_server_with_an_evaluator_is_kept_and_reported(server, monkeypatch, ca
 
 @pytest.fixture
 def pool(server, monkeypatch):
-    stopped = []
+    """Two servers on record. These tests end the evaluators they find on the ports, so
+    the ports must be ones that no real evaluation on this machine can have."""
+    held = [socket.socket() for _ in range(3)]
+    for unused in held:
+        unused.bind(("127.0.0.1", 0))
+    ports, stopped = [unused.getsockname()[1] for unused in held], []
     server._write_state({"servers": {
-        "0": {"gpu": 0, "rpc_port": 2000, "tm_port": 7000, "pid": 1},
-        "1": {"gpu": 1, "rpc_port": 2100, "tm_port": 7100, "pid": 2},
-    }})
+        str(gpu): {"gpu": gpu, "rpc_port": ports[gpu], "tm_port": 1, "pid": 1 + gpu} for gpu in (0, 1)}})
     monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc: stopped.append(gpu))
-    return stopped
+    yield SimpleNamespace(stopped=stopped, second=ports[1], outside=ports[2])
+    for unused in held:
+        unused.close()
 
 
 # A local run is in no scheduler job that reaps it: its servers have to be
 # stopped when it ends, but not under an evaluation that is still running.
 def test_idle_only_stop_leaves_the_server_that_is_in_use(server, pool):
-    client = evaluator(2100)
+    client = evaluator(pool.second)
     try:
         server.stop_pool(idle_only=True)
-        expect(pool, [0], "servers stopped while gpu 1 has a client")
+        expect(pool.stopped, [0], "servers stopped while gpu 1 has a client")
         expect(client.poll(), None, "the client's exit status")
     finally:
         reap([client])
     server.stop_pool(idle_only=True)
-    expect(pool, [0, 0, 1], "servers stopped once the client is gone")
+    expect(pool.stopped, [0, 0, 1], "servers stopped once the client is gone")
 
 
 def test_forced_stop_ends_the_clients_first(server, pool):
-    client, bystander = evaluator(2100), evaluator(2300)
+    client, bystander = evaluator(pool.second), evaluator(pool.outside)
     try:
         server.stop_pool(kill_clients=True)
         expect(client.wait(timeout=10), -9, "exit status of the client on a pool port")
-        expect(sorted(pool), [0, 1], "servers stopped")
+        expect(sorted(pool.stopped), [0, 1], "servers stopped")
         expect(bystander.poll(), None, "an evaluator on a port outside this pool")
     finally:
         reap([client, bystander])
 
 
 def test_plain_stop_is_what_it_was(server, pool):
-    client = evaluator(2100)
+    client = evaluator(pool.second)
     try:
         server.stop_pool()
-        expect(sorted(pool), [0, 1], "servers stopped")
+        expect(sorted(pool.stopped), [0, 1], "servers stopped")
         expect(client.poll(), None, "the client's exit status")
     finally:
         reap([client])
+
+
+# `stop` said STOPPED whatever had happened, and so did `continuous_cli.py stop --force`.
+@pytest.mark.parametrize("outcome, status, said", [
+    (lambda gpu: True, 0, "STOPPED\n"),
+    (lambda gpu: gpu != 1, 1, "NOT STOPPED: the server of gpu 1"),
+    (lambda gpu: 1 // gpu, 1, "NOT STOPPED: the server of gpu 0"),
+])
+def test_stop_says_whether_the_servers_are_gone(server, pool, monkeypatch, capsys, outcome, status, said):
+    monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc: outcome(gpu))
+    monkeypatch.setattr(server, "_pids_on_port", lambda rpc: [os.getpid()])
+    monkeypatch.setattr(sys, "argv", ["carla_server_manager.py", "stop"])
+    returned = server.main()
+    out = capsys.readouterr()
+    assert said in out.out + out.err
+    expect(returned, status, "exit status")
+
+
+# ------------------------------------------------------------------ boots
+
+
+# A server that dies stays a zombie of the process that started it, and signal 0 reaches
+# a zombie. Each failed boot therefore took the full CARLA_BOOT_TIMEOUT_SEC, and with a
+# broken image an eight-GPU node took an hour before its first worker started.
+def test_a_dead_server_is_noticed_at_once(server):
+    dead = subprocess.Popen(["true"])
+    wait_until(lambda: server._proc_state(dead.pid) == "Z")
+    try:
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            begin = time.monotonic()
+            expect(server._wait_healthy(unused.getsockname()[1], dead.pid, 6), False, "healthy")
+            assert time.monotonic() - begin < 3, "waited for a server that was dead"
+    finally:
+        dead.wait()
+
+
+# A request left over from an earlier run replaced the new server before its first job.
+# One that arrives during the boot is about the new server, and stays.
+def test_a_new_server_answers_the_requests_made_before_it(server, boots):
+    _, fate = boots
+    flag = server.STATE_DIR / "restart" / f"{server.NODE_NAME}_gpu0.restart"
+    flag.parent.mkdir()
+    flag.write_text("operator restart-gpu\n")
+    expect(server.ensure(0, 2000, 100, 5000), 0, "ensure")
+    expect(flag.exists(), False, "request made before the boot")
+    fate["healthy"] = lambda mode: flag.write_text("job 7\n") or True
+    expect(server.ensure(0, 2000, 100, 5000), 0, "ensure")
+    expect(flag.exists(), True, "request made during the boot")
+
+
+def test_boot_time_leaves_the_home_check_out(server, boots, monkeypatch):
+    check = server.subprocess.run
+    monkeypatch.setattr(server.subprocess, "run", lambda *args, **kwargs: time.sleep(0.5) or check(*args, **kwargs))
+    server.ensure(0, 2000, 100, 5000)
+    log = server.STATE_DIR / "metrics" / "servers" / server.NODE_NAME / "carla_pool.jsonl"
+    seconds = json.loads(log.read_text().splitlines()[0])["ready_seconds"]
+    assert seconds < 0.4, f"boot time on record: {seconds}"
+
+
+# The coordinator ends a run whose GPUs have had no server for long enough. Each failed
+# recovery wrote the record anew.
+def test_park_record_keeps_the_time_it_began(server, boots, monkeypatch):
+    _, fate = boots
+    fate["healthy"] = lambda mode: False
+    record = server._park_path(0)
+    clock = [1000.0]
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    for clock[0] in (1000.0, 1400.0):
+        expect(server.ensure(0, 2000, 100, 5000), 3, "ensure without a healthy boot")
+    expect(json.loads(record.read_text())["since"], 1000.0, "parked since")
+    fate["healthy"] = lambda mode: True
+    expect((server.ensure(0, 2000, 100, 5000), record.exists()), (0, False), "ensure and park record after a boot")
+    fate["healthy"] = lambda mode: False
+    clock[0] = 9000.0
+    server.ensure(0, 2000, 100, 5000)
+    expect(json.loads(record.read_text())["since"], 9000.0, "parked since, after a server in between")
+
+
+# ---------------------------------------------- two campaigns on one machine
+
+
+SINGULARITY = """\
+#!{python}
+import socket, sys
+port = [int(a.split("=")[1]) for a in sys.argv if a.startswith("-carla-rpc-port=")]
+if not port:
+    sys.exit(1)
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", port[0]))
+listener.listen(50)
+while True:
+    listener.accept()[0].close()
+"""
+
+
+@pytest.fixture
+def machine(tmp_path):
+    """Runs the real server manager for any campaign on a free port, with a stand-in for CARLA."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "singularity").write_text(SINGULARITY.format(python=sys.executable))
+    (tmp_path / "bin" / "singularity").chmod(0o755)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    def manage(campaign, *command, **more):
+        env = dict(os.environ, STATE_DIR=str(tmp_path / campaign), LOG_DIR=str(tmp_path / "logs"),
+                   PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}", CARLA_HOME_MODE="bind", CARLA_BOOT_ATTEMPTS="1",
+                   CARLA_BOOT_TIMEOUT_SEC="10", BASE_RPC_PORT=str(port), TM_OFFSET="0" if port > 60000 else "3", **more)
+        done = subprocess.run([sys.executable, str(ROOT / "carla_server_manager.py"), *command],
+                              env=env, capture_output=True, text=True, timeout=60)
+        return done.returncode, done.stdout + done.stderr
+
+    def servers():
+        out = subprocess.run(["pgrep", "-f", f"carla-rpc-port={port}"], capture_output=True, text=True).stdout
+        return [int(pid) for pid in out.split()]
+
+    yield SimpleNamespace(manage=manage, servers=servers, port=port, root=tmp_path)
+    for pid in servers():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+# Two campaigns with their own STATE_DIR take the same ports on a machine they share.
+# The second one drove its agents in the simulator of the first, and both evaluations
+# ticked it. `restart-gpu` and `stop --force` of the one ended the other's server.
+def test_a_campaign_leaves_the_servers_of_another_alone(machine):
+    expect(machine.manage("first", "ensure", "--gpu", "0")[0], 0, "first campaign's server")
+    (owner,) = machine.servers()
+    for command in (["ensure", "--gpu", "0"], ["ensure", "--gpu", "0", "--force"]):
+        status, out = machine.manage("second", *command)
+        expect(status, 3, f"`{' '.join(command)}` of the second campaign")
+        assert f"belongs to the campaign in {machine.root / 'first'}" in out and "BASE_RPC_PORT" in out, out
+    (parked,) = (machine.root / "second" / "parked").iterdir()
+    assert "belongs to the campaign" in json.loads(parked.read_text())["reason"]
+    assert '"listening": false' in machine.manage("second", "start", "--gpus", "0")[1]
+    (machine.root / "second" / "carla_servers_node-A.json").write_text(json.dumps(       # an old record
+        {"servers": {"0": {"gpu": 0, "rpc_port": machine.port, "tm_port": 1, "pid": 1}}}))
+    machine.manage("second", "stop", "--kill-clients")
+    expect(machine.servers(), [owner], "servers after everything the second campaign tried")
+    expect(machine.manage("first", "stop")[0], 0, "`stop` of the first campaign")
+    expect(machine.servers(), [], "servers after that")
+
+
+# KEEP_CARLA_SERVERS=1 leaves the servers up for the next run of the same campaign.
+def test_a_campaign_finds_its_own_servers_again(machine):
+    machine.manage("first", "ensure", "--gpu", "0")
+    kept = machine.servers()
+    expect(machine.manage("first", "ensure", "--gpu", "0")[0], 0, "`ensure` of the next run")
+    (machine.root / "first" / "carla_servers_node-A.json").unlink()
+    expect(machine.manage("first", "ensure", "--gpu", "0")[0], 0, "`ensure` without the record of it")
+    expect(machine.servers(), kept, "servers")
+
+
+# Anything can listen on the port. A server that somebody started by hand has to be named.
+def test_an_unknown_listener_is_used_only_on_request(machine):
+    with socket.socket() as other:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind(("127.0.0.1", machine.port))
+        other.listen(50)
+        status, out = machine.manage("first", "ensure", "--gpu", "0")
+        expect(status, 3, "`ensure` on a port in use")
+        assert "a program that this campaign did not start" in out, out
+        expect(machine.manage("first", "ensure", "--gpu", "0", CARLA_ADOPT_SERVERS="1")[0], 0, "`ensure` when told to")
+
+
+# ------------------------------------------------------------ GPU metrics
+
+
+# On a shared node the devices are 4 to 7 and the workers 0 to 3. The samples of devices
+# 4 to 7 got no job, those of other people's devices got ours, and the health table
+# showed 0 % for a GPU at 90 %.
+@pytest.mark.parametrize("inherited, workers", [
+    ("4,5,6,7", {4: 0, 5: 1, 6: 2, 7: 3}), ("", {0: 0, 1: 1, 2: 2, 3: 3}),
+    ("GPU-aaaa6,GPU-aaaa4,GPU-aaaa5,GPU-aaaa7", {6: 0, 4: 1, 5: 2, 7: 3})])
+def test_gpu_samples_belong_to_the_worker_that_uses_the_device(tmp_path, monkeypatch, inherited, workers):
+    from hpc_metrics import MetricsWriter
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", inherited)
+    monkeypatch.setenv("GPUS_PER_NODE", "4")
+    writer = MetricsWriter(tmp_path)
+    writer.health_dir.mkdir()
+    for gpu in range(4):
+        (writer.health_dir / f"node-A_gpu{gpu}.json").write_text(
+            json.dumps({"node": "node-A", "gpu_id": gpu, "current_job": 100 + gpu}))
+    writer.write_gpu_samples([{"index": i, "uuid": f"GPU-aaaa{i}-0000", "util_sm": 10 * i} for i in range(8)])
+    rows = [json.loads(line) for line in (writer.metrics_dir / "gpu.jsonl").read_text().splitlines()]
+    expect({row["index"]: row["job_id"] for row in rows},
+           {i: 100 + workers[i] if i in workers else None for i in range(8)}, "job of each device")
+    last = {gpu: json.loads((writer.metrics_dir / "last" / f"gpu{gpu}.json").read_text())["util_sm"] for gpu in range(4)}
+    expect(last, {worker: 10 * device for device, worker in workers.items()}, "load shown for each worker")

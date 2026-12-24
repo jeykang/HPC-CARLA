@@ -2,12 +2,12 @@
 # metrics_daemon.py
 import os, sys, time, argparse
 from pathlib import Path
-from hpc_metrics import GPUSampler, SystemSampler, MetricsWriter, NVMLUnavailable
+from hpc_metrics import GPUSampler, SystemSampler, MetricsWriter, NVMLUnavailable, setting
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--state-dir", default=os.environ.get("STATE_DIR") or (Path(os.environ.get("PROJECT_ROOT",".")).resolve()/"collection_state"))
-    ap.add_argument("--interval", type=float, default=float(os.environ.get("METRICS_INTERVAL", "2.0")))
+    ap.add_argument("--interval", type=float, default=setting("METRICS_INTERVAL", 2.0))
     ap.add_argument("--burst", type=int, default=1, help="number of gpu polls per tick (kept for future smoothing)")
     ap.add_argument("--job-id", default=os.environ.get("SLURM_JOB_ID", ""), help="SLURM job ID used as log file suffix")
     args = ap.parse_args()

@@ -18,13 +18,19 @@ TM_OFFSET=${TM_OFFSET:-5000}
 mkdir -p "$STATE_DIR/health" "$STATE_DIR/restart" "$LOG_DIR"
 log="$LOG_DIR/worker_${NODE_NAME}_gpu${GPU_ID}.log"
 
+# To the terminal and the log. Neither this nor a heartbeat may end the worker: with a
+# full disk its job still counts, and the reason has to reach the terminal.
+say() { echo "[worker] $*" || true; echo "[worker] $*" >> "$log" || true; }
+
 # ----- Fast-failure back-off -----
 # A job that fails within seconds never ran: the container, the checkout, the
 # filesystem or this GPU is broken, and the next job would fail the same way.
 # Left alone, one such worker takes a job every few seconds and marks the whole
 # queue failed while healthy workers are still on their first jobs. So after
-# FAST_FAIL_LIMIT failed jobs in a row that each ended within FAST_FAIL_SEC, the
-# worker pauses (FAST_FAIL_BACKOFF_SEC, doubling up to FAST_FAIL_BACKOFF_MAX_SEC)
+# FAST_FAIL_LIMIT failed jobs in a row that each ended within FAST_FAIL_SEC or
+# drove no route at all (exit status 5 of `run`: with many workers on a slow
+# filesystem, waiting for the scheduler lock alone can take longer), the worker
+# pauses (FAST_FAIL_BACKOFF_SEC, doubling up to FAST_FAIL_BACKOFF_MAX_SEC)
 # and then tries ONE job; a job that runs normally clears the count. After
 # FAST_FAIL_MAX_BACKOFFS pauses in a row the worker stops taking jobs and exits,
 # and the coordinator ends the allocation once no worker is left, with the queue
@@ -42,21 +48,29 @@ backoffs=0
 RPC_PORT=$(( BASE_RPC_PORT + PORT_SPACING * GPU_ID ))
 TM_PORT=$(( RPC_PORT + TM_OFFSET ))
 
+# heartbeat <status> <message> [seconds until the next one, if it will take long]
 heartbeat() {
-  python3 - "$STATE_DIR/health" "$NODE_NAME" "$GPU_ID" "$RPC_PORT" "$TM_PORT" "$1" "$2" <<'PYBEAT'
+  python3 - "$STATE_DIR/health" "$NODE_NAME" "$GPU_ID" "$RPC_PORT" "$TM_PORT" "$1" "$2" "${3:-0}" <<'PYBEAT' || true
 import datetime, json, os, pathlib, sys
-directory, node, gpu, rpc, tm, status, message = sys.argv[1:]
+directory, node, gpu, rpc, tm, status, message, quiet = sys.argv[1:]
 path = pathlib.Path(directory) / f"{node}_gpu{gpu}.json"
 try:
     data = json.loads(path.read_text())
 except (OSError, ValueError):
     data = {}
 data.update(node=node, gpu_id=int(gpu), rpc_port=int(rpc), tm_port=int(tm),
-            status=status, message=message, current_job=None,
+            status=status, message=message, current_job=None, quiet_sec=float(quiet),
             last_heartbeat=datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"))
 tmp = path.with_suffix(f".{os.getpid()}.tmp")
-tmp.write_text(json.dumps(data))
-os.replace(tmp, path)
+try:
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, path)
+except OSError as error:
+    print(f"[worker] could not write the heartbeat: {error}")
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
 PYBEAT
 }
 heartbeat idle "worker started"
@@ -67,7 +81,7 @@ server_in_use() {
   pgrep -f "leaderboard_evaluator.*--port[ =]${RPC_PORT}($|[^0-9])" >/dev/null
 }
 
-echo "[worker] node=$NODE_NAME gpu=$GPU_ID rpc=$RPC_PORT tm=$TM_PORT" | tee -a "$log"
+say "node=$NODE_NAME gpu=$GPU_ID rpc=$RPC_PORT tm=$TM_PORT"
 
 # ----- Common CARLA/Leaderboard env (per-worker, not per-job) -----
 export LOCAL_GPUS=${LOCAL_GPUS:-${GPUS_PER_NODE:-8}}
@@ -85,15 +99,16 @@ export TM_PORT=$TM_PORT
 # correlating boot lockups. Spread the starts by GPU index.
 STAGGER_SEC=${SERVER_STAGGER_SEC:-7}
 if [[ "$GPU_ID" -gt 0 && "$STAGGER_SEC" -gt 0 ]]; then
-  echo "[worker] startup stagger: sleeping $(( GPU_ID * STAGGER_SEC ))s" | tee -a "$log"
+  say "startup stagger: sleeping $(( GPU_ID * STAGGER_SEC ))s"
   sleep $(( GPU_ID * STAGGER_SEC ))
 fi
 
+# `run` reads it: a restart asked for while a job is being chosen comes first.
+export RESTART_FLAG="$STATE_DIR/restart/${NODE_NAME}_gpu${GPU_ID}.restart"
+PARK_FLAG="$STATE_DIR/parked/${NODE_NAME}_gpu${GPU_ID}.parked"
+
 # ----- Main job loop -----
 while true; do
-  RESTART_FLAG="$STATE_DIR/restart/${NODE_NAME}_gpu${GPU_ID}.restart"
-  PARK_FLAG="$STATE_DIR/parked/${NODE_NAME}_gpu${GPU_ID}.parked"
-
   # Re-ensure CARLA on an explicit restart request OR when this GPU is parked.
   # ensure() now kills any lingering/segfaulted server, relaunches with a health
   # check, retries, and parks the GPU if every boot attempt segfaults. A later
@@ -109,12 +124,12 @@ while true; do
     force_flag=""
     if (( restart )); then
       reason=$(head -c 200 "$RESTART_FLAG" 2>/dev/null | tr -d '\n' || true)
-      echo "[worker] restart flag detected (${reason:-no reason given}); replacing CARLA..." | tee -a "$log"
+      say "restart flag detected (${reason:-no reason given}); replacing CARLA..."
       rm -f "$RESTART_FLAG" || true
       force_flag="--force"
     fi
     if [[ -f "$PARK_FLAG" ]]; then
-      echo "[worker] gpu parked; attempting recovery ensure..." | tee -a "$log"
+      say "gpu parked; attempting recovery ensure..."
     fi
     python3 "$PROJECT_ROOT/carla_server_manager.py" ensure \
       --gpu "$GPU_ID" \
@@ -124,10 +139,12 @@ while true; do
 
     # Still parked after the recovery attempt? Don't pull jobs -- that would
     # just fast-fail (rc=3) and burn the queue for GPUs that CAN serve. Heartbeat
-    # 'parked' and back off before retrying.
+    # 'parked' and back off before retrying. The coordinator ends the run if no
+    # GPU of the allocation comes back (PARK_GIVE_UP_SEC).
     if [[ -f "$PARK_FLAG" ]]; then
-      echo "[worker] gpu still parked; backing off ${PARK_RETRY_SEC:-300}s" | tee -a "$log"
-      heartbeat parked "CARLA failed to boot; GPU parked (auto-retrying)"
+      reason=$(sed -n 's/.*"reason": "\([^"]*\)".*/\1/p' "$PARK_FLAG" 2>/dev/null || true)
+      say "gpu still parked (${reason:-CARLA failed to boot}); backing off ${PARK_RETRY_SEC:-300}s"
+      heartbeat parked "${reason:-CARLA failed to boot}; GPU parked (auto-retrying)" "${PARK_RETRY_SEC:-300}"
       sleep "${PARK_RETRY_SEC:-300}"
       continue
     fi
@@ -144,50 +161,51 @@ while true; do
   job_seconds=$(( SECONDS - job_started ))
 
   case "$rc" in
-    0)  echo "[worker] job completed ok" | tee -a "$log"
+    0)  say "job completed ok"
         fast_fails=0; backoffs=0
         ;;
-    2)  echo "[worker] no pending jobs; sleeping and updating heartbeat" | tee -a "$log"
+    2)  say "no pending jobs; sleeping and updating heartbeat"
         heartbeat idle "no jobs pending"
         sleep 15
         ;;
     3)  # Server unreachable: the job went back to the queue unspent and a
         # restart was requested; the top of the loop handles it. Or an earlier
-        # evaluation still drives on the server: no job was taken.
-        echo "[worker] CARLA unreachable or still in use (rc=3); continuing..." | tee -a "$log" ;;
+        # evaluation still drives on the server, or it is to be replaced: no job
+        # was taken.
+        say "CARLA unreachable or still in use (rc=3); continuing..." ;;
     4)  # The scheduler found its lock held by two processes at once and takes
         # no more jobs (see _with_lock in manage_continuous.py). The reason is
         # in the log just above; the coordinator ends the run on the same record.
         msg="scheduler halted: file locks in $STATE_DIR are not exclusive (see $STATE_DIR/lock_violation.json)"
-        echo "[worker] $msg" | tee -a "$log"
-        heartbeat failed "$msg" || true
+        say "$msg"
+        heartbeat failed "$msg"
         exit 76
         ;;
     124) # Wall-clock cap: the job did run, however short the cap is set.
-        echo "[worker] job hit the wall-clock cap (rc=124); continuing..." | tee -a "$log"
+        say "job hit the wall-clock cap (rc=124); continuing..."
         fast_fails=0; backoffs=0
         ;;
-    130) echo "[worker] interrupted"; exit 130 ;;
-    *)  echo "[worker] job failed (rc=$rc) after ${job_seconds}s; continuing..." | tee -a "$log"
+    130) say "interrupted"; exit 130 ;;
+    *)  say "job failed (rc=$rc) after ${job_seconds}s; continuing..."
         if (( FAST_FAIL_LIMIT > 0 )); then
-          if (( job_seconds < FAST_FAIL_SEC )); then
+          if (( rc == 5 || job_seconds < FAST_FAIL_SEC )); then
             fast_fails=$(( fast_fails + 1 ))
           else
             fast_fails=0; backoffs=0
           fi
           if (( fast_fails >= FAST_FAIL_LIMIT )); then
+            what="${fast_fails} jobs in a row failed within ${FAST_FAIL_SEC}s or drove no route"
             if (( FAST_FAIL_MAX_BACKOFFS > 0 && backoffs >= FAST_FAIL_MAX_BACKOFFS )); then
-              msg="${fast_fails} jobs in a row failed within ${FAST_FAIL_SEC}s; worker stopped (see $log)"
-              echo "[worker] $msg" | tee -a "$log"
-              heartbeat failed "$msg" || true
+              say "$what; worker stopped (see $log)"
+              heartbeat failed "$what; worker stopped (see $log)"
               exit 75
             fi
             pause=$(( FAST_FAIL_BACKOFF_SEC << (backoffs < 16 ? backoffs : 16) ))
             if (( pause > FAST_FAIL_BACKOFF_MAX_SEC )); then pause=$FAST_FAIL_BACKOFF_MAX_SEC; fi
             backoffs=$(( backoffs + 1 ))
-            msg="${fast_fails} jobs in a row failed within ${FAST_FAIL_SEC}s; pausing ${pause}s (pause ${backoffs} of ${FAST_FAIL_MAX_BACKOFFS})"
-            echo "[worker] $msg" | tee -a "$log"
-            heartbeat degraded "$msg" || true
+            what+="; pausing ${pause}s (pause ${backoffs} of ${FAST_FAIL_MAX_BACKOFFS})"
+            say "$what"
+            heartbeat degraded "$what" "$pause"
             sleep "$pause"
           fi
         fi

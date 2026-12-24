@@ -18,6 +18,7 @@ import os, sys
 from pathlib import Path
 root = Path(os.environ["PROJECT_ROOT"])
 if sys.argv[1] == "run":
+    (root / "restart_flag").write_text(os.environ.get("RESTART_FLAG", "not told"))
     plan = (root / "plan").read_text().split()
     runs = root / "runs"
     taken = len(runs.read_text().split()) if runs.exists() else 0
@@ -32,8 +33,9 @@ from pathlib import Path
 root = Path(os.environ["PROJECT_ROOT"])
 with (root / "server_calls").open("a") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
-for parked in (Path(os.environ["STATE_DIR"]) / "parked").glob("*.parked"):
-    parked.unlink()          # the server came back
+if len((root / "server_calls").read_text().splitlines()) > int(os.environ.get("BOOTS_THAT_FAIL", 0)):
+    for parked in (Path(os.environ["STATE_DIR"]) / "parked").glob("*.parked"):
+        parked.unlink()          # the server came back
 """
 
 
@@ -125,6 +127,47 @@ def test_probing_can_go_on_forever(worker):
     code = worker.run("1 1 1 1 1 1 1 1 1 130", FAST_FAIL_LIMIT=2, FAST_FAIL_MAX_BACKOFFS=0)
     expect((code, worker.jobs_taken), (130, 10), "exit and jobs with FAST_FAIL_MAX_BACKOFFS=0")
     assert worker.pauses >= 6
+
+
+# `run` says with exit status 5 that its job never drove a route. With many workers on a
+# slow filesystem it can wait for the scheduler's lock longer than FAST_FAIL_SEC, and such
+# jobs used to count as slow failures: the worker went through the whole queue.
+def test_jobs_that_never_drove_count_however_long_they_took(worker):
+    code = worker.run("5 5 5 5 130", FAST_FAIL_LIMIT=2, FAST_FAIL_MAX_BACKOFFS=2, FAST_FAIL_SEC=0)
+    expect((code, worker.jobs_taken, worker.pauses), (75, 4, 2), "exit, jobs and pauses")
+    assert "drove no route" in worker.heartbeat["message"]
+
+
+# A full disk, or one this user may not write to. The worker ended at its first message,
+# in the middle of the queue, and said nothing about the reason.
+@pytest.mark.parametrize("unwritable", ["log", "heartbeat"])
+def test_worker_goes_on_when_it_cannot_write(worker, unwritable):
+    if unwritable == "log":
+        worker.logs.mkdir()
+        (worker.logs / f"worker_{NODE}_gpu0.log").symlink_to("/dev/full")
+    else:
+        (worker.state / "health" / f"{NODE}_gpu0.json" / "in the way").mkdir(parents=True)
+    expect((worker.run("0 1 0 130"), worker.jobs_taken), (130, 4), "exit status and jobs taken")
+    assert {"log": "No space left", "heartbeat": "could not write the heartbeat"}[unwritable] in worker.output
+    expect(list((worker.state / "health").glob("*.tmp")), [], "scratch files left behind")
+
+
+# The scheduler was not told where restarts are asked for, so it started the next job on
+# a server that was about to be replaced.
+def test_scheduler_is_told_where_restarts_are_asked_for(worker):
+    worker.run("130")
+    expect((worker.root / "restart_flag").read_text(), str(worker.state / "restart" / f"{NODE}_gpu0.restart"),
+           "restart flag named to `run`")
+
+
+# The table showed a parked GPU as stale after 30 s, and never why it was parked.
+def test_parked_gpu_says_why_and_for_how_long(worker):
+    (worker.state / "parked" / f"{NODE}_gpu0.parked").write_text(
+        json.dumps({"reason": "rpc port 2000 belongs to the campaign in /other", "at": "2026-01-01T00:00:00Z"}))
+    worker.run("130", BOOTS_THAT_FAIL=2, PARK_RETRY_SEC="0.1")
+    expect((len(worker.server_calls), worker.jobs_taken), (3, 1), "recoveries tried and jobs taken")
+    expect((worker.heartbeat["status"], worker.heartbeat["quiet_sec"]), ("parked", 0.1), "heartbeat while parked")
+    assert "belongs to the campaign in /other" in worker.heartbeat["message"]
 
 
 # The scheduler found its lock held by two processes at once and takes no jobs.

@@ -371,6 +371,36 @@ def test_one_failed_cancel_does_not_stop_the_rest(cli, three_jobs):
     expect((cli.state_dir / "current_slurm_job.txt").read_text().strip(), "303", "record of the job still running")
 
 
+# `start --local` typed in an `salloc` session, or in a job of one's own. The run was over
+# long ago, and a later `stop` cancelled the session: current_slurm_job.txt still named it.
+def test_stop_leaves_an_allocation_alone_that_no_longer_serves_the_campaign(cli):
+    (cli.state_dir / "current_slurm_job.txt").write_text("5555\n")
+    (cli.state_dir / "slurm_jobs").mkdir()                       # its marker went with the run
+    cancelled, run = scheduler({})
+    with patch("continuous_cli.subprocess.run", side_effect=run):
+        expect(cli.stop(), True, "result")
+    expect(cancelled, [], "jobs cancelled")
+    expect((cli.state_dir / "current_slurm_job.txt").exists(), True, "record of the job, which reports read")
+
+
+# The coordinator on record ran on a compute node. Once its job has been cancelled there is
+# nothing left to stop, but every later `stop` on the login node reported a failure.
+@pytest.mark.parametrize("reply", [(0, ""), (1, "scancel: error: Kill job error on job id 303: Invalid job id specified")])
+def test_a_coordinator_ends_with_its_job(cli, three_jobs, capsys, reply):
+    process = coordinator(cli)
+    try:
+        record(cli, process, host="compute-7", slurm_job="303")
+        _, run = scheduler({"303": reply})
+        with patch("continuous_cli.subprocess.run", side_effect=run):
+            expect(cli.stop(), True, "result of the first `stop`")
+            assert "It ran in SLURM job 303" in capsys.readouterr().out
+            expect(records(cli), [], "records of the coordinator")
+            expect(cli.stop(), True, "result of the second `stop`")
+        expect(process.poll(), None, "a process of this machine that has the same number")
+    finally:
+        reap(process)
+
+
 def test_stop_with_nothing_recorded_says_so(cli, capsys):
     with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
         assert cli.stop()
@@ -397,8 +427,13 @@ def test_forced_stop_ends_what_this_host_still_runs(cli):
         (cli.state_dir / f"carla_servers_{node}.json").write_text('{"servers": {}}')
         (cli.state_dir / f"metrics_daemon_{node}.pid").write_text(str(daemon.pid))
         commands = []
-        with patch("continuous_cli.subprocess.run", side_effect=lambda args, **kw: commands.append(args[1:])):
-            cli._stop_local_processes()
+
+        def run(args, **kwargs):
+            commands.append(args[1:])
+            return SimpleNamespace(returncode=0)
+
+        with patch("continuous_cli.subprocess.run", side_effect=run):
+            expect(cli._stop_local_processes(), True, "result")
         expect(
             commands,
             [[str(cli.project_root / "carla_server_manager.py"), "stop", "--kill-clients"]],
@@ -408,6 +443,13 @@ def test_forced_stop_ends_what_this_host_still_runs(cli):
         expect((cli.state_dir / f"metrics_daemon_{node}.pid").exists(), False, "metrics pid file")
     finally:
         reap(daemon)
+
+
+# A server that could not be ended still holds its GPU, and `stop --force` said nothing.
+def test_forced_stop_reports_a_server_that_is_still_there(cli):
+    (cli.state_dir / f"carla_servers_{os.environ['SLURMD_NODENAME']}.json").write_text('{"servers": {}}')
+    with patch("continuous_cli.subprocess.run", side_effect=lambda args, **kwargs: SimpleNamespace(returncode=1)):
+        expect(cli.stop(force=True), False, "result")
 
 
 def test_forced_stop_on_the_login_node_touches_nothing(cli):
@@ -501,12 +543,100 @@ def test_failure_handling_knobs_reach_the_compute_nodes(cli, monkeypatch):
     knobs = {"JOB_MAX_LAUNCH_FAILURES": "5", "LAUNCH_FAIL_SEC": "30", "RESTART_SERVER_ON_SIM_FAILURE": "0",
              "FAST_FAIL_LIMIT": "4", "FAST_FAIL_SEC": "90", "FAST_FAIL_BACKOFF_SEC": "10",
              "FAST_FAIL_BACKOFF_MAX_SEC": "100", "FAST_FAIL_MAX_BACKOFFS": "3", "CARLA_HOME_MODE": "bind",
-             "COORDINATOR_POLL_SEC": "5", "AGENT_REST_SEC": "60"}
+             "COORDINATOR_POLL_SEC": "5", "AGENT_REST_SEC": "60",
+             # These used to end at the login node, without a word.
+             "COVERAGE_QUOTA": "3", "WATCHDOG_ENABLED": "0", "WATCHDOG_INTERVAL": "60", "WATCHDOG_STALL": "900",
+             "WATCHDOG_COOLDOWN": "120", "METRICS_INTERVAL": "10", "HPC_CARLA_COLLECT_DATA": "0",
+             "COLLECT_DATA": "0", "DISABLE_DATA_COLLECTION": "1", "HPC_CARLA_RUN_ID": "a", "HPC_CARLA_RUN_TAG": "b",
+             "PORT_SPACING": "50", "TM_OFFSET": "3000", "PARK_GIVE_UP_SEC": "600", "CARLA_ADOPT_SERVERS": "1"}
     for name, value in knobs.items():
         monkeypatch.setenv(name, value)
     script = cli.generate_slurm_script(SLURMConfig()).read_text()
     missing = [name for name, value in knobs.items() if f"export {name}={value}\n" not in script]
     expect(missing, [], "knobs not carried into the generated job script")
+
+
+# JOB_TIMEOUT_SEC=2h, or a comma: the value reached the compute nodes, where bash and Python
+# stumbled over it in the middle of the run. (AGENT_GPU_OFFSET may point the other way.)
+@pytest.mark.parametrize("name, value, usable", [
+    ("JOB_TIMEOUT_SEC", "2h", False), ("JOB_TIMEOUT_SEC", "7200", True), ("JOB_TIMEOUT_SEC", "7200.5", False),
+    ("FAST_FAIL_SEC", "0120", False), ("FAST_FAIL_LIMIT", "-1", False), ("AGENT_GPU_OFFSET", "-1", True),
+    ("LAUNCH_FAIL_SEC", "7.5", True), ("PARK_RETRY_SEC", "5m", False), ("COORDINATOR_POLL_SEC", "0,5", False),
+    ("RUN_SEED", "", True), ("GPUS_PER_NODE", "eight", False),
+])
+def test_start_refuses_a_setting_that_is_not_a_number(cli, monkeypatch, capsys, name, value, usable):
+    started = []
+    monkeypatch.setenv(name, value)
+    monkeypatch.setattr(cli, "check_prerequisites", lambda: True)
+    monkeypatch.setattr(cli, "_setup_eval_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("continuous_cli.shutil.which", lambda command: "/usr/bin/sbatch")
+    monkeypatch.setattr("continuous_cli.subprocess.run", lambda args, **kwargs: started.append(args[0]) or
+                        SimpleNamespace(returncode=0, stdout="Submitted batch job 1\n", stderr=""))
+    result = cli.start(use_slurm=True, routes=[ROUTE], agents=["tcp"], weather=[0])
+    expect((result, "sbatch" in started), (usable, usable), "result of `start`, and whether it submitted a job")
+    if not usable:
+        expect(cli.start(use_slurm=False), False, "result of `start --local`")
+        assert f"{name}={value} is " in capsys.readouterr().err
+
+
+# Two campaigns on shared nodes need ports of their own. The generated script fixed them
+# at 2000 whatever was exported.
+def test_the_ports_of_a_job_start_where_the_campaign_says(cli, monkeypatch):
+    from continuous_cli import SLURMConfig
+
+    def ports(nodes):
+        configuration = SLURMConfig()
+        configuration.nodes, configuration.gpus_per_node = nodes, 8
+        script = cli.generate_slurm_script(configuration).read_text()
+        lines = [line.strip() for line in script.splitlines() if "RPC_PORT=" in line]
+        given = {}
+        for node in range(int(nodes)):
+            out = subprocess.run(["bash", "-c", "\n".join(lines) + "\necho $BASE_RPC_PORT"], capture_output=True, text=True,
+                                 env={"SLURM_NODEID": str(node), "NODE_ID": str(node), "PATH": os.environ["PATH"]})
+            given[node] = int(out.stdout)
+        return given
+
+    expect(ports("3"), {0: 2000, 1: 3000, 2: 4000}, "first port of each node")
+    monkeypatch.setenv("BASE_RPC_PORT", "16400")
+    expect(ports("3"), {0: 16400, 1: 17400, 2: 18400}, "first port of each node with BASE_RPC_PORT=16400")
+    expect(ports("1"), {0: 16400}, "first port of a single node")
+    monkeypatch.setenv("BASE_RPC_PORT", "60000")
+    with pytest.raises(ValueError, match="65535"):
+        ports("2")
+
+
+# argparse took the next `--constraint=...` for an option of its own and refused the
+# command that the help text shows.
+def test_extra_scheduler_options_reach_the_job_script(cli, monkeypatch):
+    import continuous_cli
+
+    seen = []
+    monkeypatch.setattr(continuous_cli.ContinuousCLI, "start",
+                        lambda self, use_slurm, agents, weather, routes, slurm, *rest, **more: seen.append(slurm) or True)
+    monkeypatch.setattr(sys, "argv", ["continuous_cli.py", "--project-root", str(cli.project_root), "start",
+                                      "--slurm-extra=--constraint=v100", "--slurm-extra=--gres-flags=enforce-binding"])
+    try:
+        continuous_cli.main()
+    except SystemExit as done:
+        expect(done.code in (0, None), True, "accepted")
+    script = cli.generate_slurm_script(seen[0]).read_text()
+    for option in ("--constraint=v100", "--gres-flags=enforce-binding"):
+        assert f"#SBATCH {option}\n" in script
+
+
+# total_runtime of a GPU holds its failed attempts as well. Divided by the number of
+# completed jobs, a GPU with failures looked slow.
+def test_summary_averages_the_completed_jobs(cli, capsys):
+    (cli.state_dir / "job_queue.json").write_text('{"jobs": []}')
+    (cli.state_dir / "gpu_status.json").write_text(json.dumps({"nodes": {"node-A": {
+        "0": {"jobs_completed": 2, "total_runtime": 9000}, "1": {"jobs_completed": 1, "total_runtime": 100}}}}))
+    (cli.state_dir / "completed_jobs.json").write_text(json.dumps({"jobs": [
+        {"status": "completed", "node": "node-A", "gpu": 0, "duration": 600},
+        {"status": "completed", "node": "node-A", "gpu": 0, "duration": 1200},
+        {"status": "failed", "node": "node-A", "gpu": 0, "duration": 7200}]}))
+    cli.summary()
+    out = capsys.readouterr().out
+    assert "node-A GPU 0: 2 jobs, avg 0:15:00" in out, out
 
 
 # `retry` used to pass a limit of three attempts of its own accord, which is what

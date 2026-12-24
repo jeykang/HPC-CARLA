@@ -15,16 +15,26 @@ from audit_support import ROOT, expect
 NODE = "node-A"
 
 RECORD = """\
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
-with (Path(os.environ["PROJECT_ROOT"]) / "{name}").open("a") as handle:
+root = Path(os.environ["PROJECT_ROOT"])
+with (root / "{name}").open("a") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
+(root / "gpus_{name}").write_text(os.environ.get("GPUS_PER_NODE", "not told"))
+if sys.argv[1] in ("ensure", "run"):                    # booting a server, driving a job
+    scratch = root / (sys.argv[1] + "_pid.new")
+    scratch.write_text(str(os.getpid()))
+    os.replace(scratch, scratch.with_suffix(""))
+    time.sleep(120)
+sys.exit((root / "fails").exists())
 """
 
 DAEMON = """\
 import os, time
 from pathlib import Path
-Path(os.environ["PROJECT_ROOT"], "daemon_pid").write_text(str(os.getpid()))
+scratch = Path(os.environ["PROJECT_ROOT"], "daemon_pid.new")
+scratch.write_text(str(os.getpid()))
+os.replace(scratch, scratch.with_suffix(""))
 time.sleep(120)
 """
 
@@ -68,17 +78,21 @@ class Coordinator:
         os.replace(scratch, self.state / "job_queue.json")
 
     def start(self, **extra):
-        env = dict(
-            os.environ, PROJECT_ROOT=str(self.root), STATE_DIR=str(self.state), LOG_DIR=str(self.root / "logs"),
-            SLURMD_NODENAME=NODE, SLURM_NODEID="0", GPUS_PER_NODE="2", WATCHDOG_ENABLED="0",
-            COORDINATOR_POLL_SEC="0.1", **{key: str(value) for key, value in extra.items()},
+        self.process = self.launch(**extra)
+        return self
+
+    def launch(self, **extra):
+        settings = dict(
+            PROJECT_ROOT=self.root, STATE_DIR=self.state, LOG_DIR=self.root / "logs",
+            SLURMD_NODENAME=NODE, SLURM_NODEID=0, GPUS_PER_NODE=2, WATCHDOG_ENABLED=0, COORDINATOR_POLL_SEC=0.1,
         )
-        with open(self.root / "coordinator.out", "w") as out:
-            self.process = subprocess.Popen(
+        settings.update(extra)
+        env = dict(os.environ, **{key: str(value) for key, value in settings.items()})
+        with open(self.root / "coordinator.out", "a") as out:
+            return subprocess.Popen(
                 ["bash", str(self.root / "continuous_collection_persistent.sh")],
                 env=env, cwd=self.root, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
             )
-        return self
 
     def started(self):
         wait_for(lambda: (self.root / "worker_started").exists() and (self.root / "daemon_pid").exists(),
@@ -208,6 +222,73 @@ def test_job_markers_last_as_long_as_the_node_serves_the_job(coordinator):
     expect(run.markers("slurm_jobs"), [], "markers after the node left the job")
 
 
+# SLURM ends a job with SIGTERM when it puts it back in its queue, and starts it again
+# under the same number. Without a marker, `stop` did not find it in between.
+def test_job_marker_outlives_a_stop_signal(coordinator):
+    run = coordinator()
+    (run.state / "slurm_jobs").mkdir()
+    (run.state / "slurm_jobs" / "77.submitted").touch()
+    run.start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=1).started()
+    os.kill(run.process.pid, signal.SIGTERM)
+    expect(run.exit_status(), 143, "exit status after the signal")
+    expect(run.markers("slurm_jobs"), ["77.node-A", "77.submitted"], "markers after the signal")
+
+
+# The run was over while one worker was still starting a server. That process went on,
+# took the stop of its server for a failed boot, and started another one, which stayed.
+# (What records a job that still drives has to go on.)
+@pytest.mark.parametrize("child, script, goes_on", [
+    ("ensure", "carla_server_manager.py", False), ("run", "manage_continuous.py", True)])
+def test_no_server_is_started_after_the_run(coordinator, child, script, goes_on):
+    run = coordinator(f'python3 "$PROJECT_ROOT/{script}" {child} --gpu $GPU_ID | cat\nsleep 120\n')
+    run.start(GPUS_PER_NODE=1)
+    wait_for((run.root / f"{child}_pid").exists, "the worker's child")
+    pid = int((run.root / f"{child}_pid").read_text())
+    try:
+        run.queue()                                  # drained
+        expect(run.exit_status(), 0, "exit status of a drained run")
+        time.sleep(0.3)
+        expect(not gone(pid), goes_on, f"`{child}` still running after the run")
+    finally:
+        if not gone(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+# The number of GPUs came from LOCAL_GPUS and stayed in the script. The server manager
+# assumed 8, and spread them over the devices in another way than the workers.
+def test_every_part_is_told_the_number_of_gpus(coordinator):
+    run = coordinator().start(GPUS_PER_NODE="", LOCAL_GPUS=2).started()
+    ((_, _, gpus, *_),) = run.calls("server_calls")
+    expect(gpus, "0,1", "GPUs to start servers for")
+    expect((run.root / "gpus_server_calls").read_text(), "2", "GPUS_PER_NODE seen by the server manager")
+
+
+# ------------------------------------------------- faults that must not end the run
+
+
+# Each of these ended the coordinator, and with it every worker of the node.
+@pytest.mark.parametrize("fault", ["metrics daemon", "log", "one reclaim", "one look at the queue"])
+def test_run_goes_on_after_a_fault_beside_it(coordinator, fault):
+    run = coordinator()
+    if fault == "metrics daemon":
+        (run.root / "launch_metrics_daemon.sh").write_text("exit 1\n")
+    elif fault == "log":
+        (run.root / "logs").mkdir()
+        (run.root / "logs" / f"coordinator_{NODE}.log").symlink_to("/dev/full")
+    run.start()
+    wait_for((run.root / "worker_started").exists, "the workers")
+    if fault == "one reclaim":                       # the last jobs run, and the queue cannot be read
+        (run.root / "fails").touch()
+        run.queue(running_here=1)
+        wait_for(lambda: len(run.calls("scheduler_calls")) >= 3, "reclaim calls")
+    elif fault == "one look at the queue":
+        (run.state / "job_queue.json").write_text("{")
+    time.sleep(0.5)
+    expect(run.running, True, f"coordinator after a fault of the {fault}")
+    run.queue()
+    expect(run.exit_status(), 0, "exit status of the drained run")
+
+
 # ------------------------------------------------------------------ giving up
 
 
@@ -231,16 +312,23 @@ def test_one_node_giving_up_does_not_end_a_multi_node_job(coordinator):
     expect(run.exit_status(), 1, "exit status once every node gave up")
 
 
-def test_markers_of_an_earlier_start_of_the_same_job_do_not_count(coordinator):
+# SLURM starts a job that it had put back in its queue under the same number, and
+# sets SLURM_RESTART_COUNT. (Where that does not arrive, the markers are old ones.)
+@pytest.mark.parametrize("counted", [True, False])
+def test_markers_of_an_earlier_start_of_the_same_job_do_not_count(coordinator, counted):
     run = coordinator()
     (run.state / "gave_up").mkdir()
     for node in ("node-A", "node-B"):
-        (run.state / "gave_up" / f"77.{node}").touch()           # before the job was requeued
+        marker = run.state / "gave_up" / f"77.{node}"            # before the job was requeued
+        marker.touch()
+        if not counted:
+            os.utime(marker, (time.time() - 3600,) * 2)
     (run.state / "gave_up" / "78.node-A").touch()                # another allocation's
-    run.start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=2).started()
+    (run.state / "gave_up" / "770.node-A").touch()
+    run.start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=2, SLURM_RESTART_COUNT=1 if counted else "").started()
     time.sleep(0.8)
     expect(run.running, True, "coordinator of the restarted job")
-    expect(run.markers("gave_up"), ["78.node-A"], "markers after the restart")
+    expect(run.markers("gave_up"), ["770.node-A", "78.node-A"], "markers after the restart")
     run.queue()
     expect(run.exit_status(), 0, "exit status of the drained run")
 
@@ -257,6 +345,103 @@ def test_rows_still_running_here_are_reclaimed_before_giving_up(coordinator):
     expect({tuple(call) for call in run.calls("scheduler_calls")}, {("reclaim", "--stale-hours", "0")}, "scheduler calls")
     run.queue(pending=1)                             # reclaim returned it to the queue
     expect(run.exit_status(), 1, "exit status once only pending jobs are left")
+
+
+def parked(run, gpu, seconds, reason="CARLA failed to boot 3x on rpc 2000"):
+    (run.state / "parked").mkdir(exist_ok=True)
+    (run.state / "parked" / f"{NODE}_gpu{gpu}.parked").write_text(
+        json.dumps({"reason": reason, "at": "", "since": time.time() - seconds}))
+
+
+# With an image or a driver that cannot start CARLA, every GPU is parked and its worker
+# tries again every five minutes. That never counted as giving up.
+def test_run_ends_when_no_gpu_has_had_a_server_for_long(coordinator):
+    run = coordinator().start().started()
+    parked(run, 0, 3000)
+    time.sleep(0.5)
+    expect((run.running, run.markers("gave_up")), (True, []), "run while the other GPU works")
+    parked(run, 1, 60)
+    time.sleep(0.5)
+    expect((run.running, run.markers("gave_up")), (True, []), "run while the other GPU is parked for a minute")
+    parked(run, 1, 3000)
+    expect(run.exit_status(), 1, "exit status with no server on any GPU for 50 minutes")
+    assert "no CARLA server on gpu 0 1" in run.output
+
+
+@pytest.mark.parametrize("patience, ends", [("0", False), ("100", True), ("45m", False)])
+def test_how_long_to_wait_for_a_server(coordinator, patience, ends):
+    run = coordinator().start(GPUS_PER_NODE=1, PARK_GIVE_UP_SEC=patience).started()
+    parked(run, 0, 600)
+    if ends:
+        expect(run.exit_status(), 1, f"exit status with PARK_GIVE_UP_SEC={patience}")
+    else:
+        time.sleep(0.5)
+        expect(run.running, True, f"coordinator with PARK_GIVE_UP_SEC={patience}")
+
+
+# A node says that it gave up while the others still work. If its GPU then starts a
+# server after all, it is back in the run.
+def test_a_gpu_that_comes_back_counts_again(coordinator):
+    run = coordinator().start(GPUS_PER_NODE=1, SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=2).started()
+    parked(run, 0, 3000)
+    wait_for(lambda: run.markers("gave_up") == ["77.node-A"], "this node to record that it gave up")
+    (run.state / "parked" / f"{NODE}_gpu0.parked").unlink()
+    wait_for(lambda: run.markers("gave_up") == [], "this node to take that back")
+    expect(run.running, True, "coordinator")
+
+
+# The records of an earlier run said nothing about this one, but would have ended it.
+def test_a_new_run_gives_every_gpu_a_new_chance(coordinator):
+    run = coordinator()
+    parked(run, 0, 90000)
+    parked(run, 1, 90000)
+    run.start().started()
+    time.sleep(0.5)
+    expect((run.running, run.markers("parked")), (True, []), "run and parked GPUs after a new start")
+
+
+# The nodes of a job end together, once each has said that it cannot go on. One whose
+# coordinator had failed said nothing, and the others waited for the time limit.
+@pytest.mark.parametrize("fault", ["queue cannot be read", "node taken by another run"])
+def test_a_node_that_fails_does_not_keep_the_others_waiting(coordinator, fault):
+    run = coordinator()
+    if fault == "queue cannot be read":
+        (run.root / "fails").touch()
+        run.start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=2)
+        expect(run.exit_status(), 1, "exit status")
+    else:
+        run.start(SLURM_JOB_ID=76).started()
+        expect(run.launch(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=2).wait(timeout=15), 1, "exit status of the second")
+        expect(run.running, True, "first coordinator")
+    expect(run.markers("gave_up"), ["77.node-A"], "record of the node that failed")
+
+
+# A second `start --local` on the same node must not end the first run.
+def test_a_second_local_run_leaves_the_first_alone(coordinator):
+    run = coordinator().start().started()
+    expect(run.launch().wait(timeout=15), 1, "exit status of the second coordinator")
+    time.sleep(0.5)
+    expect((run.running, run.markers("gave_up")), (True, []), "first run after the second start")
+
+
+# Only node 0 looked for jobs whose process was gone. With its coordinator gone as well,
+# the others waited for such a job until the time limit.
+def test_every_node_looks_after_the_last_jobs(coordinator):
+    run = coordinator()
+    run.queue(pending=1)
+    run.start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=2, SLURM_NODEID=1).started()
+    expect(run.calls("scheduler_calls"), [], "scheduler calls while jobs are pending")
+    (run.state / "job_queue.json").write_text(json.dumps({"jobs": [{"status": "running", "node": "node-B"}]}))
+    wait_for(lambda: run.calls("scheduler_calls"), "a reclaim call from node 1")
+    expect(run.calls("scheduler_calls")[0], ["reclaim", "--stale-hours", "0"], "scheduler call")
+
+
+# Without workers and without a readable queue there was nothing to wait for either.
+def test_run_ends_when_the_queue_stays_unreadable_and_no_worker_is_left(coordinator):
+    run = coordinator(GIVES_UP)
+    run.start()
+    (run.state / "job_queue.json").write_text("{")
+    expect(run.exit_status(), 1, "exit status")
 
 
 def test_finished_queue_is_a_clean_exit_even_without_workers(coordinator):
