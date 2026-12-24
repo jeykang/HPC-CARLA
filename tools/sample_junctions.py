@@ -1,7 +1,9 @@
+import os
 import time
 import argparse
 import multiprocessing
-import lxml.etree as ET
+import xml.etree.ElementTree as ET
+from xml.dom import minidom
 
 import numpy as np
 
@@ -157,7 +159,7 @@ def process_route(world_map, route, return_dict):
 
 def main(args):
 
-    client = carla.Client("localhost", 2100)
+    client = carla.Client("localhost", args.port)
     client.set_timeout(200.0)
 
     routes_list = parse_routes_file(args.routes_file)
@@ -179,6 +181,8 @@ def main(args):
         )
         jobs.append(p)
         p.start()
+        while sum(job.is_alive() for job in jobs) >= os.cpu_count():
+            time.sleep(0.05)
 
     for process in jobs:
         process.join()
@@ -190,7 +194,10 @@ def main(args):
     total_junctions = 0
     route_lengths = []
     root = ET.Element("routes")
-    for curr_route in return_dict.keys():
+    failed = [route["id"] for route in routes_list if route["id"] not in return_dict]
+    if failed:
+        print("no result for routes", failed)
+    for curr_route in [route["id"] for route in routes_list if route["id"] in return_dict]:
         wp_list = return_dict[curr_route]["wp_list"]
         town_name = return_dict[curr_route]["town_name"]
         total_junctions += len(wp_list)
@@ -226,10 +233,8 @@ def main(args):
     print("median distance: ", np.median(np.array(route_lengths)))
 
     if args.save_file is not None:
-        tree = ET.ElementTree(root)
-        tree.write(
-            args.save_file, xml_declaration=True, encoding="utf-8", pretty_print=True
-        )
+        with open(args.save_file, "w") as out:
+            out.write(minidom.parseString(ET.tostring(root)).toprettyxml(indent="  "))
 
 
 if __name__ == "__main__":
@@ -248,6 +253,12 @@ if __name__ == "__main__":
         required=False,
         default=None,
         help="xml file path to save the route waypoints",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        required=True,
+        help="RPC port of a CARLA server on this computer that nothing else uses: other maps are loaded into it",
     )
 
     args = parser.parse_args()

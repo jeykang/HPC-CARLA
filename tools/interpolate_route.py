@@ -1,7 +1,6 @@
 import argparse
+import collections
 import xml.etree.ElementTree as ET
-
-import numpy as np
 
 import carla
 from agents.navigation.global_route_planner import GlobalRoutePlanner
@@ -85,7 +84,7 @@ def parse_routes_file(route_filename, single_route=None):
 
 def main(args):
 
-    client = carla.Client("localhost", 2100)
+    client = carla.Client("localhost", args.port)
     client.set_timeout(200.0)
 
     routes_list = parse_routes_file(args.routes_file)
@@ -93,7 +92,8 @@ def main(args):
     anomaly = []
     total_waypoints = 0
     waypoint_threshold = args.wp_threshold
-    nv_cnt = [0] * 7  # total 6 navigational commands [1,6]
+    kept_waypoints = 0
+    nv_cnt = collections.Counter()  # total 6 navigational commands [1,6]
 
     for index, route in enumerate(routes_list):
         if (
@@ -109,6 +109,7 @@ def main(args):
         if len(interpolated_route) >= waypoint_threshold:
             anomaly.append(route["id"])
             continue
+        kept_waypoints += len(interpolated_route)
         for waypoint in interpolated_route:
             nv_cnt[waypoint[1].value] += 1
 
@@ -116,11 +117,11 @@ def main(args):
 
     print(
         "retained {:.3f} % data after discarding routes with more than {} waypoints".format(
-            100 * np.sum(nv_cnt) / total_waypoints, waypoint_threshold
+            100 * kept_waypoints / max(total_waypoints, 1), waypoint_threshold
         )
     )
     for index in range(1, 7):
-        print(NV_DICT[index], nv_cnt[index], nv_cnt[index] / np.sum(nv_cnt))
+        print(NV_DICT[index], nv_cnt[index], nv_cnt[index] / max(kept_waypoints, 1))
 
 
 if __name__ == "__main__":
@@ -134,6 +135,12 @@ if __name__ == "__main__":
         help="file containing the route waypoints",
     )
     parser.add_argument("--wp_threshold", type=int, required=False, default=1e10)
+    parser.add_argument(
+        "--port",
+        type=int,
+        required=True,
+        help="RPC port of a CARLA server on this computer that nothing else uses: other maps are loaded into it",
+    )
 
     args = parser.parse_args()
 

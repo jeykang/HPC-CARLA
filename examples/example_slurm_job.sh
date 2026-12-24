@@ -29,7 +29,7 @@
 #       `start --local`, which runs the coordinator *inside* this allocation.
 #
 # QUICK START
-#   cd /path/to/HPC-CARLA-persistent          # the repo root
+#   cd /path/to/HPC-CARLA                     # the repo root
 #   python3 continuous_cli.py reset --smoke   # build a tiny ~1h validation queue
 #   sbatch examples/example_slurm_job.sh      # submit this job
 #   python3 continuous_cli.py monitor         # watch progress (from the login node)

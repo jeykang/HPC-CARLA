@@ -19,6 +19,11 @@ Everything below is driven by one script: [`run_cluster.sh`](run_cluster.sh).
   ```bash
   singularity build carla_official.sif carla_official_u2004.def
   ```
+- **Town06, Town07 and Town10HD**, which this image lacks, although the default set of routes includes
+  them. Install CARLA's additional maps in the image first, as
+  [*Additional towns*](../README.md#additional-towns) in the README describes. **Do not copy only their `Maps`
+  folder:** Town07 then has no roads, and every route in it scores 0. Without these towns the campaign runs,
+  and the jobs in them fail within a minute, as `map`.
 - **Agent weights** — fetched automatically from the published model sources by each
   agent's fetch script during setup. For an offline installation or an expired
   public link, set `TCP_WEIGHTS_SOURCE` or `INTERFUSER_WEIGHTS_SOURCE` to a
@@ -154,9 +159,9 @@ is stored.
 python3 tools/fs_preflight.py --state-dir collection_state --nodes 2
 ```
 
-**This check has not run on a cluster.** Its tests use a stand-in for `srun` that starts every
-node's tasks on one host. After the first multi-node job, read the `[fs-check]` lines at the
-top of the job's output file.
+**This check has not run on a cluster's shared filesystem.** With the real SLURM 23.11.4 it worked on
+two simulated nodes that shared the disk of one computer. After the first multi-node job, read the
+`[fs-check]` lines at the top of the job's output file.
 
 **If `stale_reads` is not 0**, a node that takes the lock right after another node's update
 can still open the queue as it was before that update. `longest_stale_ms` says how long
@@ -224,7 +229,8 @@ scheduled again.
 container that does not start, a GPU that cannot be used) pauses and, after about 45
 minutes of that, stops. A GPU on which no CARLA server starts is parked: its worker tries
 again every five minutes, and after 45 minutes (`PARK_GIVE_UP_SEC=2700`) it counts as gone
-too. Once no worker of any node can take a job while jobs are still pending, the
+too. So does one whose servers start but die before each job, once its worker has paused as
+above. Once no worker of any node can take a job while jobs are still pending, the
 coordinator ends the allocation and leaves the queue as it is. The reason is in
 `logs/worker_<node>_gpu<N>.log`, and `python3 continuous_cli.py status` shows those GPUs as
 `degraded`, `parked` or `failed`. Fix the cause, then `resume`.

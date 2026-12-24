@@ -13,6 +13,7 @@ import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import pytest
 from audit_support import ROOT, expect, spawn, wait_until
@@ -444,3 +445,61 @@ def test_dense_scenarios_stay_in_their_town(tmp_path):
     expect(dense("all"), both, "trigger points of each town")
     expect(dense("Town07"), {"Town07": both["Town07"]}, "trigger points of the one town asked for")
     assert "has no scenarios for Town02, only for Town01, Town07" in dense("Town02")
+
+
+# ------------------------------------------------------------- routes from a simulator
+
+CARLA_WITH_TWO_JUNCTIONS = '''
+from types import SimpleNamespace as NS
+
+def light(number, group, x, y):
+    at = NS(location=NS(x=x, y=y, z=0.0), rotation=NS(yaw=90.0))
+    return NS(id=number, get_transform=lambda: at, get_group_traffic_lights=lambda: [NS(id=other) for other in group])
+
+LIGHTS = [light(1, (1, 2), 0.0, 0.0), light(2, (1, 2), 5.0, 0.0), light(3, (3,), 1000.0, 50.0)]
+
+class Client:
+    def __init__(self, host, port):
+        with open("asked", "a") as asked:
+            print(host, port, file=asked)
+
+    def set_timeout(self, seconds):
+        pass
+
+    def load_world(self, town):
+        return NS(get_actors=lambda: NS(filter=lambda kind: LIGHTS))
+'''
+
+
+# The three tools loaded their maps into the server on port 2100. With the usual settings that is the server of
+# a campaign's second GPU, and the evaluation that drives there would have found itself in another town.
+def test_route_tools_use_only_the_server_they_are_given(tmp_path):
+    pytest.importorskip("numpy")
+    navigation = tmp_path / "modules/agents/navigation"
+    navigation.mkdir(parents=True)
+    (tmp_path / "modules/carla.py").write_text(CARLA_WITH_TWO_JUNCTIONS)
+    for name, content in (("global_route_planner", "GlobalRoutePlanner"), ("local_planner", "RoadOption"),
+                          ("global_route_planner_dao", "GlobalRoutePlannerDAO")):
+        (navigation / f"{name}.py").write_text(f"{content} = None\n")
+    asked = tmp_path / "asked"
+    environment = dict(os.environ, PYTHONPATH=str(tmp_path / "modules"))
+
+    def tool(name, *arguments):
+        return run(sys.executable, ROOT / f"tools/{name}.py", *arguments, cwd=tmp_path, env=environment)
+
+    routes = ROOT / "leaderboard/data/training_routes/routes_town02_short.xml"
+    for name, arguments in (("generate_intersection_routes", ()), ("interpolate_route", ("--routes_file", routes)),
+                            ("sample_junctions", ("--routes_file", routes))):
+        refused = tool(name, *arguments)
+        assert refused.returncode == 2 and "required: --port" in refused.stderr, f"{name}: {refused.stderr}"
+        assert tool(name, "--help").returncode == 0, name
+    assert not asked.exists(), "a tool without a port went to a server"
+
+    # Each of the four routes across a junction was in the file twice.
+    result = tool("generate_intersection_routes", "--port", 4321, "--town", "Town02", "--save_file", "routes.xml")
+    assert result.returncode == 0, result.stderr
+    expect(asked.read_text(), "localhost 4321\n", "the server asked")
+    found = [tuple((float(point.get("x")), float(point.get("y"))) for point in route)
+             for route in ElementTree.parse(tmp_path / "routes.xml").getroot()]
+    expect(sorted(found), sorted(((x + a, y), (x, y + b)) for x, y in ((0.0, 0.0), (1000.0, 50.0))
+                                 for a in (-100, 100) for b in (-100, 100)), "routes across the two junctions")

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """In-container probe to localize LAV's first-route crash — no pytest, no CARLA server.
 
-Builds the LAV pipeline from lav.yaml, which instantiates every module INCLUDING
-the model runners that load the ERFNet seg, PointPillar LiDAR, UniPlanner, and
-brake checkpoints onto the GPU. The real run dies during the first route with an
+Builds the LAV pipeline from lav.yaml, then has its model runners load the ERFNet
+seg, brake, PointPillar LiDAR and UniPlanner checkpoints onto the GPU, which in a
+drive they do on the first tick. The real run dies during the first route with an
 empty results.json (rc=245 / SIGSEGV, no Python traceback), which is consistent
 with a crash in this load/init path. `faulthandler` prints the Python frame even
 on a hard fault.
 
-Run inside the SIF on a GPU node (e.g. pod17 per the node-sharing rule):
+Run inside the SIF on a GPU node, from the project directory:
 
-  cd /scratch/autodr_test/HPC-CARLA-persistent
-  srun -w hpc-pr-a-pod17 --gres=gpu:1 singularity exec --nv \
+  srun --gres=gpu:1 singularity exec --nv \
       -B "$PWD":/workspace carla_official.sif \
       python3 /workspace/tools/lav_probe.py
 
@@ -19,8 +18,8 @@ Interpreting the result:
   * SIGSEGV / fault here  -> the bug is in LAV model load/init (no CARLA involved);
     faulthandler shows the exact frame (prime suspects: PointPillar init, the pure
     -PyTorch _scatter_* in lav/models/point_pillar.py, or a checkpoint mismatch).
-  * "BUILD OK"            -> models load fine; the crash is at inference or
-    server-side. Re-run me with --infer for a one-tick forward (added next).
+  * "LOAD OK"             -> models load fine; the crash is at inference or
+    server-side. Re-run me with --infer for a one-tick forward.
 """
 import faulthandler
 import os
@@ -49,15 +48,23 @@ except Exception as e:  # noqa: BLE001
     print(f"torch import failed: {e}", flush=True)
 
 eng = PipelineEngine(cfg["pipeline"])
-print(f"building LAV pipeline: {len(cfg['pipeline'])} steps "
-      "(loads ERFNet + PointPillar + UniPlanner + brake) ...", flush=True)
+print(f"building LAV pipeline: {len(cfg['pipeline'])} steps ...", flush=True)
 eng.build()   # if this faults, faulthandler prints the frame; rc != 0
 print(f"BUILD OK: {len(eng._modules)} modules instantiated", flush=True)
 for i, m in enumerate(eng._modules):
     print(f"  [{i:2}] {type(m).__name__}", flush=True)
 
+print("loading the checkpoints (ERFNet, brake, PointPillar, UniPlanner) ...", flush=True)
+for m in eng._modules:
+    if hasattr(m, "_load"):
+        m._load()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        print(f"  {type(m).__name__}: OK", flush=True)
+print("LOAD OK", flush=True)
+
 if "--infer" not in sys.argv:
-    print("\nBUILD-only. Re-run with --infer to exercise the LiDAR/PointPillar "
+    print("\nNo inference. Re-run with --infer to exercise the LiDAR/PointPillar "
           "forward (the inference-crash suspect).", flush=True)
     sys.exit(0)
 
@@ -95,7 +102,7 @@ print("  LiDAR forward OK on well-formed input.", flush=True)
 # temporal stacking (FIRST-frame: empty history) -> PointPillar -> NMS.
 # This exercises the actual data flow (and first-frame edge cases) the isolated
 # test skipped, without needing a CARLA server or the route planner.
-print("\n=== real LiDAR chain on synthetic raw sensors (steps 11..17) ===", flush=True)
+print("\n=== real LiDAR chain on synthetic raw sensors ===", flush=True)
 names = [type(m).__name__ for m in eng._modules]
 def _idx(n):
     return names.index(n)
@@ -126,7 +133,7 @@ for cname in chain:
     torch.cuda.synchronize()
     print("    OK", flush=True)
 print("\nFull LiDAR chain OK on synthetic data. If the real run still crashes, the "
-      "trigger is real-sensor-specific (e.g. zero points in view) or in the seg/"
+      "trigger is real-sensor-specific (e.g. zero points in view) or in the "
       "brake/uniplanner path or server-side. The eval template now sets "
       "PYTHONFAULTHANDLER=1, so the next real run dumps the crash frame to the worker log.",
       flush=True)

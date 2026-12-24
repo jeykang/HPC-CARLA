@@ -65,10 +65,11 @@ _slurm_args() {
   printf '%s\n' "${a[@]}"
 }
 _routes() {   # emit the route-file basenames for ROUTES_KIND (empty => all)
+  local folder=leaderboard/data/training_routes          # the one that queues are built from
   case "$ROUTES_KIND" in
-    short_tiny) find leaderboard/data \( -name 'routes_*_short.xml' -o -name 'routes_*_tiny.xml' \) ;;
-    short)      find leaderboard/data -name 'routes_*_short.xml' ;;
-    tiny)       find leaderboard/data -name 'routes_*_tiny.xml' ;;
+    short_tiny) find $folder \( -name 'routes_*_short.xml' -o -name 'routes_*_tiny.xml' \) ;;
+    short)      find $folder -name 'routes_*_short.xml' ;;
+    tiny)       find $folder -name 'routes_*_tiny.xml' ;;
     all)        : ;;
     *) echo "unknown ROUTES_KIND=$ROUTES_KIND" >&2; exit 2 ;;
   esac | sed 's#.*/##' | sort -u | tr '\n' ' '
@@ -96,7 +97,7 @@ case "${1:-help}" in
       if command -v "$executable" >/dev/null; then echo "  [ok] $executable"
       else echo "  [MISSING] $executable"; missing=1; fi
     done
-    if [ -f "$CARLA_SIF" ]; then echo "  [ok] CARLA image: $CARLA_SIF"
+    if [ -e "$CARLA_SIF" ]; then echo "  [ok] CARLA image: $CARLA_SIF"
     else echo "  [MISSING] CARLA image at $CARLA_SIF"; missing=1; fi
     echo "  -- agent weights (fetched from public sources if absent) --"
     check_weights() {
@@ -148,7 +149,7 @@ PYWEIGHTS
     mapfile -t SA < <(_slurm_args)
     R="$(_routes)"
     if [ "$ROUTES_KIND" != all ] && [ -z "$R" ]; then     # without --routes every route file would be queued
-      echo "no route files of kind '$ROUTES_KIND' under leaderboard/data" >&2; exit 2
+      echo "no route files of kind '$ROUTES_KIND' in leaderboard/data/training_routes" >&2; exit 2
     fi
     echo "== RUN on '$CLUSTER_NAME': agents=[${AGENTS[*]}] routes=$ROUTES_KIND nodes=$SLURM_NODES gpus/node=$SLURM_GPUS_PER_NODE =="
     # shellcheck disable=SC2086

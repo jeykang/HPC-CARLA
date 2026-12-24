@@ -145,8 +145,10 @@ def test_gpu_hours_are_those_of_the_queue(campaign):
 
 
 # The table of an earlier run was replaced by its first line if no town had a map, or no route was found.
+# The road networks can also come from the image, in which those of all towns are.
 # The tool needs CARLA's Python module. Here a stand-in drives each route as one straight line.
-def test_route_density_without_maps_or_routes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("maps", ["carla_maps/OpenDrive", "image"])
+def test_route_density_without_maps_or_routes(tmp_path, monkeypatch, maps):
     def waypoint(location):
         return SimpleNamespace(is_junction=False, transform=SimpleNamespace(location=location, rotation=SimpleNamespace(yaw=0.0)))
 
@@ -169,6 +171,8 @@ def test_route_density_without_maps_or_routes(tmp_path, monkeypatch):
         }):
             from tools import route_map_density
 
+            expect(route_map_density.XODR_DIRS[0], "carla_maps/OpenDrive", "folder that comes first")
+            monkeypatch.setattr(route_map_density, "XODR_DIRS", ("carla_maps/OpenDrive", str(tmp_path / "image")))
             route_map_density.main()
 
     with pytest.raises(SystemExit, match="whose town has a map"):
@@ -176,8 +180,9 @@ def test_route_density_without_maps_or_routes(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         density("mistyped")
     expect(table.read_text(), "of an earlier run", "table")
-    (tmp_path / "carla_maps/OpenDrive").mkdir(parents=True)
-    (tmp_path / "carla_maps/OpenDrive/Town07.xodr").write_text("<OpenDRIVE/>")
+    folder = tmp_path / maps
+    folder.mkdir(parents=True)
+    (folder / "Town07.xodr").write_text("<OpenDRIVE/>")
     density("routes")
     with table.open(newline="") as source:
         row, = csv.DictReader(source)

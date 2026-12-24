@@ -223,8 +223,9 @@ def test_bundle_is_about_one_campaign(bundle, tmp_path):
 def submitted(tmp_path):
     """Runs a command of the launcher; returns the arguments that continuous_cli.py got, and the result."""
     script = launcher(tmp_path)
-    (tmp_path / "leaderboard/data").mkdir(parents=True)
-    (tmp_path / "leaderboard/data/routes_town07_tiny.xml").touch()
+    for route_file in ("training_routes/routes_town07_tiny.xml", "validation_routes/routes_town09_tiny.xml"):
+        (tmp_path / "leaderboard/data" / route_file).parent.mkdir(parents=True)
+        (tmp_path / "leaderboard/data" / route_file).touch()
     (tmp_path / "continuous_cli.py").write_text(
         "import json, sys\njson.dump(sys.argv[1:], open('arguments', 'w'))\n")
 
@@ -241,14 +242,15 @@ def submitted(tmp_path):
 
 
 # A misspelled kind ended the launcher without a word. A kind without files queued every
-# route file there is.
+# route file there is. Queues are built from the training routes only.
 @pytest.mark.parametrize("kind, complaint", [("long", "unknown ROUTES_KIND=long"), ("short", "no route files of kind 'short'")])
 def test_launcher_says_what_is_wrong_with_the_routes(submitted, kind, complaint):
     arguments, result = submitted("run", ROUTES_KIND=kind)
     expect((arguments, result.returncode), (None, 2), "nothing submitted")
     assert complaint in result.stderr, result.stderr
     arguments, _ = submitted("run", ROUTES_KIND="tiny")
-    expect(arguments[arguments.index("--routes") + 1], "routes_town07_tiny.xml", "routes of the kind that has files")
+    begin = arguments.index("--routes") + 1
+    expect(arguments[begin:begin + 2], ["routes_town07_tiny.xml", "--slurm-nodes"], "routes of the kind that has files")
 
 
 # Started from an interactive job, the launcher took that job's nodes and GPUs for the new one.

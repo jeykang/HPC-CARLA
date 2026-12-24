@@ -38,7 +38,9 @@ from agents.navigation.global_route_planner_dao import GlobalRoutePlannerDAO
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from given_paths import directory  # noqa: E402
 
-XODR_DIR = "carla_maps/OpenDrive"
+# The folder with additional maps, if there is one, and the one in CARLA's image. The latter
+# has the road networks of all towns, also of those whose maps have to be added.
+XODR_DIRS = ("carla_maps/OpenDrive", "/home/carla/CarlaUE4/Content/Carla/Maps/OpenDrive")
 
 
 def xodr_path_for(town):
@@ -46,10 +48,11 @@ def xodr_path_for(town):
     cands = [town]
     if town in ("Town10", "Town10HD"):
         cands = ["Town10HD", "Town10"]  # CARLA loads the HD variant for town10 routes
-    for c in cands:
-        p = os.path.join(XODR_DIR, c + ".xodr")
-        if os.path.exists(p):
-            return p
+    for d in XODR_DIRS:
+        for c in cands:
+            p = os.path.join(d, c + ".xodr")
+            if os.path.exists(p):
+                return p
     return None
 
 
@@ -162,9 +165,10 @@ def main():
             m = metrics_for_route(grp, locs, town, annotations)
             if m is not None:
                 rows.append({"town": town, "route_file": rf, "route_id": rid, **m})
-        print("[%s] %d routes -> density (xodr=%s)" % (town, len(rows) - n_town, os.path.basename(xp)))
+        print("[%s] %d routes -> density (xodr=%s)" % (town, len(rows) - n_town, os.path.basename(xp)), flush=True)
     if not rows:
-        sys.exit("error: no routes in %s whose town has a map in %s; %s was not written" % (a.routes_dir, XODR_DIR, a.out))
+        sys.exit("error: no routes in %s whose town has a map in %s; %s was not written"
+                 % (a.routes_dir, " or ".join(XODR_DIRS), a.out))
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     with open(a.out, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols)
