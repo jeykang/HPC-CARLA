@@ -193,7 +193,20 @@ def test_evaluator_sees_the_directories_it_writes_to(manager, tmp_path, monkeypa
     expect(env["SINGULARITY_BINDPATH"].split(","), ["/site/data", "/opt"] + wanted, "binds for Singularity")
     expect(env["APPTAINER_BINDPATH"].split(","), wanted, "binds for Apptainer")
     expect((dataset.is_dir(), stage.is_dir()), (True, True), "directories to bind exist")
+    expect(env["SINGULARITYENV_HPC_CARLA_STAGE_ROOT"], str(stage), "stage root inside")
     expect(manage_continuous._dirs_outside(tmp_path, str(dataset), None), [], "directories to bind inside the project")
+
+
+# The default has the user's id in it, which can be another one in the container
+# (`--fakeroot`). Scheduler and watchdog would look for the frames in the wrong place.
+def test_evaluator_is_told_the_default_stage_root(manager, monkeypatch):
+    from team_code.sensor_stager import node_stage_root
+
+    monkeypatch.delenv("HPC_CARLA_STAGE_ROOT")
+    with patch("manage_continuous.find_gpucomp", return_value=None):
+        env = launch(manager)["env"]
+    expect(env["SINGULARITYENV_HPC_CARLA_STAGE_ROOT"], node_stage_root(), "stage root inside")
+    assert "hpc_carla_stage" not in env.get("SINGULARITY_BINDPATH", ""), "/dev/shm is there anyway"
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,7 @@ On the cluster's WekaFS `/scratch` each create is a separate metadata op +
 file-lease acquisition; that small-file storm is the load that drives Weka's
 `HangingIos` / node-fencing (see NODE_FAILURE_EVIDENCE_2026-07-15.md).
 
-Fix: write the per-frame files to a NODE-LOCAL staging directory (default
+Fix: write the per-frame files to a NODE-LOCAL staging directory (by default in
 `/dev/shm`, which is never Weka), and periodically roll them into a single large
 `.tar` shard on `/scratch`. This turns ~77k small-file/lease ops per route into a
 few dozen large sequential writes — the access pattern Weka handles well.
@@ -57,8 +57,23 @@ def _safe_name(path):
 
 
 STORAGE_ERRORS_FILE = "storage_errors.json"
-DEFAULT_STAGE_ROOT = "/dev/shm/hpc_carla_stage"
 ABANDONED_SEC = 24 * 3600       # a stage without new files for so long has no drive any more
+# Files in a stage that are not frames. A directory with one of them was made by a stager.
+_STAGE_MARKER, _UNPUBLISHED = ".stage", ".unpublished"
+
+
+def node_stage_root():
+    """Where the drives of this node stage their frames.
+
+    Every user of the node has a default root of their own: into one that belongs to
+    somebody else, the frames could not be written. carla_watchdog.sh has the same default.
+    """
+    return os.environ.get("HPC_CARLA_STAGE_ROOT") or "/dev/shm/hpc_carla_stage_%d" % os.getuid()
+
+
+def stage_of(final_dir, stage_root=None):
+    """The stage of one job directory."""
+    return os.path.join(stage_root or node_stage_root(), _safe_name(final_dir))
 
 
 def storage_error_note(final_dir, stage_root=None):
@@ -70,8 +85,7 @@ def storage_error_note(final_dir, stage_root=None):
     scheduler reads this copy on the same node right after the evaluator exits.
     It lives beside the per-job stage directories, never inside one.
     """
-    root = stage_root or os.environ.get("HPC_CARLA_STAGE_ROOT") or DEFAULT_STAGE_ROOT
-    return os.path.join(root, ".storage_errors", _safe_name(final_dir) + ".json")
+    return os.path.join(stage_root or node_stage_root(), ".storage_errors", _safe_name(final_dir) + ".json")
 
 
 def discard_partial_stage(path):
@@ -82,7 +96,7 @@ def discard_partial_stage(path):
     kept the shard from being written; the error is "" if the writer was killed in
     the middle of a shard, and both are "" if nothing was kept.
     """
-    marker = os.path.join(path, ".unpublished")
+    marker = os.path.join(path, _UNPUBLISHED)
     if not os.path.exists(marker):
         shutil.rmtree(path, ignore_errors=True)
         return "", ""
@@ -98,8 +112,13 @@ def _tidy(stage_root, log):
 
     A stage without new files for a day belongs to a job that was cut off and has long
     been run somewhere else. Frames that discard_partial_stage kept must leave as much
-    room free as they take up; the oldest go first.
+    room free as they take up; the oldest go first. The root can be a directory that
+    others use as well, such as /tmp: only what a stager of this user made is touched.
     """
+    def is_stage(entry):
+        return (entry.is_dir(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_uid == os.getuid()
+                and any(os.path.exists(os.path.join(entry.path, name)) for name in (_STAGE_MARKER, _UNPUBLISHED)))
+
     def last_write(path):
         return max(os.path.getmtime(p) for p in [path] + [e.path for e in os.scandir(path)])
 
@@ -107,12 +126,14 @@ def _tidy(stage_root, log):
     try:
         for entry in os.scandir(stage_root):
             path = entry.path
-            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+            if not is_stage(entry):
                 continue
             if ".recovery-" not in entry.name:
                 if time.time() - last_write(path) < ABANDONED_SEC:
                     continue
                 path, _error = discard_partial_stage(path)
+                log("[stager] %s: no frames for a day, so its job was cut off; %s"
+                    % (entry.path, "frames that are not in the dataset are now in " + path if path else "deleted"))
                 if not path:
                     continue
             size = sum(os.path.getsize(os.path.join(folder, name))
@@ -129,15 +150,14 @@ def _tidy(stage_root, log):
 
 
 class SensorStager:
-    def __init__(self, final_dir, stage_root="/dev/shm/hpc_carla_stage",
-                 shard_size=64, compress=False, logger=None):
+    def __init__(self, final_dir, stage_root=None, shard_size=64, compress=False, logger=None):
         self.final_dir = final_dir
         self.shard_dir = os.path.join(final_dir, "shards")
         self.shard_size = max(1, int(shard_size))
         self.compress = bool(compress)
         self._log = logger if callable(logger) else (lambda _m: None)
-        self.stage_root = stage_root
-        self.stage = os.path.join(stage_root, _safe_name(final_dir))
+        self.stage_root = stage_root or node_stage_root()
+        self.stage = stage_of(final_dir, self.stage_root)
         self._tick = 0
         self._shard_idx = 0
         self._shard_error = ""       # why the last shard could not be written
@@ -146,8 +166,10 @@ class SensorStager:
         try:
             # unique per-route stage (clear any stale leftovers from a re-run)
             discard_partial_stage(self.stage)
+            os.makedirs(self.stage_root, exist_ok=True)
+            _tidy(self.stage_root, self._log)          # on a full disk, nothing can be made before this
             os.makedirs(self.stage, exist_ok=True)
-            _tidy(stage_root, self._log)
+            open(os.path.join(self.stage, _STAGE_MARKER), "w").close()
             os.makedirs(self.shard_dir, exist_ok=True)
             self._shard_idx = self._next_shard_index()
             self.enabled = True
@@ -189,7 +211,7 @@ class SensorStager:
         files = []
         for root, _dirs, names in os.walk(self.stage):
             for name in names:
-                if name != ".unpublished":
+                if name not in (_STAGE_MARKER, _UNPUBLISHED):
                     files.append(os.path.join(root, name))
         if not files:
             return
@@ -198,7 +220,7 @@ class SensorStager:
         shard_path = os.path.join(self.shard_dir, shard_name)
         tmp_path = shard_path + ".tmp"
         mode = "w:gz" if self.compress else "w"
-        marker = os.path.join(self.stage, ".unpublished")
+        marker = os.path.join(self.stage, _UNPUBLISHED)
         try:
             with open(marker, "a"):
                 pass

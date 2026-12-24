@@ -96,7 +96,7 @@ for j in sorted(mine, key=lambda j: str(j.get('start_time') or ''))[-1:]:
 PY
 }
 
-STAGE_ROOT=${HPC_CARLA_STAGE_ROOT:-/dev/shm/hpc_carla_stage}
+STAGE_ROOT=${HPC_CARLA_STAGE_ROOT:-/dev/shm/hpc_carla_stage_$(id -u)}      # as node_stage_root() has it
 
 # What changes for as long as a job drives: the number of its files, and the time of
 # the agent's last note about a failed write. The frames that wait on the node to be

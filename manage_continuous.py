@@ -474,18 +474,10 @@ class ContinuousManager:
 
         Returns the I/O error that kept its last frames from being written to the
         dataset, "" if there was none. The frames are then kept on the node.
-
-        Path layout mirrors leaderboard/team_code/sensor_stager.py
-        (stage_root / _safe_name(save_path)).
         """
         try:
-            try:
-                from team_code.sensor_stager import discard_partial_stage
-            except ModuleNotFoundError:  # host-side manager, outside the leaderboard package
-                from leaderboard.team_code.sensor_stager import discard_partial_stage
-            root = os.environ.get('HPC_CARLA_STAGE_ROOT') or '/dev/shm/hpc_carla_stage'
-            name = str(save_path).strip('/').replace('/', '__').replace(' ', '_') or 'route'
-            kept, error = discard_partial_stage(os.path.join(root, name))
+            stager = _sensor_stager()
+            kept, error = stager.discard_partial_stage(stager.stage_of(str(save_path)))
             if kept:
                 print(f"[run] the last sensor frames of {save_path} were not written to the dataset "
                       f"({error or 'the evaluator was ended first'}); they are kept on {self.node_name} "
@@ -1595,6 +1587,8 @@ class ContinuousManager:
         # The agent writes to these under their own names, and the container shows them
         # only if they lie in the project tree or are bound.
         outside = _dirs_outside(self.project_root, env['DATASET_DIR'], env.get('HPC_CARLA_STAGE_ROOT'))
+        # By name also if it is the default: the user can have another id in the container.
+        env['HPC_CARLA_STAGE_ROOT'] = _sensor_stager().node_stage_root()
         for var in ('SINGULARITY_BINDPATH', 'APPTAINER_BINDPATH'):
             binds = [b for b in env.get(var, '').split(',') if b]
             binds += [f"{p}:{p}" for p in ([gpucomp] if gpucomp else []) + outside if f"{p}:{p}" not in binds]
@@ -1615,7 +1609,7 @@ class ContinuousManager:
             'CARLA_HOST','CARLA_PORT','TM_PORT',
             'SAVE_PATH','CHECKPOINT_ENDPOINT',
             'ROUTES','HPC_CARLA_AGENT_NAME','HPC_CARLA_JOB_ID',
-            'CUDA_VISIBLE_DEVICES'
+            'HPC_CARLA_STAGE_ROOT','CUDA_VISIBLE_DEVICES'
         ])
 
 
@@ -2127,14 +2121,20 @@ def _evaluator_gpucomp():
     return find_gpucomp()
 
 
+def _sensor_stager():
+    """The module that knows where the evaluator on this node keeps its frames and notes."""
+    try:
+        from team_code import sensor_stager
+    except ImportError:          # host-side manager, outside the leaderboard package
+        from leaderboard.team_code import sensor_stager
+    return sensor_stager
+
+
 def _storage_note_paths(save_path):
     """(durable, node-local) locations of the agent's storage-error note."""
     try:
-        try:
-            from team_code.sensor_stager import STORAGE_ERRORS_FILE, storage_error_note
-        except ModuleNotFoundError:  # host-side manager, outside the leaderboard package
-            from leaderboard.team_code.sensor_stager import STORAGE_ERRORS_FILE, storage_error_note
-        return Path(save_path) / STORAGE_ERRORS_FILE, Path(storage_error_note(str(save_path)))
+        stager = _sensor_stager()
+        return Path(save_path) / stager.STORAGE_ERRORS_FILE, Path(stager.storage_error_note(str(save_path)))
     except Exception:
         return None, None
 

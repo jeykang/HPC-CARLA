@@ -911,15 +911,11 @@ class ConsolidatedAgent(AutonomousAgent):
             not in ("0", "false", "no", "off")
         if self.collect_data and shard_enabled and SensorStager is not None:
             try:
-                stage_root = os.environ.get("HPC_CARLA_STAGE_ROOT") or "/dev/shm/hpc_carla_stage"
                 try:
                     shard_size = int(os.environ.get("HPC_CARLA_SHARD_SIZE", "64"))
                 except (TypeError, ValueError):
                     shard_size = 64
-                stager = SensorStager(
-                    self.save_path, stage_root=stage_root,
-                    shard_size=shard_size, logger=print,
-                )
+                stager = SensorStager(self.save_path, shard_size=shard_size, logger=print)
                 self._stager = stager if getattr(stager, "enabled", False) else None
             except Exception as exc:  # never let staging break collection
                 print("[consolidated_agent] sensor staging disabled (%s)" % exc)

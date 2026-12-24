@@ -645,10 +645,16 @@ agents. **None of them has run on a cluster yet.**
   (`/dev/shm`) had run full, no job on that node wrote another shard. With a full log disk, every route was
   recorded as `Agent crashed`, and workers and coordinator ended. All of this is corrected, and what cannot
   be saved is recorded as `storage`.
+- **Stages of several users.** Frames wait in `HPC_CARLA_STAGE_ROOT`, by default now
+  `/dev/shm/hpc_carla_stage_<user id>`. Before, the default was the same directory for everybody. It belonged
+  to the first user who drove on the node, and the others had each frame written to the shared filesystem as
+  a file of its own. What earlier versions left on a node in `/dev/shm/hpc_carla_stage` has to be copied or
+  deleted by hand.
 - **Frames kept on a node.** Frames whose shard could not be written, or was being written when the
   evaluator was killed, stay on the node as `*.recovery-*` under `HPC_CARLA_STAGE_ROOT`, and the worker log
   names the directory. **Copy them soon:** when together they leave less room free than they take up, a
-  later job deletes the oldest.
+  later job deletes the oldest. A stage without new frames for a day is cleared as well. Nothing else in that
+  directory is touched.
 - **`tools/unpack_shards.py`** unpacks nothing when two frames of a job have the same name. One used to
   replace the other, and `--purge` then deleted the only copy.
 

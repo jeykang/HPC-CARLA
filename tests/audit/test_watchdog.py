@@ -136,6 +136,16 @@ def test_frames_waiting_on_the_node_count_as_progress(watched):
     expect(watched.flag.exists(), True, "server restart requested once the drive stood still")
 
 
+# It has to look where the stager writes, also when nobody has set the place.
+def test_default_place_of_the_frames_is_the_stagers(monkeypatch):
+    from team_code.sensor_stager import node_stage_root
+
+    monkeypatch.delenv("HPC_CARLA_STAGE_ROOT")
+    line = next(line for line in (ROOT / "carla_watchdog.sh").read_text().splitlines() if line.startswith("STAGE_ROOT="))
+    said = subprocess.run(["bash", "-c", line + '\necho "$STAGE_ROOT"'], capture_output=True, text=True).stdout
+    expect(said.strip(), node_stage_root(), "where the watchdog looks for frames")
+
+
 # With the stage full as well, or a dataset directory that has become read-only and no
 # shards, the agent saves nothing any more. What it still does is to note each failure.
 def test_failed_writes_count_as_progress(watched, agent_type):

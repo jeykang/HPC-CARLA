@@ -878,7 +878,8 @@ $DATASET_DIR/{agent}/{weather_N}/map_{NN}/{route_stem}/
 ```
 This turns ~77k small-file/lease ops per route into a few dozen large sequential writes (the access
 pattern Weka handles well). Knobs: `HPC_CARLA_SHARD_SENSORS=0` disables it (legacy direct writes),
-`HPC_CARLA_SHARD_SIZE`, `HPC_CARLA_STAGE_ROOT`. It **fails safe** — if node-local staging isn't
+`HPC_CARLA_SHARD_SIZE`, `HPC_CARLA_STAGE_ROOT` (default `/dev/shm/hpc_carla_stage_<user id>`; until 2026-12-24
+one directory for all users, writable only for the first). It **fails safe** — if node-local staging isn't
 writable it reverts to direct `/scratch` writes. Bounded loss on a mid-route crash = only the
 current partial shard (< shard_size ticks). Crucially, **`results.json` stays a live file on
 `/scratch`** so the per-route harvester (§9) is unaffected. Reconstruct the classic per-frame layout
@@ -1733,7 +1734,9 @@ if that fails. A stage with the marker is not deleted when the evaluator has end
 includes the last shard of a route, whose frames used to stay behind as `final-*` without a message when the
 evaluator was killed in it. Whenever a route starts or a shard fails, the oldest kept stages are deleted
 until the rest leave as much room free as they take up. A stage without new files for a day belongs to a job
-that was cut off, and is treated the same way.
+that was cut off, and is treated the same way. The root can be a directory with other contents, such as `/tmp`:
+only a directory that belongs to the user and holds the file `.stage`, which every new stage gets, or
+`.unpublished` is ever deleted.
 
 **Agent memory.** The route indexer keeps every route's configuration for the whole route file,
 and each configuration kept its route's agent, so the models of all finished routes stayed
