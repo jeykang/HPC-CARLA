@@ -1486,7 +1486,14 @@ class ContinuousManager:
         def _reserve():
             reservation = self._with_lock(_reserve_next)
             while isinstance(reservation, set):
-                recovered_scores.update(self._route_scores(reservation))
+                for name in reservation:
+                    try:
+                        recovered_scores.update(self._route_scores([name]))
+                    except Exception as exc:
+                        # It only orders the jobs. One without a route file fails by itself when its
+                        # turn comes, and must not keep the others from starting.
+                        print(f"[run] no difficulty score for {name}, taken as 0: {exc!r}", file=sys.stderr)
+                        recovered_scores[name] = 0.0
                 reservation = self._with_lock(_reserve_next)
             return reservation
 

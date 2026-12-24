@@ -4,6 +4,7 @@ spend an attempt, which are retried, and when the CARLA server is replaced."""
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -405,6 +406,21 @@ def test_server_restart_can_be_switched_off(manager, slow, monkeypatch):
     monkeypatch.setenv("RESTART_SERVER_ON_SIM_FAILURE", "0")
     evaluate(manager, None, rc=255)
     expect(restart_flag(manager).exists(), False, "restart flag with RESTART_SERVER_ON_SIM_FAILURE=0")
+
+
+# The queue of an older version has no difficulty scores. They were worked out for all pending jobs
+# at once, before any was chosen. With one route file gone, no job was given to any worker.
+@pytest.mark.parametrize("route, content", [("routes_town07_gone.xml", None), ("routes_town07_cut.xml", "<routes><rou")])
+def test_a_route_without_a_score_does_not_keep_the_others_from_starting(manager, tmp_path, capsys, route, content):
+    shutil.copytree(manager.routes_dir, tmp_path / "routes", ignore=lambda folder, names: set(names) - {ROUTE})
+    manager.routes_dir = tmp_path / "routes"
+    if content:
+        (manager.routes_dir / route).write_text(content)
+    good, = read_jobs(manager.queue_file)
+    write_jobs(manager.queue_file, [dict(good, id=7, route=route), good])
+    expect(evaluate(manager, checkpoint(3, 3)), 0, "exit status")
+    expect([(job["id"], job["status"]) for job in read_jobs(manager.queue_file)], [(7, "pending"), (good["id"], "completed")], "jobs")
+    assert f"no difficulty score for {route}" in capsys.readouterr().err
 
 
 # 2, 3, 4, 5, 6 and 130 tell the worker loop "queue empty", "server in use", "scheduler
