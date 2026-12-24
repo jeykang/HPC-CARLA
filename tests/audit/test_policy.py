@@ -163,6 +163,7 @@ def sensor_data(policy, tick):
 ])
 def test_first_tick_prepares_and_stands(policy, done, not_yet):
     pytest.importorskip("numpy")
+    pytest.importorskip("PIL.Image")
     plan = [({"lat": 1e-4 * n, "lon": 2e-4, "z": 0.0}, FOLLOW) for n in range(5)]
     context = {"agent": SimpleNamespace(_global_plan=plan), "input_data": sensor_data(policy, 0),
                "timestamp": 0.0, "global_step": 0, "last_control": None}
@@ -225,6 +226,7 @@ def test_lav_counts_the_first_tick_as_standing():
 # second control and repeats it on the tick after. The car got a new one each tick.
 # What is repeated is the agent's own control, whatever an extension made of it.
 def test_interfuser_holds_every_control_for_two_ticks():
+    pytest.importorskip("numpy")
     from team_code.pipeline_modules import HoldControl
 
     hold, seen = HoldControl(**config("interfuser")["HoldControl"]), []
@@ -254,6 +256,7 @@ def test_interfuser_holds_every_control_for_two_ticks():
 @pytest.mark.parametrize("part", ["steer", "throttle", "brake"])
 @pytest.mark.parametrize("source", ["pipeline", "extension"])
 def test_control_that_is_not_a_number_brakes(source, part, capsys):
+    pytest.importorskip("numpy")
     given, seen = {"steer": 0.2, "throttle": 0.6, "brake": 0.0}, []
 
     class Tick:
@@ -281,6 +284,7 @@ def test_control_that_is_not_a_number_brakes(source, part, capsys):
 # The option's name used to be brake_wins_over_throttle, and it did the opposite. A
 # configuration that still says so is refused rather than driven the other way round.
 def test_clamp_says_which_pedal_wins():
+    pytest.importorskip("numpy")
     from team_code.pipeline_engine import instantiate
     from team_code.pipeline_modules import ClampControl
 

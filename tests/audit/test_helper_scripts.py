@@ -16,7 +16,6 @@ from unittest.mock import patch
 
 import pytest
 from audit_support import ROOT, expect, wait_until
-from PIL import Image
 
 TEAM_CODE = ROOT / "leaderboard/team_code"
 
@@ -229,6 +228,8 @@ def test_listing_groups_folders_on_every_level(tmp_path):
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
 @pytest.mark.parametrize("video", ["mp4", "gif"])
 def test_time_lapse_of_every_folder_of_images(tmp_path, video):
+    Image = pytest.importorskip("PIL.Image")
+
     def picture(path, size=(8, 6)):
         path.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", size, "red").save(path)

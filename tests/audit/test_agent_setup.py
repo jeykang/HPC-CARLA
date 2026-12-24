@@ -53,6 +53,7 @@ class Model:
 
 
 def load_checkpoint(weights, **options):
+    pytest.importorskip("numpy")
     from team_code.pipeline_modules import TorchModelRunner
 
     runner = TorchModelRunner(model={"module": "a", "class_name": "b"}, checkpoint_path="weights.pth", **options)

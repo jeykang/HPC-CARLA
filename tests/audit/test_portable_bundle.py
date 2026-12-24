@@ -71,7 +71,7 @@ def test_setup_can_provision_missing_policy_weights(tmp_path, agent):
     bin_dir.mkdir()
     for cmd in ["sbatch", "singularity", "curl", "wget", "git"]:
         executable(bin_dir / cmd, "#!/bin/sh\nexit 91\n")
-    (bin_dir / "python3").symlink_to(sys.executable)
+    executable(bin_dir / "python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
     env = dict(
         os.environ, PATH=f"{bin_dir}:/usr/bin:/bin", CARLA_SIF=str(tmp_path / "carla_official.sif")
     )

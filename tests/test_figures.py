@@ -7,8 +7,8 @@ import sys
 import tarfile
 
 import pytest
-from PIL import Image
 
+Image = pytest.importorskip("PIL.Image")
 pytest.importorskip("matplotlib")
 pytest.importorskip("pandas")
 import genfig  # noqa: E402
