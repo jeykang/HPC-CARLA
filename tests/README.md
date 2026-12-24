@@ -97,7 +97,7 @@ there because they import a function that did not exist, and 41 pass on both: th
 behaviour that was meant to stay the same, or something the earlier code could not get wrong
 (a job script without a filesystem check is not stopped by one). Of the 88 added on 2026-12-23, 69
 fail on the code as it was before that day's fixes (10 of them because it lacks a function they use)
-and 19 pass on both. On 2026-12-24 the suite grew from 549 tests to 771, of which 205 fail on the code
+and 19 pass on both. On 2026-12-24 the suite grew from 549 tests to 771, of which 209 fail on the code
 as it was before that day's fixes, 8 of them because it lacks something they use. `test_figures.py` (10
 tests) and `test_original_agents.py` (5) come on top; both were run with the packages they need.
 
