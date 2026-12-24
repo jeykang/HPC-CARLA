@@ -7,8 +7,10 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -31,8 +33,8 @@ output.write_text((here / "result.json").read_text())
 class Node:
     """One GPU: a listening socket for its CARLA server, and workers started by `run`."""
 
-    def __init__(self, root, manager, port):
-        self.root, self.manager, self.port = root, manager, port
+    def __init__(self, root, manager, server):
+        self.root, self.manager, self.server, self.port = root, manager, server, server.getsockname()[1]
         (root / "leaderboard_evaluator.py").write_text(EVALUATOR)
         (root / "result.json").write_text(json.dumps(checkpoint(1, 1)))
 
@@ -78,7 +80,7 @@ def node(tmp_path, monkeypatch):
     import hpc_metrics
     import manage_continuous
 
-    monkeypatch.setattr(manage_continuous, "evaluators_on_port", hpc_metrics.evaluators_on_port)
+    monkeypatch.setattr(manage_continuous, "evaluations_on_port", hpc_metrics.evaluations_on_port)
     monkeypatch.setenv("DEAD_SERVER_BACKOFF_SEC", "0")
     monkeypatch.setenv("EVAL_CMD_TEMPLATE", f'exec "{sys.executable}" "{tmp_path}/leaderboard_evaluator.py" '
                                             '--checkpoint "{CHECKPOINT}" --port "{PORT}"')
@@ -88,7 +90,7 @@ def node(tmp_path, monkeypatch):
         listener.bind(("127.0.0.1", 0))
         listener.listen(64)
         port = listener.getsockname()[1]
-        yield Node(tmp_path, manager, port)
+        yield Node(tmp_path, manager, listener)
         for pid in hpc_metrics.evaluators_on_port(port):     # only this test's evaluators use its port
             os.killpg(os.getpgid(pid), signal.SIGKILL)
 
@@ -214,6 +216,49 @@ def test_an_evaluator_that_ignores_the_first_signal_ends_with_its_job(node, monk
     wait_until(lambda: not hpc_metrics.evaluators_on_port(node.port), seconds=5)
 
 
+# The evaluator waits for an answer until its client timeout is over: 10 minutes in which the
+# GPU idled. The port of a server that has crashed is closed at once.
+def test_an_evaluation_whose_server_has_crashed_is_ended(node, monkeypatch, capsys):
+    import hpc_metrics
+
+    def crash():
+        wait_until(node.drives)
+        node.server.close()
+
+    monkeypatch.setattr("manage_continuous._SERVER_CHECK_SEC", 0.1)
+    crashing = threading.Thread(target=crash)
+    crashing.start()
+    expect(node.manager.run_next_job(port=node.port), 69, "exit status of a job that lost its server")
+    crashing.join()
+    (job,) = [job for job in node.jobs().values() if job.get("attempts")]
+    expect((job["status"], job["attempts"], job["failure_kind"], job["exit_code"]), ("pending", 1, "simulator", 69),
+           "job")
+    expect((node.manager.state_dir / "restart/node-A_gpu0.restart").exists(), True, "server restart requested")
+    wait_until(lambda: not hpc_metrics.evaluators_on_port(node.port), seconds=5)
+    assert f"no CARLA server on 127.0.0.1:{node.port} any more" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("looks, status", [("--+--+--", 0), ("+---", 69), ("--+---", 69)])
+def test_a_server_is_gone_when_three_looks_in_a_row_do_not_find_it(monkeypatch, looks, status):
+    import manage_continuous
+
+    looks = iter(looks)
+    answers = iter([subprocess.TimeoutExpired("evaluator", 10)] * 8)
+
+    def wait(timeout):
+        if len(waited) == 8:
+            return 0
+        waited.append(timeout)
+        raise next(answers)
+
+    waited = []
+    monkeypatch.setattr(manage_continuous, "is_port_open", lambda *_: next(looks) == "+")
+    monkeypatch.setattr(manage_continuous.os, "killpg", lambda *_: None)
+    ended = manage_continuous._wait_for_evaluator(
+        SimpleNamespace(pid=0, wait=wait), {"id": 1, "timeout_sec": 3600}, "127.0.0.1", 41000)
+    expect(ended, status, "exit status")
+
+
 # Another campaign on this machine that uses the same port: not ours to end.
 def test_evaluations_of_other_campaigns_are_waited_for_but_never_ended(node, monkeypatch):
     monkeypatch.setenv("JOB_TIMEOUT_SEC", "0")
@@ -230,6 +275,27 @@ def test_evaluations_of_other_campaigns_are_waited_for_but_never_ended(node, mon
     monkeypatch.delenv("JOB_TIMEOUT_SEC")
     node.finish()
     expect(node.manager.run_next_job(port=node.port), 0, "exit status once the server is free")
+
+
+# While its container starts there are only the shells around it.
+def test_an_evaluation_of_another_campaign_that_is_only_starting_is_waited_for(node, monkeypatch):
+    monkeypatch.setenv("HPC_CARLA_CAMPAIGN", "/another/campaign")
+    other = spawn(["bash", "-c", f"sleep 60; python3 leaderboard_evaluator.py --port '{node.port}'"])
+    monkeypatch.delenv("HPC_CARLA_CAMPAIGN")
+    try:
+        expect(node.manager.run_next_job(port=node.port), 3, "exit status while the server is in use")
+    finally:
+        os.killpg(other.pid, signal.SIGKILL)
+        other.wait()
+
+
+# Two workers of one GPU, as after a coordinator was killed and a new run begun. Both found the
+# server idle, and each took a job for it.
+def test_of_two_workers_one_takes_a_job(node, monkeypatch):
+    monkeypatch.setattr(node.manager, "_server_in_use", lambda *place: False)       # a moment ago
+    node.leave_one_running()
+    expect(node.manager.run_next_job(port=node.port), 2, "exit status of the worker that was slower")
+    expect(len(node.drives()), 1, "evaluations started on the server")
 
 
 # With a container that never starts there was no evaluator to be found and ended, only the
@@ -260,7 +326,7 @@ def test_an_evaluation_that_hangs_in_its_container_start_is_ended_too(node, monk
 def test_a_held_job_lock_is_enough_until_the_time_limit(node, monkeypatch):
     import manage_continuous
 
-    monkeypatch.setattr(manage_continuous, "evaluators_on_port", lambda port: {})
+    monkeypatch.setattr(manage_continuous, "evaluations_on_port", lambda port: {})
     monkeypatch.setattr(manage_continuous, "evaluators_of", lambda job_dir: {})
     earlier = node.leave_one_running()
     expect(node.manager.run_next_job(port=node.port), 3, "exit status while the lock is held")

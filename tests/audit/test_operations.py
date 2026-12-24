@@ -215,14 +215,15 @@ def test_default_evaluator_cap(tmp_path, monkeypatch):
     child = MagicMock()
     child.wait.return_value = 1
     with (
-        patch("socket.create_connection", return_value=MagicMock()),
+        patch("manage_continuous.is_port_open", return_value=True),
+        patch("manage_continuous._SERVER_CHECK_SEC", float("inf")),
         patch.object(manager, "_git_provenance", return_value=("fixture", False)),
         patch("subprocess.Popen", return_value=child),
         contextlib.redirect_stdout(io.StringIO()),
     ):
         assert manager.run_next_job() == 5
     actual = child.wait.call_args.kwargs["timeout"]
-    expect(actual, 3600, "published one-hour wall-clock cap")
+    expect(round(actual), 3600, "published one-hour wall-clock cap")
 
 
 # Audit #9: preserve a park decision on the no-listener branch.

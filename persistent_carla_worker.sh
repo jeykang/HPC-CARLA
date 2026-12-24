@@ -111,6 +111,9 @@ fi
 export RESTART_FLAG="$STATE_DIR/restart/${NODE_NAME}_gpu${GPU_ID}.restart"
 PARK_FLAG="$STATE_DIR/parked/${NODE_NAME}_gpu${GPU_ID}.parked"
 
+# A job ran normally.
+clear_fast_fails() { fast_fails=0; backoffs=0; }
+
 # ----- Main job loop -----
 while true; do
   # Re-ensure CARLA on an explicit restart request OR when this GPU is parked.
@@ -166,7 +169,7 @@ while true; do
 
   case "$rc" in
     0)  say "job completed ok"
-        fast_fails=0; backoffs=0
+        clear_fast_fails
         ;;
     2)  say "no pending jobs; sleeping and updating heartbeat"
         heartbeat idle "no jobs pending"
@@ -183,9 +186,13 @@ while true; do
         heartbeat failed "$msg"
         exit 76
         ;;
+    78) # Its map is not installed, or without its roads. Nothing is wrong here, and the next town may be there.
+        say "job failed: the simulator does not have its map, or not all of it (rc=78); continuing..."
+        clear_fast_fails
+        ;;
     124) # Wall-clock cap: the job did run, however short the cap is set.
         say "job hit the wall-clock cap (rc=124); continuing..."
-        fast_fails=0; backoffs=0
+        clear_fast_fails
         ;;
     130) say "interrupted"; exit 130 ;;
     *)  # 6: the job went back to the queue unspent and a restart of the server was
@@ -199,7 +206,7 @@ while true; do
           if (( rc == 5 || rc == 6 || job_seconds < FAST_FAIL_SEC )); then
             fast_fails=$(( fast_fails + 1 ))
           else
-            fast_fails=0; backoffs=0
+            clear_fast_fails
           fi
           if (( fast_fails >= FAST_FAIL_LIMIT )); then
             what="${fast_fails} jobs in a row failed within ${FAST_FAIL_SEC}s, drove no route or found no CARLA server"

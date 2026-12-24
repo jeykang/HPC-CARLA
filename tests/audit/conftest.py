@@ -39,7 +39,7 @@ def isolated_campaign(clean_environment, monkeypatch, tmp_path):
     # must not see one that really runs there; test_busy_server.py uses its own port.
     import manage_continuous
 
-    monkeypatch.setattr(manage_continuous, "evaluators_on_port", lambda port: {})
+    monkeypatch.setattr(manage_continuous, "evaluations_on_port", lambda port: {})
 
 
 @pytest.fixture

@@ -12,10 +12,10 @@ Commands:
 """
 
 import fcntl
-from hpc_metrics import (CAMPAIGN_ENV, append_event, campaign_of, evaluators_of_campaign, evaluators_on_port,
-                         find_gpucomp, iso_now, kill_evaluators, servers_of_campaign, setting, setting_of,
-                         visible_gpu_device)
-import os, sys, json, time, socket, signal, subprocess, argparse
+from hpc_metrics import (CAMPAIGN_ENV, append_event, campaign_of, evaluations_on_port, evaluators_of_campaign,
+                         find_gpucomp, is_port_open, iso_now, kill_evaluators,
+                         servers_of_campaign, setting, setting_of, visible_gpu_device)
+import os, sys, json, time, signal, subprocess, argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 
@@ -51,13 +51,6 @@ def _write_state(state: Dict) -> None:
     with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
     os.replace(tmp, STATE_FILE)
-
-def is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
-    try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
-            return True
-    except Exception:
-        return False
 
 def wait_for_port(host: str, port: int, deadline: float) -> bool:
     while time.time() < deadline:
@@ -436,9 +429,11 @@ def _build_run_args(gpu_id: int, rpc: int, tm: int) -> List[str]:
     gpucomp = _find_gpucomp()
     if gpucomp:
         args += ["-B", f"{gpucomp}:{gpucomp}"]
-    # Additional maps (Town06, Town07, Town10HD) are not in the base SIF image.
-    # A merged Maps directory (base towns + additional towns) lives at
-    # PROJECT_ROOT/carla_maps/ and is bind-mounted over the SIF's Maps dir.
+    # Town06, Town07 and Town10HD are not in the base SIF image. A Maps directory
+    # with all towns at PROJECT_ROOT/carla_maps/ is bind-mounted over the SIF's. That
+    # is not enough for them: a file in Maps only names the meshes of its roads, which
+    # lie in Content/Carla/Static, and CARLA loads a town without them (README,
+    # Additional towns).
     EXTRA_MAPS = PROJECT_ROOT / "carla_maps"
     if EXTRA_MAPS.is_dir():
         args += ["-B", f"{EXTRA_MAPS}:/home/carla/CarlaUE4/Content/Carla/Maps"]
@@ -529,8 +524,9 @@ def start_pool(gpus: List[int], base: int, spacing: int, tm_off: int) -> Dict[st
     return started
 
 def _evaluator_pids_on_port(rpc: int) -> List[int]:
-    """PIDs of leaderboard evaluators that were started against this RPC port."""
-    return list(evaluators_on_port(rpc))
+    """PIDs of leaderboard evaluators that were started against this RPC port, also of one
+    whose container is still starting."""
+    return list(evaluations_on_port(rpc))
 
 
 def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List[str], List[str]]:

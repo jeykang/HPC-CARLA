@@ -82,6 +82,12 @@ INTERRUPTED = process(wait=raising(KeyboardInterrupt()))
         (-9, 1, ["Completed"], 2, 900, 0, "killed"),
         (137, 1, ["Completed"], 2, 900, 0, "killed"),
         (1, 1, ["Completed"], 2, 900, 0, "evaluator"),
+        (69, 1, [], 2, 40, 0, "simulator"),
+        (69, 1, ["Completed"], 2, 900, 0, "simulator"),
+        (69, 1, ["Completed"], 2, 900, 1, "storage"),
+        (78, 1, [SIM_CRASH], 10, 20, 0, "map"),
+        (74, 1, [], 2, 900, 0, "storage"),
+        (74, 1, ["Completed"], 2, 900, 1, "storage"),
     ],
 )
 def test_failure_kind(evaluator_rc, rc, statuses, total, duration, storage, expected):
@@ -108,6 +114,15 @@ def test_launch_failure_returns_the_job_unspent(manager):
     )
     expect(history(manager), [], "attempt history after an unspent launch failure")
     expect(restart_flag(manager).exists(), False, "server restart requested for a launch failure")
+
+
+# CARLA's image has only Town01 to Town05. A job of another town was tried three times, and
+# each time a sound server was replaced.
+def test_a_missing_map_is_final_and_leaves_the_server_alone(manager):
+    expect(evaluate(manager, routes([SIM_CRASH], 10), rc=78), 78, "exit status")
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job["attempts"], job["failure_kind"]), ("failed", 1, "map"), "job without its map")
+    expect(restart_flag(manager).exists(), False, "server restart requested")
 
 
 def test_launch_failures_are_bounded(manager):

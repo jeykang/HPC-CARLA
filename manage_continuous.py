@@ -12,7 +12,6 @@ import sys
 import subprocess
 import time
 import signal
-import socket
 from typing import Optional
 import argparse
 import errno
@@ -23,7 +22,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Any
 
-from hpc_metrics import (CAMPAIGN_ENV, append_event, evaluators_of, evaluators_on_port, find_gpucomp,
+from hpc_metrics import (CAMPAIGN_ENV, append_event, evaluations_on_port, evaluators_of, find_gpucomp, is_port_open,
                          kill_evaluators, running_evaluators, setting as _setting, utc_now, visible_gpu_device)
 from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
@@ -1277,8 +1276,9 @@ class ContinuousManager:
         Returns 0 when the job was completed, 2 if no job can be taken, 3 if the
         CARLA server is to be replaced or is still used by an earlier evaluation,
         4 if the scheduler is halted, 5 if the job could not be started (no route
-        was driven), 6 if the CARLA server is unreachable, 124 if the job hit the
-        time limit, 130 if this process was interrupted, and otherwise the
+        was driven), 6 if the CARLA server is unreachable, 69 if it died during the
+        evaluation, 78 if it lacks the map or the map's roads, 124 if the job hit
+        the time limit, 130 if this process was interrupted, and otherwise the
         evaluator's exit status.
         """
         # A lock acquisition found two holders at once (see _with_lock): the
@@ -1309,7 +1309,7 @@ class ContinuousManager:
                     and (j.get('node'), j.get('gpu')) == (self.node_name, gpu)]
 
         local = str(host) in ('127.0.0.1', 'localhost', '::1')
-        evaluators = evaluators_on_port(port) if local else {}
+        evaluators = evaluations_on_port(port) if local else {}
         rows = _rows()
         if rows and not evaluators:
             self.reclaim_stale(0, gpu=gpu)
@@ -1391,6 +1391,8 @@ class ContinuousManager:
             # any of them is at work, so that one broken node does not use up all its starts.
             here = (self.node_name, self._derive_gpu_id(port))
             at_work = {(j.get('node'), j.get('gpu')) for j in running if not _is_late(j)}
+            if here in at_work:
+                return ()                          # another worker of this GPU was quicker
 
             def left_to_others(j):
                 tried = {tuple(place) for place in j.get('launch_failed_on') or ()}
@@ -1739,18 +1741,11 @@ class ContinuousManager:
 
         # --- Fast-fail if the CARLA server on this port isn't reachable ---
         # On a degraded node the evaluator otherwise blocks the full client
-        # timeout (~600s) at get_trafficmanager() before dying. A sub-second
-        # socket probe turns that 10-minute waste into an instant skip. The job
+        # timeout (~600s) at get_trafficmanager() before dying. A look at the
+        # port turns that 10-minute waste into an instant skip. The job
         # is returned to 'pending' (attempt refunded) so it retries once a
         # healthy server is back; a short backoff avoids busy-spin on a dead node.
-        def _port_open(h, p, t=1.0):
-            try:
-                with socket.create_connection((h, int(p)), timeout=t):
-                    return True
-            except Exception:
-                return False
-
-        if not _port_open(host, port):
+        if not is_port_open(host, port):
             print(f"[run] CARLA RPC {host}:{port} unreachable; skipping job {job['id']} (server down)")
             def _requeue():
                 q = self._read_queue()
@@ -1787,7 +1782,6 @@ class ContinuousManager:
         # ~0.12) a single route can burn many real hours, and a 20-route file
         # (e.g. routes_town04_long) can run for days. JOB_TIMEOUT_SEC bounds the
         # real wall-clock per job regardless of game-time progress.
-        job_timeout = job['timeout_sec']
         start_ts = time.time()
         rc = None
         proc = None
@@ -1824,22 +1818,7 @@ class ContinuousManager:
             # closes inherited descriptors and the parent worker is interrupted.
             supervisor = ['bash', '-c', '"$@"; exit $?', 'evaluate'] + cmd
             proc = subprocess.Popen(supervisor, env=env, start_new_session=True, pass_fds=(lease.fileno(),))
-            try:
-                rc = proc.wait(timeout=job_timeout)
-            except subprocess.TimeoutExpired:
-                print(f"[run] job {job['id']} exceeded JOB_TIMEOUT_SEC={job_timeout}s; terminating")
-                # `proc` is the shell around the evaluator. It ends with the first
-                # signal, the evaluator perhaps not: its group is always killed too.
-                for sig, patience in ((signal.SIGTERM, 60), (signal.SIGKILL, 30)):
-                    try:
-                        os.killpg(proc.pid, sig)
-                    except Exception:
-                        pass
-                    try:
-                        proc.wait(timeout=patience)
-                    except Exception:
-                        pass
-                rc = 124
+            rc = _wait_for_evaluator(proc, job, host, port)
         except OSError as exc:
             print(f"[run] evaluation setup failed: {exc}", file=sys.stderr)
             rc = 1
@@ -1908,10 +1887,11 @@ class ContinuousManager:
         # timeout; only a restart clears it. RESTART_SERVER_ON_SIM_FAILURE=0
         # turns this off. Failed sensor writes do not explain a dead server, so
         # what else went wrong is asked here. Neither do complete results clear
-        # one that the evaluator then could not let go of.
+        # one that the evaluator then could not let go of. A server without the map is
+        # sound, although the route is on record as a simulator crash.
         cause = _failure_kind(evaluator_rc, evaluator_rc or rc, checkpoint, run_sec, interrupted=interrupted)
-        suspect_server = (cause in _RESTART_KINDS or (rc != 0 and _simulator_crashed(checkpoint))
-                          or (complete and evaluator_rc == 124))
+        suspect_server = (cause in _RESTART_KINDS or (complete and evaluator_rc == _TIME_LIMIT)
+                          or (rc != 0 and cause != 'map' and _simulator_crashed(checkpoint)))
         if suspect_server and os.environ.get('RESTART_SERVER_ON_SIM_FAILURE', '1').strip() != '0':
             why = f"exit status {evaluator_rc} after the last route" if complete else f"{cause} failure"
             print(f"[run] job {job['id']} ended with {why}; requesting a CARLA restart on "
@@ -2005,17 +1985,61 @@ class ContinuousManager:
 #                times. A missing route or scenario file is final at once
 #   no_result    ran longer, still no route record (e.g. the client timed out on
 #                a hung server, or the evaluator was killed before the first route)
-#   simulator    a route is recorded as 'Simulation crashed', or the evaluator
-#                took its own crash exit
+#   simulator    a route is recorded as 'Simulation crashed', the evaluator took
+#                its own crash exit, or the CARLA server died under it
+#   map          the simulator does not have the route's map, or has it without its
+#                roads (terminal: no other GPU or attempt has them either)
 #   killed       the evaluator died from a signal with routes recorded
 #   timeout      JOB_TIMEOUT_SEC expired
 #   agent        the agent's code or configuration failed (terminal)
-#   storage      sensor writes failed with I/O errors, whatever else happened:
-#                the saved data is incomplete (terminal; fix the storage, then `retry`)
+#   storage      sensor writes failed with I/O errors, whatever else happened, or the
+#                results could not be written: what was saved is incomplete (terminal;
+#                fix the storage, then `retry`)
 #   incomplete / evaluator / interrupted   anything else (terminal)
 _SIM_CRASH = "Failed - Simulation crashed"
 _RETRY_KINDS = ('timeout', 'simulator', 'no_result', 'killed')
 _RESTART_KINDS = ('simulator', 'no_result')
+
+# Exit statuses with a meaning of their own. The first two stand for an evaluator that was
+# ended here, the others are those that leaderboard_evaluator.py gives.
+_TIME_LIMIT, _SERVER_GONE, _MAP_MISSING, _WRITE_FAILED = 124, 69, 78, 74
+_SERVER_CHECK_SEC = 10.0
+
+
+def _wait_for_evaluator(proc, job, host, port) -> int:
+    """Wait for the end of an evaluation, or end it: at its time limit, or when its CARLA server is gone.
+
+    A server that crashes closes its port at once. The evaluator does not notice: it waits for an
+    answer until its client timeout (600 s) is over, and the GPU idles as long. An evaluator that is
+    about to end by itself gets the time for it.
+    """
+    end, missing = time.monotonic() + job['timeout_sec'], 0
+    while True:
+        left = end - time.monotonic()
+        try:
+            return proc.wait(timeout=max(0.0, min(left, _SERVER_CHECK_SEC)))
+        except subprocess.TimeoutExpired:
+            missing = 0 if is_port_open(host, port) else missing + 1
+        if left <= _SERVER_CHECK_SEC:
+            print(f"[run] job {job['id']} exceeded JOB_TIMEOUT_SEC={job['timeout_sec']}s; terminating")
+            status = _TIME_LIMIT
+            break
+        if missing == 3:
+            print(f"[run] job {job['id']}: no CARLA server on {host}:{port} any more; ending the evaluation")
+            status = _SERVER_GONE
+            break
+    # `proc` is the shell around the evaluator. It ends with the first signal, the
+    # evaluator perhaps not: its group is always killed too.
+    for sig, patience in ((signal.SIGTERM, 60), (signal.SIGKILL, 30)):
+        try:
+            os.killpg(proc.pid, sig)
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=patience)
+        except Exception:
+            pass
+    return status
 
 
 _SETUP_FAILURES = ("Failed - Agent couldn't be set up", "Failed - Agent's sensors were invalid")
@@ -2152,14 +2176,16 @@ def _failure_kind(evaluator_rc, rc, checkpoint, duration, storage_errors=0, inte
         return None
     if interrupted:
         return 'interrupted'
-    if storage_errors:
-        # Whatever else happened, this attempt's sensor data is incomplete and
+    if storage_errors or evaluator_rc == _WRITE_FAILED:
+        # Whatever else happened, what this attempt saved is incomplete and
         # a retry would write to the same storage; leave it to the operator.
         return 'storage'
-    if evaluator_rc == 124 and not _never_drove(checkpoint):
+    if evaluator_rc == _TIME_LIMIT and not _never_drove(checkpoint):
         return 'timeout'             # a file of hundreds of routes takes that long to fail on each
+    if evaluator_rc == _MAP_MISSING:
+        return 'map'
     records = [r for r in (checkpoint.get('records') or []) if isinstance(r, dict)]
-    if _simulator_crashed(checkpoint):
+    if evaluator_rc == _SERVER_GONE or _simulator_crashed(checkpoint):
         return 'simulator'
     if _policy_error(checkpoint):
         return 'agent'

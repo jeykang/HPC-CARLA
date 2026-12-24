@@ -215,6 +215,15 @@ def test_dead_server_is_replaced_although_the_storage_failed_too(manager, monkey
     expect((manager.state_dir / "restart" / "node-A_gpu0.restart").exists(), True, "server restart requested")
 
 
+# The route was over when its last sensor data did not fit on the disk. The server is sound.
+def test_a_full_disk_does_not_replace_the_server(manager, monkeypatch):
+    monkeypatch.setenv("LAUNCH_FAIL_SEC", "0")
+    expect(evaluate(manager, checkpoint(1, 2), rc=74), 74, "exit status")
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job["attempts"], job.get("failure_kind")), ("failed", 1, "storage"), "job")
+    expect((manager.state_dir / "restart" / "node-A_gpu0.restart").exists(), False, "server restart requested")
+
+
 # A note left on the node by an attempt whose scheduler process died must not
 # be charged to the next attempt of the same job.
 def test_stale_node_local_note_is_dropped_before_a_new_attempt(manager, tmp_path):

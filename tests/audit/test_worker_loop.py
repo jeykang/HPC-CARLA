@@ -118,6 +118,13 @@ def test_a_server_in_use_and_timeouts_are_not_failures_of_the_worker(worker):
     expect((code, worker.jobs_taken, worker.pauses), (130, 9, 0), "exit, jobs and pauses")
 
 
+# All jobs of a town whose map is not installed fail within seconds. Other towns' jobs run.
+def test_a_missing_map_is_no_failure_of_the_worker(worker):
+    code = worker.run("78 78 1 78 1 78 130", FAST_FAIL_LIMIT=2)
+    expect((code, worker.jobs_taken, worker.pauses), (130, 7, 0), "exit, jobs and pauses")
+    assert "the simulator does not have its map" in worker.output
+
+
 def test_back_off_can_be_switched_off(worker):
     code = worker.run("1 1 1 1 1 1 1 1 130", FAST_FAIL_LIMIT=0)
     expect((code, worker.jobs_taken, worker.pauses), (130, 9, 0), "exit, jobs and pauses with FAST_FAIL_LIMIT=0")

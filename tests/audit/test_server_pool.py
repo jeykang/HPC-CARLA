@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -112,7 +113,7 @@ def launch(manager):
         return SimpleNamespace(wait=lambda timeout: 1)
 
     with (
-        patch("manage_continuous.socket.create_connection", return_value=MagicMock()),
+        patch("manage_continuous.is_port_open", return_value=True),
         patch.object(manager, "_git_provenance", return_value=("fixture", False)),
         patch("manage_continuous.subprocess.Popen", side_effect=popen),
     ):
@@ -876,6 +877,46 @@ def test_an_unknown_listener_is_used_only_on_request(machine):
         expect(status, 3, "`ensure` on a port in use")
         assert "a program that this campaign did not start" in out, out
         expect(machine.manage("first", "ensure", "--gpu", "0", CARLA_ADOPT_SERVERS="1")[0], 0, "`ensure` when told to")
+
+
+# About one in 800 connections that were closed as soon as they were open made CARLA 0.9.10.1
+# crash. The scheduler made one before every job, and the server manager one at each look.
+def test_a_look_at_the_port_does_not_touch_the_server(monkeypatch):
+    import hpc_metrics
+
+    with socket.socket() as carla:
+        carla.bind(("127.0.0.1", 0))
+        port = carla.getsockname()[1]
+        expect(hpc_metrics.is_port_open("127.0.0.1", port), False, "port on which nothing listens yet")
+        carla.listen(5)
+        expect([hpc_metrics.is_port_open("127.0.0.1", p) for p in (port, str(port))], [True, True], "open port")
+        carla.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            carla.accept()
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            expect(hpc_metrics.is_port_open("127.0.0.1", client.getsockname()[1]), False, "port of a client")
+    expect([hpc_metrics.is_port_open("127.0.0.1", p) for p in (port, None, "")], [False] * 3, "closed port, none")
+
+
+# A kernel that does not say, or a server on another machine.
+def test_where_only_a_connection_can_tell_it_is_not_closed_at_once(monkeypatch):
+    import hpc_metrics
+
+    def closed_after(server):
+        begin = time.monotonic()
+        with server.accept()[0] as connection:
+            connection.recv(1)
+        return time.monotonic() - begin
+
+    monkeypatch.setattr(hpc_metrics, "_listening_ports", lambda: None)
+    with socket.socket() as carla, ThreadPoolExecutor() as pool:
+        carla.bind(("127.0.0.1", 0))
+        carla.listen(5)
+        port = carla.getsockname()[1]
+        duration = pool.submit(closed_after, carla)
+        expect(hpc_metrics.is_port_open("127.0.0.1", port), True, "open port")
+        assert duration.result(10) >= 0.05
+    expect(hpc_metrics.is_port_open("127.0.0.1", port), False, "closed port")
 
 
 # ------------------------------------------------------------ GPU metrics

@@ -369,7 +369,7 @@ def test_job_reserved_again_but_not_started_keeps_its_output_from_before_attempt
     manager = ContinuousManager(queue_file.parent)
     expect(manager.retry_failed(), 3, "failed jobs of that time set to run again")
     reserved = set()
-    with patch("manage_continuous.socket.create_connection", side_effect=OSError("refused")), \
+    with patch("manage_continuous.is_port_open", return_value=False), \
             patch.object(manager, "_git_provenance", return_value=("fixture", False)):
         for _ in range(4):                    # each run takes one job, finds no server and hands it back
             expect(manager.run_next_job(), 6, "exit status of a run that found the CARLA server down")

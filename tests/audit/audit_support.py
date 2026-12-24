@@ -90,7 +90,8 @@ def evaluate(manager, result, rc=0, *, after_save=None, process=None, environmen
         return process or SimpleNamespace(wait=lambda timeout: rc)
 
     with (
-        patch("manage_continuous.socket.create_connection", return_value=MagicMock()),
+        patch("manage_continuous.is_port_open", return_value=True),
+        patch("manage_continuous._SERVER_CHECK_SEC", float("inf")),         # a stand-in does not wait
         patch.object(manager, "_git_provenance", return_value=("fixture", False)),
         patch("manage_continuous.subprocess.Popen", side_effect=launch),
     ):
