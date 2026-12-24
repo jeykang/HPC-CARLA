@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from audit_support import ROOT, ROUTE, checkpoint, expect, read_jobs, spawn, wait_until, write_jobs
@@ -159,6 +160,45 @@ def test_an_earlier_evaluation_keeps_its_own_time_limit(node, monkeypatch, first
     wait_until(lambda: not node.manager._attempt_is_live(earlier))
 
 
+# Only a worker of the same GPU looked for it. After `stop`, the next run can have fewer
+# GPUs, or its worker there can have given up; `reclaim` left the evaluation alone, because
+# it still held its job's lock.
+def test_reclaim_ends_an_evaluation_beyond_its_time_limit(node, monkeypatch, capsys):
+    monkeypatch.setenv("JOB_TIMEOUT_SEC", "3600")
+    earlier = node.leave_one_running()
+    node.started(earlier, 3700)
+    expect(node.manager.reclaim_stale(0), (0, 0), "jobs reclaimed at the time limit")
+    expect(node.manager._attempt_is_live(earlier), True, "evaluation at the time limit")
+    node.started(earlier, 3800)
+    with patch.object(node.manager, "node_name", "node-B"):
+        expect(node.manager.reclaim_stale(0), (0, 0), "jobs reclaimed by another node")
+    expect(node.manager.reclaim_stale(0), (0, 1), "jobs reclaimed as completed and as pending")
+    assert f"Job {earlier['id']} has run beyond its time limit" in capsys.readouterr().err
+    expect([job["status"] for job in node.jobs().values()], ["pending"] * 2, "jobs")
+
+
+# It ended by itself and was started again in the same moment: under the same directory,
+# but with a time limit of its own.
+def test_reclaim_does_not_end_the_next_attempt(node, monkeypatch):
+    import manage_continuous
+
+    earlier = node.leave_one_running()
+    node.started(earlier, 3800)
+    look = manage_continuous.running_evaluators
+
+    def restarted_meanwhile():
+        jobs = read_jobs(node.manager.queue_file)
+        for job in jobs:
+            if job["id"] == earlier["id"]:
+                job.update(attempt_id="the next one", start_time=datetime.utcnow().isoformat() + "Z")
+        write_jobs(node.manager.queue_file, jobs)
+        return look()
+
+    monkeypatch.setattr(manage_continuous, "running_evaluators", restarted_meanwhile)
+    node.manager.reclaim_stale(0)
+    expect(node.manager._attempt_is_live(earlier), True, "evaluation of the next attempt")
+
+
 # At the time limit the shell around the evaluator ended with the first signal, and
 # that was taken for the end of both. An evaluator that was still there kept the
 # simulator, with its job back in the queue and nobody left to end it.
@@ -198,6 +238,7 @@ def test_a_held_job_lock_is_enough_until_the_time_limit(node, monkeypatch):
     import manage_continuous
 
     monkeypatch.setattr(manage_continuous, "evaluators_on_port", lambda port: {})
+    monkeypatch.setattr(manage_continuous, "running_evaluators", dict)
     earlier = node.leave_one_running()
     expect(node.manager.run_next_job(port=node.port), 3, "exit status while the lock is held")
     expect(len(node.drives()), 1, "evaluations started on the server")

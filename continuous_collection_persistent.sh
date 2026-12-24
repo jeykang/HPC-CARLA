@@ -244,9 +244,17 @@ some_worker_is_able() {
   done
   return 1
 }
+# Whether an evaluation drives on a CARLA server of this node, with or without its worker.
+an_evaluation_runs_here() {
+  local gpu ports=""
+  for gpu in $(seq 0 $((GPUS_PER_NODE - 1))); do ports+="|$((BASE_RPC_PORT + gpu * PORT_SPACING))"; done
+  pgrep -f "leaderboard_evaluator.*--port[ =](${ports#|})($|[^0-9])" >/dev/null
+}
 PARK_GIVE_UP_SEC=${PARK_GIVE_UP_SEC:-2700}       # 0: never
 reported_no_worker=0
 unreadable=0
+failed_reclaims=0
+seen=""
 
 # Supervisor: exit once the global queue is empty AND nothing is running.
 while true; do
@@ -257,42 +265,66 @@ while true; do
     exit 1
   fi
   # (`read` also answers a stop request at once, see `attended`.)
-  IFS=, read -r pending running running_here parked < <(
-    python3 - "$STATE_DIR" "$NODE_NAME" "$GPUS_PER_NODE" "$PARK_GIVE_UP_SEC" 9>&- <<'PY'
-import json, os, sys, time
+  IFS=, read -r pending running running_here late_here parked stuck seen < <(
+    python3 - "$STATE_DIR" "$NODE_NAME" "$GPUS_PER_NODE" "$PARK_GIVE_UP_SEC" "$seen" 9>&- <<'PY'
+import calendar, json, os, sys, time
 state, node, gpus = sys.argv[1], sys.argv[2], int(sys.argv[3])
 try:
   patience=float(sys.argv[4])
 except ValueError:
   patience=2700.0
+def late(j):     # its worker would have ended it by now, see _is_late in manage_continuous.py
+  try:
+    age=time.time()-calendar.timegm(time.strptime(j['start_time'][:19],'%Y-%m-%dT%H:%M:%S'))
+    return age > float(j.get('timeout_sec') or os.environ.get('JOB_TIMEOUT_SEC') or 3600)+120
+  except Exception:
+    return True
+version, driving = '', False
 try:
-  q=json.load(open(os.path.join(state,'job_queue.json')))
+  with open(os.path.join(state,'job_queue.json')) as f:
+    version=f"{os.fstat(f.fileno()).st_ino}/{os.fstat(f.fileno()).st_mtime_ns}"
+    q=json.load(f)
   pending=sum(1 for j in q['jobs'] if j['status']=='pending')
   active=[j for j in q['jobs'] if j['status'] in ('running','assigned')]
-  here=sum(1 for j in active if str(j.get('node')) == node)
-  jobs=f"{pending},{len(active)},{here}"
+  here=[j for j in active if str(j.get('node')) == node]
+  driving=any(not late(j) for j in active)
+  jobs=f"{pending},{len(active)},{len(here)},{sum(map(late, here))}"
 except Exception:
-  jobs="NA,NA,NA"
-parked=[]
+  jobs="NA,NA,NA,NA"
+parked, retrying = [], False     # GPUs that have had no server for so long, and any that has none yet
 for gpu in range(gpus if patience > 0 else 0):
   try:
     record=json.load(open(os.path.join(state,'parked',f"{node}_gpu{gpu}.parked")))
     if time.time() - record['since'] >= patience: parked.append(str(gpu))
+    else: retrying=True
   except Exception:
     pass
-print(f"{jobs},{' '.join(parked)}")
+# Since when no job has been driven and the queue has not changed: for too long?
+before, _, since = sys.argv[5].partition('@')
+if driving or not since or version != before: since=time.monotonic()
+stuck=int(0 < patience <= time.monotonic()-float(since) and not retrying)
+print(f"{jobs},{' '.join(parked)},{stuck},{version}@{since}")
 PY
-  ) || { pending=NA running=NA running_here=NA parked=""; }
+  ) || { pending=NA running=NA running_here=NA late_here=NA parked="" stuck=0 seen=""; }
   say "pending=${pending} running=${running}"
   if [[ "$pending" == "0" && "$running" == "0" ]]; then
     say "queue drained; stopping workers."
     break
   fi
-  # A worker can disappear after startup while its evaluator still owns the
-  # job. Once the rest of the queue drains, revisit those leases until all finish.
-  # Every node does so: the one that would have done it for all may be gone.
-  if [[ "$pending" == "0" && "$running" =~ ^[1-9][0-9]*$ ]]; then
-    attended python3 "$PROJECT_ROOT/manage_continuous.py" reclaim --stale-hours 0 || true
+  able=1
+  some_worker_is_able "$parked" || able=0
+
+  # A worker can disappear while its evaluator still owns the job (the job's lock
+  # protects it), or together with it. Reclaim returns the dead ones to the queue,
+  # and ends an evaluation on this node that is beyond its time limit. While jobs are
+  # pending, a worker that finds none to start does that; otherwise every node does,
+  # because the one that would have done it for all may be gone.
+  if [[ "$pending" == "0" || "$late_here" =~ ^[1-9] || ( "$able" == 0 && "$running_here" =~ ^[1-9] ) ]]; then
+    if attended python3 "$PROJECT_ROOT/manage_continuous.py" reclaim --stale-hours 0 --quiet; then
+      failed_reclaims=0
+    else
+      failed_reclaims=$(( failed_reclaims + 1 ))
+    fi
   fi
 
   # A worker stops itself after repeated fast failures (see the back-off in
@@ -302,26 +334,28 @@ PY
   # idle until its time limit. Record that this node gave up, and end once every
   # node of the allocation has (the nodes leave together, so one node's early exit
   # cannot take a healthy step down). A queue that stays unreadable is no reason to
-  # wait either.
+  # wait either, nor are rows that nothing drives and that cannot be reclaimed.
+  giving_up=0
   if [[ "$pending" == "NA" ]]; then unreadable=$(( unreadable + 1 )); else unreadable=0; fi
-  if ! some_worker_is_able "$parked"; then
+  if (( ! able )); then
     if (( ! reported_no_worker )); then
       say "no worker on $NODE_NAME can take a job${parked:+ (no CARLA server on gpu $parked for ${PARK_GIVE_UP_SEC}s)}"
       reported_no_worker=1
     fi
-    if [[ "$running_here" =~ ^[1-9][0-9]*$ ]]; then
-      # Rows still marked running here belong either to an evaluator that
-      # outlived its worker (its lease protects it) or to one that died with
-      # it; reclaim returns the dead ones to the queue.
-      attended python3 "$PROJECT_ROOT/manage_continuous.py" reclaim --stale-hours 0 || true
-    elif [[ "$running_here" == "0" && "$pending" =~ ^[1-9][0-9]*$ ]] || (( unreadable >= 5 )); then
-      : > "$GAVE_UP_MARKER" || true
+    if [[ "$running_here" == "0" && "$pending" =~ ^[1-9][0-9]*$ ]] || (( unreadable >= 5 )) ||
+       { (( failed_reclaims >= 5 )) && ! an_evaluation_runs_here; }; then
+      giving_up=1
     fi
+  elif (( reported_no_worker )); then
+    say "a worker on $NODE_NAME can take jobs again"
+    reported_no_worker=0
+  fi
+  # The workers can also wait for something that never comes: an evaluator that nothing
+  # can end (it hangs in the kernel) keeps its job, and perhaps its CARLA server.
+  if [[ "$stuck" == 1 ]]; then giving_up=1; fi
+  if (( giving_up )); then
+    : > "$GAVE_UP_MARKER" || true
   else
-    if (( reported_no_worker )); then
-      say "a worker on $NODE_NAME can take jobs again"
-      reported_no_worker=0
-    fi
     rm -f "$GAVE_UP_MARKER"        # also one from a second start on this node, which found it taken
   fi
   gave_up=0
@@ -329,8 +363,12 @@ PY
     if [[ -f "$marker" ]]; then gave_up=$(( gave_up + 1 )); fi
   done
   if (( gave_up >= ALLOCATION_NODES )); then
-    say "every worker of this allocation stopped after repeated fast failures, or has no CARLA server;" \
-        "${pending} job(s) are still pending. Ending the run; see the worker logs in $LOG_DIR."
+    why="every worker of this allocation stopped after repeated fast failures, or has no CARLA server"
+    if [[ "$stuck" == 1 ]]; then
+      why="no job has started or ended for ${PARK_GIVE_UP_SEC}s, and none within its time limit is running"
+    fi
+    say "$why; ${pending} job(s) are still pending and ${running} marked running." \
+        "Ending the run; see the worker logs in $LOG_DIR."
     exit 1
   fi
 

@@ -1,9 +1,11 @@
 """What the scheduler does with an attempt that did not complete: which failures
 spend an attempt, which are retried, and when the CARLA server is replaced."""
 
+import fcntl
 import json
 import os
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -167,22 +169,89 @@ def test_untried_jobs_go_before_one_that_failed_to_launch(tmp_path):
     ([["node-A", 0], ["node-B", 0]], ("node-B", 0), True),
 ], ids=["another-node", "its-other-gpu", "another-gpu", "not-tried-on-this-gpu", "nobody-else", "tried-there-too"])
 def test_a_job_that_did_not_start_here_is_left_to_the_others(tmp_path, monkeypatch, failed_on, at_work, taken):
+    manager, (waiting, other) = two_jobs(tmp_path, monkeypatch)
+    waiting.update(launch_failures=len(failed_on), launch_failed_on=failed_on)
+    other.update(status="completed")
+    if at_work:
+        other.update(running_on(*at_work))
+    write_jobs(manager.queue_file, [waiting, other])
+    with held(manager, other):
+        expect(evaluate(manager, checkpoint(1, 1)), 0 if taken else 2, "exit status of the worker on node-A")
+    (job,) = [job for job in read_jobs(manager.queue_file) if job["id"] == waiting["id"]]
+    expect(job["status"], "completed" if taken else "pending", "the job")
+
+
+def two_jobs(tmp_path, monkeypatch):
     from manage_continuous import ContinuousManager
 
     monkeypatch.setenv("GPU_ID", "0")
     manager = ContinuousManager(tmp_path / "state")
     manager.node_name = "node-A"
     assert manager.reset_queue(["tcp"], [0, 1], [ROUTE]) == 2
-    waiting, other = read_jobs(manager.queue_file)
-    waiting.update(launch_failures=len(failed_on), launch_failed_on=failed_on)
-    other.update(status="completed")
-    if at_work:
-        other.update(status="running", node=at_work[0], gpu=at_work[1], attempt_id="another", attempts=1,
-                     start_time=datetime.utcnow().isoformat() + "Z")
+    return manager, read_jobs(manager.queue_file)
+
+
+def running_on(node, gpu, since=0):
+    start = datetime.utcnow() - timedelta(seconds=since)
+    return dict(status="running", node=node, gpu=gpu, attempt_id="another", attempts=1, timeout_sec=600,
+                start_time=start.isoformat() + "Z")
+
+
+@contextmanager
+def held(manager, job):
+    """The job's lock, as its worker and its evaluator hold it."""
+    with manager._attempt_lock(job["id"]) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+# The worker that a job was left to had died with its evaluation. Its row said "running" until the
+# queue was empty, which it never was: the job waited for it, and the allocation for the job.
+@pytest.mark.parametrize("node, gpu", [("node-B", 0), ("node-A", 1)])
+def test_a_job_is_not_left_to_a_worker_that_is_gone(tmp_path, monkeypatch, node, gpu):
+    manager, (waiting, other) = two_jobs(tmp_path, monkeypatch)
+    waiting.update(launch_failures=1, launch_failed_on=[["node-A", 0]])
+    other.update(running_on(node, gpu))
     write_jobs(manager.queue_file, [waiting, other])
-    expect(evaluate(manager, checkpoint(1, 1)), 0 if taken else 2, "exit status of the worker on node-A")
-    (job,) = [job for job in read_jobs(manager.queue_file) if job["id"] == waiting["id"]]
-    expect(job["status"], "completed" if taken else "pending", "the job")
+    for _ in range(2):
+        expect(evaluate(manager, checkpoint(1, 1)), 0, "exit status of the worker on node-A")
+    expect([job["status"] for job in read_jobs(manager.queue_file)], ["completed"] * 2, "both jobs")
+
+
+# An evaluator that nothing can end keeps its job's lock beyond the time limit.
+def test_a_job_is_not_left_to_an_evaluation_that_is_beyond_its_time_limit(tmp_path, monkeypatch):
+    manager, (waiting, other) = two_jobs(tmp_path, monkeypatch)
+    waiting.update(launch_failures=1, launch_failed_on=[["node-A", 0]])
+    other.update(running_on("node-B", 0, since=800))
+    write_jobs(manager.queue_file, [waiting, other])
+    with held(manager, other):
+        expect(evaluate(manager, checkpoint(1, 1)), 0, "exit status of the worker on node-A")
+        expect([job["status"] for job in read_jobs(manager.queue_file)], ["completed", "running"], "both jobs")
+
+
+# `add` can put the same work in the queue twice. The second row waits for the first, whose
+# output it would replace, also if the worker of the first is gone.
+def test_the_same_work_twice_does_not_wait_for_a_worker_that_is_gone(tmp_path, monkeypatch):
+    manager, (first, second) = two_jobs(tmp_path, monkeypatch)
+    second.update(weather=first["weather"])
+    first.update(running_on("node-B", 0))
+    write_jobs(manager.queue_file, [first, second])
+    with held(manager, first):
+        expect(evaluate(manager, checkpoint(1, 1)), 2, "exit status while the first one is driven")
+    for _ in range(2):
+        expect(evaluate(manager, checkpoint(1, 1)), 0, "exit status once its worker is gone")
+    expect([job["status"] for job in read_jobs(manager.queue_file)], ["completed"] * 2, "both jobs")
+
+
+# Here nothing can be settled. The worker says so and tries again, as for an empty queue.
+def test_a_history_that_cannot_be_read_does_not_end_the_worker(tmp_path, monkeypatch, capsys):
+    manager, (waiting, other) = two_jobs(tmp_path, monkeypatch)
+    waiting.update(launch_failures=1, launch_failed_on=[["node-A", 0]])
+    other.update(running_on("node-B", 0))
+    write_jobs(manager.queue_file, [waiting, other])
+    manager.completed_file.write_text("{")
+    expect(evaluate(manager, checkpoint(1, 1)), 2, "exit status of the worker on node-A")
+    assert "could not take back the jobs" in capsys.readouterr().err
 
 
 def test_a_failed_start_is_remembered_with_its_place_until_the_job_starts(manager, monkeypatch):

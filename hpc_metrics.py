@@ -110,15 +110,13 @@ def visible_gpu_device(ordinal, env=None):
     return str(ordinal)
 
 
-def evaluators_on_port(rpc):
-    """{pid: argv} of the leaderboard evaluators on this node that use this RPC port.
+def running_evaluators():
+    """{pid: argv} of the leaderboard evaluators on this node.
 
-    Matched on argv: a token naming leaderboard_evaluator plus `--port <rpc>`
-    as separate tokens (or `--port=<rpc>`). The shell wrappers around the
-    evaluator carry the whole command as ONE token, so only the evaluator
-    process itself matches.
+    Every process whose arguments name leaderboard_evaluator. The shell wrappers
+    around an evaluator are among them, but carry its whole command as ONE token,
+    so only the evaluator itself has its options as arguments of their own.
     """
-    want = str(rpc)
     found = {}
     try:
         names = os.listdir("/proc")
@@ -132,13 +130,16 @@ def evaluators_on_port(rpc):
                 argv = [os.fsdecode(arg) for arg in f.read().split(b"\0")]
         except OSError:
             continue
-        if not any("leaderboard_evaluator" in arg for arg in argv):
-            continue
-        for i, arg in enumerate(argv):
-            if arg == "--port=" + want or (arg == "--port" and argv[i + 1:i + 2] == [want]):
-                found[int(name)] = argv
-                break
+        if any("leaderboard_evaluator" in arg for arg in argv):
+            found[int(name)] = argv
     return found
+
+
+def evaluators_on_port(rpc):
+    """Those of them that use this RPC port: `--port <rpc>`, or `--port=<rpc>`."""
+    want = str(rpc)
+    return {pid: argv for pid, argv in running_evaluators().items()
+            if "--port=" + want in argv or ("--port", want) in zip(argv, argv[1:])}
 
 
 def kill_evaluators(pids):

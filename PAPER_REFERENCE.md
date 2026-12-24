@@ -207,7 +207,7 @@ self-test.
 | `collection_state/metrics/` | Node-level GPU/system utilisation time-series |
 | `collection_state/restart/<node>_gpu<N>.restart` | Request to replace that GPU's CARLA server; the text is the reason (operator, watchdog, or the job that failed) |
 | `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits, except after a SIGTERM, which SLURM also sends to a job that it will start again; `stop` cancels each job listed |
-| `collection_state/gave_up/<allocation>.<node>` | No worker of the node can take a job although jobs are pending: all have stopped, or their GPUs have had no CARLA server for `PARK_GIVE_UP_SEC`. Also written when the node's coordinator ends with an error (§9, "Failure handling") |
+| `collection_state/gave_up/<allocation>.<node>` | No worker of the node can take a job although jobs are pending: all have stopped, or their GPUs have had no CARLA server for `PARK_GIVE_UP_SEC`. Or nothing in the campaign has moved for that long. Also written when the node's coordinator ends with an error (§9, "Failure handling") |
 | `collection_state/parked/<node>_gpu<N>.parked` | That GPU has no usable CARLA server: why, and since when |
 | `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling |
 | `collection_state/coordinator_<node>.ending` | That node's coordinator is shutting down (its PID); `start --local` waits for it instead of refusing. The next coordinator removes it |
@@ -1712,7 +1712,9 @@ pending, the coordinator ends the run instead of idling to the time limit.
 counts as gone until a server starts. Without this, an allocation on which no server could start, for
 example because of a broken image, idled to its limit, since a parked GPU is tried again without end. A node
 whose coordinator ends with an error, and a queue file that stays unreadable, do not keep the others waiting
-either.
+either. The same time limits a run in which nothing moves although workers are left: no job has started or
+ended, and none within its own time limit is running. An evaluator in uninterruptible sleep, for example,
+cannot be ended; it keeps the lock of its job, and every worker passes that job over.
 
 **Servers of other campaigns (2026-12-24).** Every server carries the state directory of its campaign in its
 environment (`HPC_CARLA_CAMPAIGN`). A campaign neither uses nor ends a server of another one, nor a program

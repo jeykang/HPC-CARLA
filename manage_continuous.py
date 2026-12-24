@@ -23,7 +23,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Any
 
-from hpc_metrics import (append_event, evaluators_on_port, find_gpucomp, kill_evaluators,
+from hpc_metrics import (append_event, evaluators_on_port, find_gpucomp, kill_evaluators, running_evaluators,
                          setting as _setting, visible_gpu_device)
 from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
@@ -730,7 +730,36 @@ class ContinuousManager:
             path = '%s_rep%02d' % (path, int(job['repeat']))
         return path
 
-    def reclaim_stale(self, stale_hours: float = 6.0, gpu: Optional[int] = None):
+    def _end_late_evaluations(self) -> None:
+        """End the evaluations on this node that have run beyond their time limit.
+
+        The worker that started an evaluation does so. But an evaluation can outlive
+        its worker (a plain `stop` lets the running ones finish, and a worker can die
+        on its own), and one that hangs would then keep its job, and its GPU, for ever.
+        """
+        def _late():
+            return {(j['id'], j.get('attempt_id')): j for j in self._read_queue()['jobs']
+                    if j.get('status') == 'running' and j.get('node') == self.node_name and _is_late(j)}
+
+        late = _late()
+        if not late:
+            return
+        evaluators = running_evaluators()
+        still_late = _late()       # if so, none of the evaluators belongs to a newer attempt
+        ended = []
+        for attempt, j in late.items():
+            checkpoint = os.path.join(self._output_dir(j), 'results.json')
+            pids = sorted(pid for pid, argv in evaluators.items() if checkpoint in argv)
+            if pids and attempt in still_late:
+                print(f"Job {j['id']} has run beyond its time limit (since {j.get('start_time')}) and its worker "
+                      f"is gone; ending evaluator pid(s) {pids}", file=sys.stderr)
+                kill_evaluators(pids)
+                ended += pids
+        patience = time.monotonic() + 5
+        while time.monotonic() < patience and running_evaluators().keys() & set(ended):
+            time.sleep(0.05)
+
+    def reclaim_stale(self, stale_hours: float = 6.0, gpu: Optional[int] = None, quiet: bool = False):
         """Recover jobs stuck in 'running' state whose workers are no longer alive.
 
         A job is considered stale once it has been 'running' for longer than
@@ -747,8 +776,14 @@ class ContinuousManager:
         writes it at the end of every route (and only when data collection is
         on), so it exists as soon as a single route has finished.
 
-        With `gpu`, only jobs of that GPU on this node are considered.
+        With `gpu`, only jobs of that GPU on this node are considered. With `quiet`,
+        nothing is said when there was nothing to recover.
+
+        An evaluation on this node that has outlived its worker and its time limit is
+        ended first.
         """
+        self._end_late_evaluations()
+
         def _reclaim():
             q = self._read_queue()
 
@@ -826,8 +861,9 @@ class ContinuousManager:
 
             reclaimed_complete = sum(j["status"] == "completed" for j in terminal)
             reclaimed_failed = sum(j["status"] == "failed" for j in changed)
-            print(f"Reclaimed {reclaimed_complete} completed + {reclaimed_pending} pending"
-                  + (f" + {reclaimed_failed} failed" if reclaimed_failed else "") + " (was stale-running)")
+            if changed or not quiet:
+                print(f"Reclaimed {reclaimed_complete} completed + {reclaimed_pending} pending"
+                      + (f" + {reclaimed_failed} failed" if reclaimed_failed else "") + " (was stale-running)")
             return reclaimed_complete, reclaimed_pending
 
         return self._with_lock(_reclaim)
@@ -1229,20 +1265,13 @@ class ContinuousManager:
         idle one, but a second evaluator would load its own map into the running
         simulation and tick it too, which spoils both drives.
 
-        Nobody enforces JOB_TIMEOUT_SEC on such an evaluation any more, so that
-        happens here. Once it has ended its job is settled.
+        Once it has ended its job is settled.
         """
         gpu = self._derive_gpu_id(port)
 
         def _rows():
             return [j for j in self._read_queue()['jobs'] if j.get('status') == 'running'
                     and (j.get('node'), j.get('gpu')) == (self.node_name, gpu)]
-
-        def _late(j):
-            # The worker that started it would have ended it within 90 s of the limit,
-            # which that run may have set differently.
-            age = _seconds_since(j.get('start_time'))
-            return age is None or age > j.get('timeout_sec', _job_timeout()) + 120
 
         local = str(host) in ('127.0.0.1', 'localhost', '::1')
         evaluators = evaluators_on_port(port) if local else {}
@@ -1251,20 +1280,14 @@ class ContinuousManager:
             self.reclaim_stale(0, gpu=gpu)
             # What is left holds its job's lock. That is reason enough to wait, but
             # not for ever: a lock can outlive its evaluation (a failed node).
-            rows = [j for j in _rows() if not _late(j)]
+            rows = [j for j in _rows() if not _is_late(j)]
         if not rows and not evaluators:
             return False
 
         jobs = ', '.join(f"job {j['id']}" for j in rows) or 'none of this queue\'s jobs'
         print(f"[run] an earlier evaluation still drives on the CARLA server at port {port} ({jobs}, "
               f"evaluator pid(s) {sorted(evaluators) or 'not visible'}); no job is started on it until it ends")
-        for j in filter(_late, rows):
-            checkpoint = os.path.join(self._output_dir(j), 'results.json')
-            late = [pid for pid, argv in evaluators.items() if checkpoint in argv]
-            if late:
-                print(f"[run] job {j['id']} has run beyond its time limit (since {j.get('start_time')}) and "
-                      f"its worker is gone; ending evaluator pid(s) {sorted(late)}", file=sys.stderr)
-                kill_evaluators(late)
+        self._end_late_evaluations()
         self._write_health(gpu_id=gpu, status="busy",
                            message=f"waiting for an earlier evaluation on port {port} to end ({jobs})",
                            rpc_port=int(port), tm_port=int(tm_port),
@@ -1329,7 +1352,8 @@ class ContinuousManager:
 
             # A job that did not start here may start elsewhere. It is left to the others while
             # any of them is at work, so that one broken node does not use up all its starts.
-            here, at_work = (self.node_name, self._derive_gpu_id(port)), {(j.get('node'), j.get('gpu')) for j in running}
+            here = (self.node_name, self._derive_gpu_id(port))
+            at_work = {(j.get('node'), j.get('gpu')) for j in running if not _is_late(j)}
 
             def left_to_others(j):
                 tried = {tuple(place) for place in j.get('launch_failed_on') or ()}
@@ -1337,10 +1361,10 @@ class ContinuousManager:
                 return (here[0] in tried_nodes and any(node not in tried_nodes for node, _ in at_work)
                         or here in tried and bool(at_work - tried))
 
-            pending = [j for j in q['jobs'] if j.get('status') == 'pending' and output_key(j) not in occupied
-                       and not left_to_others(j)]
+            waiting = [j for j in q['jobs'] if j.get('status') == 'pending']
+            pending = [j for j in waiting if output_key(j) not in occupied and not left_to_others(j)]
             if not pending:
-                return None
+                return () if waiting else None      # (): all of them wait for rows that are marked running
 
             # ── Illumination-stratified coverage ─────────────────────────────
             # Hardest-first alone marches down the _WEATHER_DIFF ranking and never
@@ -1428,10 +1452,22 @@ class ContinuousManager:
             self._job_event("start", job)
             return job, lease
 
-        reservation = self._with_lock(_reserve_next)
-        while isinstance(reservation, set):
-            recovered_scores.update(self._route_scores(reservation))
+        def _reserve():
             reservation = self._with_lock(_reserve_next)
+            while isinstance(reservation, set):
+                recovered_scores.update(self._route_scores(reservation))
+                reservation = self._with_lock(_reserve_next)
+            return reservation
+
+        reservation = _reserve()
+        if reservation == ():
+            # The process of such a row can be gone. While jobs are pending, nobody else
+            # looks for that, and all of them would wait for it.
+            try:
+                self.reclaim_stale(0, quiet=True)
+            except (OSError, ValueError) as exc:
+                print(f"[run] could not take back the jobs of workers that are gone: {exc}", file=sys.stderr)
+            reservation = _reserve()
         if not reservation:
             print("No pending job is available on this worker.")
             return 2
@@ -1963,6 +1999,16 @@ def _seconds_since(stamp) -> Optional[float]:
         return None
 
 
+def _is_late(job) -> bool:
+    """Whether the worker of a running job would have ended it by now.
+
+    It does so within 90 s of the time limit, which the run that started the job may
+    have set in another way than this one.
+    """
+    age = _seconds_since(job.get('start_time'))
+    return age is None or age > job.get('timeout_sec', _job_timeout()) + 120
+
+
 def _could_not_drive(job) -> bool:
     """The job's last attempt failed at launch or in the agent, and drove no route."""
     not_driven = _SETUP_FAILURES + ("Failed - Agent crashed",)
@@ -2449,6 +2495,7 @@ def main():
     reclaim_parser = subparsers.add_parser('reclaim', help='Recover jobs stuck in running state after worker crash')
     reclaim_parser.add_argument('--stale-hours', type=float, default=6.0,
                                 help='Hours in the running state before a job is considered stale (default: 6)')
+    reclaim_parser.add_argument('--quiet', action='store_true', help='Say nothing if there was nothing to recover')
     
     # No default here: ContinuousManager resolves $STATE_DIR, then
     # $PROJECT_ROOT/collection_state, which is what the worker, watchdog and
@@ -2508,7 +2555,7 @@ def main():
     elif args.command == 'prune':
         manager.prune_redundant(dry_run=getattr(args, 'dry_run', False))
     elif args.command == 'reclaim':
-        manager.reclaim_stale(stale_hours=args.stale_hours)
+        manager.reclaim_stale(stale_hours=args.stale_hours, quiet=args.quiet)
     elif args.command == 'run':
         extra = args.extra if hasattr(args, 'extra') else []
         if extra and extra[0] == '--':  # argparse quirk when using REMAINDER

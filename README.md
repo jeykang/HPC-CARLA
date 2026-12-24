@@ -133,7 +133,10 @@ health table shows such a worker as `degraded` while it pauses and `failed` once
 A GPU whose CARLA server does not start is `parked`, and its worker tries again every
 `PARK_RETRY_SEC` (300 s). After `PARK_GIVE_UP_SEC` (2,700 s) without a server it counts as a GPU
 without a worker until a server does start. When no GPU of an allocation has a worker left and jobs
-are still pending, the coordinators end the run with the queue intact.
+are still pending, the coordinators end the run with the queue intact. They also end it when nothing
+has moved for `PARK_GIVE_UP_SEC`: no job has started or ended, and none within its time limit is
+running. That happens when an evaluator hangs in the kernel, where nothing can end it, and keeps its
+job. Set it higher than `FAST_FAIL_BACKOFF_MAX_SEC`, or to 0 to wait for ever.
 
 An agent that cannot drive (its weights are missing, or it crashes in its first tick) fails as
 quickly, on every worker. After such a job the agent's next one waits `AGENT_REST_SEC` (600 s)
@@ -632,10 +635,11 @@ agents. **None of them has run on a cluster yet.**
   network in the first tick; on a broken GPU their jobs used to fail for good. A job that did not start on
   one GPU is left to the others while any of them is at work: near the end of a queue, a broken node could
   use up all three starts of a job. An allocation in which no GPU gets a CARLA server ends after
-  `PARK_GIVE_UP_SEC` instead of idling until its time limit.
+  `PARK_GIVE_UP_SEC` instead of idling until its time limit, and so does one in which nothing moves any more.
 - **Finished results stay finished.** An evaluator that died or hung after its last route, while it let go
   of the simulator, turned a complete job into a failed one. And while the evaluator of an earlier attempt
-  still held the lock of its job, no worker was given any job; that job is now passed over.
+  still held the lock of its job, no worker was given any job; that job is now passed over. An evaluation that
+  outlived its worker is ended at its time limit also if the next run has no worker on its GPU.
 - **Several campaigns on one computer.** Two campaigns with the same ports used and ended each other's
   CARLA servers. Every server now carries the state directory of its campaign. If a port belongs to
   another program, the GPU is parked and the message says to set `BASE_RPC_PORT`, which generated SLURM

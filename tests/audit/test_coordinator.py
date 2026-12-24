@@ -7,10 +7,11 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 import pytest
-from audit_support import ROOT, expect
+from audit_support import ROOT, expect, spawn
 
 NODE = "node-A"
 
@@ -40,6 +41,7 @@ time.sleep(120)
 
 HEALTHY = 'touch "$PROJECT_ROOT/worker_started"\nexec sleep 120\n'
 GIVES_UP = "exit 75\n"   # what the worker does after repeated fast failures
+RECLAIM = ["reclaim", "--stale-hours", "0", "--quiet"]
 
 
 def wait_for(condition, what, timeout=15):
@@ -71,8 +73,11 @@ class Coordinator:
         self.state.mkdir()
         self.queue(pending=1)
 
-    def queue(self, pending=0, running_here=0):
-        jobs = [{"status": "pending"}] * pending + [{"status": "running", "node": NODE}] * running_here
+    def queue(self, pending=0, running_here=0, since=0, node=NODE):
+        """`since`: for how many seconds the running ones have been running, with a limit of 600."""
+        started = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - since))
+        jobs = [{"status": "pending"}] * pending + [
+            {"status": "running", "node": node, "start_time": started, "timeout_sec": 600}] * running_here
         scratch = self.state / "job_queue.json.new"
         scratch.write_text(json.dumps({"jobs": jobs}))
         os.replace(scratch, self.state / "job_queue.json")
@@ -342,7 +347,7 @@ def test_rows_still_running_here_are_reclaimed_before_giving_up(coordinator):
     wait_for(lambda: len(run.calls("scheduler_calls")) >= 3, "reclaim calls for the orphaned row")
     expect(run.running, True, "coordinator while a row is still running here")
     expect(run.markers("gave_up"), [], "give-up markers while a row is still running here")
-    expect({tuple(call) for call in run.calls("scheduler_calls")}, {("reclaim", "--stale-hours", "0")}, "scheduler calls")
+    expect({tuple(call[:3]) for call in run.calls("scheduler_calls")}, {("reclaim", "--stale-hours", "0")}, "scheduler calls")
     run.queue(pending=1)                             # reclaim returned it to the queue
     expect(run.exit_status(), 1, "exit status once only pending jobs are left")
 
@@ -431,9 +436,24 @@ def test_every_node_looks_after_the_last_jobs(coordinator):
     run.queue(pending=1)
     run.start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=2, SLURM_NODEID=1).started()
     expect(run.calls("scheduler_calls"), [], "scheduler calls while jobs are pending")
-    (run.state / "job_queue.json").write_text(json.dumps({"jobs": [{"status": "running", "node": "node-B"}]}))
+    run.queue(running_here=1, node="node-B")
     wait_for(lambda: run.calls("scheduler_calls"), "a reclaim call from node 1")
-    expect(run.calls("scheduler_calls")[0], ["reclaim", "--stale-hours", "0"], "scheduler call")
+    expect(run.calls("scheduler_calls")[0], RECLAIM, "scheduler call")
+
+
+# `stop` leaves an evaluation that is running. If it hangs, and the next run has no worker
+# on its GPU, nothing ended it at its time limit.
+def test_an_evaluation_beyond_its_time_limit_is_looked_after(coordinator):
+    run = coordinator()
+    run.queue(pending=1, running_here=1, since=700)
+    run.start().started()
+    time.sleep(0.5)
+    expect(len(run.calls("scheduler_calls")), 1, "calls while its worker may still be ending it")
+    run.queue(pending=1, running_here=1, since=800, node="node-B")
+    time.sleep(0.5)
+    expect(len(run.calls("scheduler_calls")), 1, "calls about an evaluation on another node")
+    run.queue(pending=1, running_here=1, since=800)
+    wait_for(lambda: RECLAIM in run.calls("scheduler_calls"), "a reclaim call")
 
 
 # Without workers and without a readable queue there was nothing to wait for either.
@@ -441,6 +461,58 @@ def test_run_ends_when_the_queue_stays_unreadable_and_no_worker_is_left(coordina
     run = coordinator(GIVES_UP)
     run.start()
     (run.state / "job_queue.json").write_text("{")
+    expect(run.exit_status(), 1, "exit status")
+
+
+# Neither was there when the rows that are left cannot be settled, because the disk of the
+# state directory is full, or the history of the campaign cannot be read.
+def test_run_ends_when_the_last_rows_cannot_be_reclaimed_and_no_worker_is_left(coordinator):
+    run = coordinator(GIVES_UP)
+    run.queue(running_here=1)
+    evaluation = spawn([sys.executable, "-c", "import time; time.sleep(60)", "leaderboard_evaluator.py", "--port", "41100"])
+    try:
+        run.start(BASE_RPC_PORT=41000)
+        wait_for(lambda: RECLAIM in run.calls("scheduler_calls"), "a reclaim call")
+        (run.root / "fails").touch()
+        time.sleep(1.5)
+        expect((run.running, run.markers("gave_up")), (True, []), "run while an evaluation goes on here")
+    finally:
+        evaluation.kill()
+        evaluation.wait()
+    expect(run.exit_status(), 1, "exit status")
+    assert "0 job(s) are still pending and 1 marked running" in run.output
+
+
+# An evaluator that hangs in the kernel cannot be ended. It keeps its job, which every
+# worker then passed over, and the allocation waited for that job until its time limit.
+def test_run_ends_when_nothing_moves_any_more(coordinator):
+    run = coordinator().start(PARK_GIVE_UP_SEC=1.5).started()
+    for _ in range(12):                              # work goes on
+        run.queue(pending=1)
+        time.sleep(0.2)
+    expect(run.running, True, "run while the queue changes")
+    run.queue(pending=1, running_here=1, since=600)
+    time.sleep(2.5)
+    expect(run.running, True, "run while a job within its time limit is driven")
+    before = time.monotonic()
+    run.queue(pending=1, running_here=1, since=800)
+    expect(run.exit_status(), 1, "exit status")
+    assert time.monotonic() - before > 1.2, "the run ended at once"
+    assert "no job has started or ended for 1.5s" in run.output
+
+
+def test_run_waits_for_ever_if_told_so(coordinator):
+    run = coordinator().start(PARK_GIVE_UP_SEC=0).started()
+    time.sleep(1)
+    expect(run.running, True, "run with PARK_GIVE_UP_SEC=0")
+
+
+# The GPU has its own time, counted from when it lost its server.
+def test_a_gpu_that_waits_for_a_server_is_given_its_time(coordinator):
+    run = coordinator().start(PARK_GIVE_UP_SEC=1).started()
+    parked(run, 1, -2)
+    time.sleep(2)
+    expect(run.running, True, "run while a GPU still waits for a server")
     expect(run.exit_status(), 1, "exit status")
 
 
