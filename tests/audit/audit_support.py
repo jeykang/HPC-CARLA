@@ -1,7 +1,6 @@
 """Oracles and offline evaluator boundary shared by the audit regression tests."""
 
 import json
-import os
 import subprocess
 import time
 from pathlib import Path

@@ -490,14 +490,16 @@ def test_plain_stop_is_what_it_was(server, pool):
 
 
 # `stop` said STOPPED whatever had happened, and so did `continuous_cli.py stop --force`.
-@pytest.mark.parametrize("outcome, status, said", [
-    (lambda gpu: True, 0, "STOPPED\n"),
-    (lambda gpu: gpu != 1, 1, "NOT STOPPED: the server of gpu 1"),
-    (lambda gpu: 1 // gpu, 1, "NOT STOPPED: the server of gpu 0"),
-])
-def test_stop_says_whether_the_servers_are_gone(server, pool, monkeypatch, capsys, outcome, status, said):
+# A port can also stay open because another program has taken it: that server is gone.
+@pytest.mark.parametrize("outcome, left, status, said", [
+    (lambda gpu: True, [], 0, "STOPPED\n"),
+    (lambda gpu: gpu != 1, [os.getpid()], 1, "NOT STOPPED: the server of gpu 1"),
+    (lambda gpu: 1 // gpu, [os.getpid()], 1, "NOT STOPPED: the server of gpu 0"),
+    (lambda gpu: gpu != 1, [], 0, "STOPPED\n"),
+], ids=["stopped", "still-there", "error", "port-of-another-program"])
+def test_stop_says_whether_the_servers_are_gone(server, pool, monkeypatch, capsys, outcome, left, status, said):
     monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc: outcome(gpu))
-    monkeypatch.setattr(server, "_pids_on_port", lambda rpc: [os.getpid()])
+    monkeypatch.setattr(server, "_pids_on_port", lambda rpc: left)
     monkeypatch.setattr(sys, "argv", ["carla_server_manager.py", "stop"])
     returned = server.main()
     out = capsys.readouterr()

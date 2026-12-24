@@ -1,10 +1,6 @@
-import glob
-import os
-import sys
 import lxml.etree as ET
 import argparse
 import random
-import time
 
 import carla
 

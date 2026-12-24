@@ -133,7 +133,7 @@ def expB():
         pooled_D += D; pooled_S += sc
     rp = _spearman(pooled_D, pooled_S)
     print(f"\n  POOLED across all models: Spearman(D, score) = {rp:+.3f}")
-    print(f"  (compare real run's pooled total-difficulty Spearman = +0.036 -> same wash-out)")
+    print("  (compare real run's pooled total-difficulty Spearman = +0.036 -> same wash-out)")
     return rp
 
 
@@ -195,8 +195,8 @@ def expE():
     lc, sc_, _ = fit(Xc, yc)
     print(f"  camera cilrs, illumination ~constant: lam_illum_hat = {lc[ILLUM]:.3f} "
           f"+/- {1.96*sc_[ILLUM]:.3f}")
-    print(f"  -> with no illumination variation the axis is UNIDENTIFIABLE "
-          f"(huge CI); coverage, not method, is the current blocker.")
+    print("  -> with no illumination variation the axis is UNIDENTIFIABLE "
+          "(huge CI); coverage, not method, is the current blocker.")
 
 
 def expF():

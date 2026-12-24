@@ -124,7 +124,7 @@ for cname in chain:
     if isinstance(out, dict):
         ctx2 = out
     torch.cuda.synchronize()
-    print(f"    OK", flush=True)
+    print("    OK", flush=True)
 print("\nFull LiDAR chain OK on synthetic data. If the real run still crashes, the "
       "trigger is real-sensor-specific (e.g. zero points in view) or in the seg/"
       "brake/uniplanner path or server-side. The eval template now sets "

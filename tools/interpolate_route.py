@@ -1,11 +1,7 @@
-import os
-import sys
-import json
 import argparse
 import xml.etree.ElementTree as ET
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 import carla
 from agents.navigation.global_route_planner import GlobalRoutePlanner

@@ -179,7 +179,7 @@ def test_first_tick_prepares_and_stands(policy, done, not_yet):
 # filter had at the start of a tick, and updates the filter with the steering that
 # the tick then decided on. The pipeline used the steering of the tick before.
 def test_lav_prepares_points_and_pose_as_its_own_agent_does():
-    np = pytest.importorskip("numpy")
+    pytest.importorskip("numpy")
     from team_code.lav.ekf import EKF
 
     settings = config("lav")["EKFEgoLocalizer"]

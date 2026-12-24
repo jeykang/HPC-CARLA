@@ -549,7 +549,8 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
                       f"server left up", flush=True)
                 in_use.append(gpu)
                 continue
-            if _kill_gpu_server(gpu, rpc) is False:
+            # A port that stays open without a process of ours belongs to another program.
+            if _kill_gpu_server(gpu, rpc) is False and _pids_on_port(rpc):
                 failed.append(gpu)
         except Exception as exc:
             print(f"[server_manager] gpu{gpu}: could not stop its server: {exc}", file=sys.stderr, flush=True)

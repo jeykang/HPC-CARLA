@@ -1782,9 +1782,7 @@ class TemporalLidarAccumulator:
         self.gap = gap
 
         num_frame_keep = (num_frame_stack + 1) * gap
-        self._fifo_lidar: "collections.deque" = None
-        self._fifo_pos: "collections.deque" = None
-        self._fifo_compass: "collections.deque" = None
+        self._fifo_lidar = self._fifo_pos = self._fifo_compass = None       # deques
         self._num_frame_keep = num_frame_keep
 
     def _ensure_fifos(self):
@@ -1813,7 +1811,6 @@ class TemporalLidarAccumulator:
         return lidar_xyz
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
-        import collections
         self._ensure_fifos()
 
         lidar = np.asarray(context[self.lidar_key])
@@ -2050,7 +2047,6 @@ class WaypointTrackingPID:
         self._speed_ctrl = None
 
     def _ensure_controllers(self):
-        import collections
         if self._turn_ctrl is None:
             KP, KI, KD, n = self._turn_params
             self._turn_ctrl = _SimplePID(KP, KI, KD, n)

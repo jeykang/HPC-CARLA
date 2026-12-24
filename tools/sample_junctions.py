@@ -1,13 +1,9 @@
-import os
-import sys
-import json
 import time
 import argparse
 import multiprocessing
 import lxml.etree as ET
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 import carla
 from agents.navigation.global_route_planner import GlobalRoutePlanner
