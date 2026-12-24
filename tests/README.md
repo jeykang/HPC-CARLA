@@ -47,11 +47,8 @@ they are missing.
 same synthetic drive and compares, tick by tick, every network input and every control. The networks
 are stand-ins, so it needs neither weights nor a GPU nor CARLA, but it needs torch, torchvision and
 OpenCV and is skipped where they are missing. Run it in the container after every change to
-`tcp.yaml`, `interfuser.yaml`, `lav.yaml` or `pipeline_modules.py` (about half a minute):
-
-```bash
-python -m pytest tests/test_original_agents.py
-```
+`tcp.yaml`, `interfuser.yaml`, `lav.yaml` or `pipeline_modules.py` (about half a minute): take the
+command of tier 2 below with `tests/test_original_agents.py` in place of `-m heavy tests/`.
 
 ## Scheduler, launcher and command-line checks (`tests/audit/`)
 
@@ -66,14 +63,14 @@ pytest 9.1 loses the fixtures of `tests/audit/conftest.py` when the two are name
 
 | File | What it runs | What it checks |
 |---|---|---|
-| `test_failure_handling.py` | the scheduler with a stand-in evaluator | how an attempt's exit and route records map to a `failure_kind`, which kinds are retried, attempts handed back unspent, a job that did not start on one GPU is left to the others while they are at work, restart requests after a simulator failure, an agent that cannot drive does not get turn after turn while other agents have jobs, `retry` after an outage |
+| `test_failure_handling.py` | the scheduler with a stand-in evaluator | how an attempt's exit and route records map to a `failure_kind`, which kinds are retried, attempts handed back unspent, a job that did not start on one GPU is left to the others while they are at work, restart requests after a simulator failure, an agent that cannot drive does not get turn after turn while other agents have jobs, jobs of dead workers are taken back also while all others are held, a route file that is gone does not stop the rest of an older queue, `retry` after an outage |
 | `test_run_faults.py` | `manage_continuous.py run` when something around the evaluation fails | a job that is still held elsewhere, an evaluator that dies after its last route, one that cannot be launched, a full dataset or log disk, a queue that cannot be read for a moment, a setting that is not a number |
 | `test_busy_server.py` | the scheduler with real worker and evaluator processes | an evaluation that outlived its worker: no second one is started on its CARLA server, its job is settled before the next starts, the time limit it was started with still ends it, also if it hangs in its container start, other campaigns' evaluations are waited for and never ended; an evaluator that ignores the first signal ends with its job |
-| `test_worker_loop.py` | `persistent_carla_worker.sh` with a scripted scheduler | pausing and stopping after jobs that failed fast or never drove, forced server replacement on a restart flag but not under an earlier run's drive, what a parked GPU reports, going on when the worker cannot write its log, the halt on a recorded lock overlap |
-| `test_coordinator.py` | `continuous_collection_persistent.sh` and `launch_metrics_daemon.sh` with stand-in workers | cleanup on exit and on signals, what it tells `start` when it is ready and when it is ending, job markers, ending the run when no worker is left, no GPU gets a server or the queue stays unreadable, a second run that leaves the first alone |
-| `test_watchdog.py` | `carla_watchdog.sh` with stand-in evaluations | a healthy retry is left alone, so is a job whose later routes are shorter than its first (with the real `sensor_stager.py`), and one whose frames wait on the node because the dataset disk is full; a stalled attempt is still recycled, and nothing else on its port is ended; of two jobs marked as running the one that started last is watched, in the directory that the scheduler uses |
-| `test_server_pool.py` | `carla_server_manager.py` with a stand-in container runtime | device selection and device lists that do not cover the node's workers, the driver-library bind, the per-GPU `HOME` check, a failed `--home` boot repeated with the previous launch, forced restarts, stopping servers that have clients, reporting a server that an earlier run still uses, leaving the servers and evaluations of other campaigns and unknown programs alone, also where this campaign had a server before, the directories the evaluator writes to are bound into its container |
-| `test_cli_safety.py` | `continuous_cli.py` with real child processes and a stand-in `scancel`/`sbatch` | which campaign the tools address, what `stop` signals and cancels, `start` with filters on an existing queue or beside a coordinator that runs or is shutting down, `stop` while `start` waits, settings and scheduler options that `start` refuses or passes on, the ports of a job, which queue the example job script uses, `retry` with and without a limit |
+| `test_worker_loop.py` | `persistent_carla_worker.sh` with a scripted scheduler | pausing and stopping after jobs that failed fast or never drove, or if the server is gone each time, forced server replacement on a restart flag but not under an earlier run's drive, what a parked GPU reports, going on when the worker cannot write its log, the halt on a recorded lock overlap |
+| `test_coordinator.py` | `continuous_collection_persistent.sh` and `launch_metrics_daemon.sh` with stand-in workers | cleanup on exit and on signals, what it tells `start` when it is ready and when it is ending, job markers, ending the run when no worker is left, no GPU gets a server, nothing moves any more or the queue stays unreadable, but not after a standstill of the node; a run that was started by hand inside a job, a second run that leaves the first alone |
+| `test_watchdog.py` | `carla_watchdog.sh` with stand-in evaluations | a healthy retry is left alone, so is a job whose later routes are shorter than its first (with the real `sensor_stager.py`), and one whose frames wait on the node because the dataset disk is full; a stalled attempt is still recycled, with the new server requested before the evaluation is ended, and nothing else on its port is ended; of two jobs marked as running the one that started last is watched, in the directory that the scheduler uses |
+| `test_server_pool.py` | `carla_server_manager.py` with a stand-in container runtime | device selection and device lists that do not cover the node's workers, the driver-library bind, the per-GPU `HOME` check, a failed `--home` boot repeated with the previous launch, forced restarts, stopping servers that have clients, reporting a server that an earlier run still uses, stopping those of an earlier run with other ports, leaving the servers and evaluations of other campaigns and unknown programs alone, also where this campaign had a server before, the directories the evaluator writes to are bound into its container |
+| `test_cli_safety.py` | `continuous_cli.py` with real child processes and a stand-in `scancel`/`sbatch` | which campaign the tools address, what `stop` signals and cancels and that it spares the session in which a local run was started, `start` with filters on an existing queue, on damaged records or beside a coordinator that runs or is shutting down, `stop` while `start` waits, settings and scheduler options that `start` refuses, passes on or keeps from the new job, the ports of a job, which queue the example job script uses, `retry` with and without a limit |
 | `test_campaign_scope.py` | the scheduler, the harvest and the report tools | results of an earlier campaign in the same dataset directory are left out after a `reset`; for a queue without a campaign id, by the time they were written, in both directory layouts; a result file from before attempts had ids is compared with the attempt of its time, also after its job has been run again or taken again without starting; `reset` keeps the queue and the archive it replaces, and a kept queue's results can still be checked after the next queue's jobs moved its directories aside |
 | `test_episode_accounting.py` | the scheduler, the harvest and the report tools | saved routes survive retries, worker deaths and failed writes; the harvest and the outcome tables count each route of a job once over all its attempts: the first attempt that drove it, or the last one where none did |
 | `test_failure_attribution.py` | the evaluator's own loop and the scheduler | a world that stalls and an agent that raises an error are told apart, and a full log disk is blamed on neither |
@@ -87,9 +84,10 @@ pytest 9.1 loses the fixtures of `tests/audit/conftest.py` when the two are name
 | `test_agent_setup.py` | the agent wrapper with made-up agents, extensions and checkpoints | a checkpoint that does not fit is reported or refused, mistakes in an agent's class or in an extension are reported as what they are, the summary beside the data counts every route of a job |
 | `test_collection.py` | the agent wrapper, the Leaderboard's sensor setup and `sensor_stager.py` | which LiDAR reaches the simulator, with and without settings in the YAML; frames survive a failed shard write; only frames that were saved are counted; sensors that cannot be built are refused before the drive |
 | `test_analysis.py` | the analysis tools on made-up campaigns | the failure model tells an effect of darkness from the general failure rate, and its comparison predicts that rate; p-values of the difficulty score count route files, not routes; infraction rates, boot counts and route geometry |
+| `test_tool_inputs.py` | every analysis tool over the files of a finished campaign | with any one path mistyped, a tool ends with an error and leaves the files of an earlier run as they were; the statistics do not depend on the directory in which a tool is started |
 | `test_metrics_files.py` | the metrics daemon's writer and the tools that read its files | files that are continued in a new one lose no sample and none is read twice |
 | `test_portable_bundle.py` | `examples/run_cluster.sh` | `setup` fetches missing weights, options reach `start`, a bundle is called ready only if every part of it could be made |
-| `test_helper_scripts.py` | the weight downloads, the SLURM stand-ins, `list_limited.sh`, `make_timelapses.sh`, `tools/generate_scenarios.py` | a download that breaks off is not installed, the stand-ins take the launcher's options, the three tools do what they say |
+| `test_helper_scripts.py` | the weight downloads, the SLURM stand-ins, `ref.sh`, `list_limited.sh`, `make_timelapses.sh`, `tools/generate_scenarios.py` | a download that breaks off is not installed, the stand-ins take the launcher's options, `ref.sh` deletes nothing under a run and touches no other campaign, the three tools do what they say |
 
 Of the 355 tests added on 2026-12-22 (here and in `test_pipeline_engine.py` and
 `test_config_schema.py`), 307 fail on the code as it was before the fixes, 7 cannot be collected
@@ -160,15 +158,23 @@ ones do is only settled on a cluster:
 ## Tier 2 — heavy, in-container (`heavy` marker, excluded by default)
 
 Each agent's YAML goes through setup and at least one full inference tick with synthetic
-sensor packets and a route plan. The test advances past warm-up and checks steering,
+sensor packets and a route plan (`test_agent_pipelines.py`). The test advances past warm-up and checks steering,
 throttle and brake, exercising models that load their weights on the first forward pass.
 It requires the configured weights, model dependencies and a CUDA GPU. Missing weight
 files on a GPU fail the test.
 
+The first command is needed once: none of the image definitions installs pytest. Start both in the
+project directory:
+
 ```bash
-singularity exec --nv carla_official.sif bash -lc \
-  'cd /workspace && PYTHONPATH=leaderboard pytest -m heavy tests/'
+singularity exec -B "$PWD":/workspace carla_official.sif \
+  python3 -m pip install --target /workspace/.container_pytest pytest
+
+singularity exec --nv -B "$PWD":/workspace carla_official.sif bash -lc \
+  'cd /workspace && PYTHONPATH="/workspace/.container_pytest:$PYTHONPATH" python3 -m pytest -m heavy tests/'
 ```
+
+Keep the container's `PYTHONPATH`: LAV's route planner needs CARLA's Python modules, which are on it.
 
 Off-cluster it auto-skips (numpy/torch absent), so it never burdens the login node.
 A permissive mock `carla` (see `_mock_carla.py`) is installed automatically when

@@ -652,7 +652,9 @@ agents. **None of them has run on a cluster yet.**
   use up all three starts of a job. An allocation in which no GPU gets a CARLA server ends after
   `PARK_GIVE_UP_SEC` instead of idling until its time limit, and so does one in which nothing moves any more.
   A worker whose server dies each time before the evaluation begins took the same job again and again; it now
-  pauses, and stops in the end, like one whose jobs fail at once.
+  pauses, and stops in the end, like one whose jobs fail at once. In a queue made before difficulty scores
+  were stored with the jobs, one route file that was gone kept every job from starting; now only its own
+  jobs fail.
 - **Finished results stay finished.** An evaluator that died or hung after its last route, while it let go
   of the simulator, turned a complete job into a failed one. And while the evaluator of an earlier attempt
   still held the lock of its job, no worker was given any job; that job is now passed over, and the jobs of
