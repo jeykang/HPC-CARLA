@@ -1139,18 +1139,22 @@ deliberately — the old n≈204 figures should not be cited.
 > difficulty value, though, and files also differ in how well they go for other reasons, such as the town.
 > In simulated campaigns in which difficulty had no effect, 40 to 80% of such p-values were below 0.05, and
 > a correlation as large as TCP's at n=269 came up in 20 to 31% of them. The p-values of
-> `tools/difficulty_validation.py` now come from shuffling the difficulties among route files and weathers;
-> in the same simulations no more than 5% are below 0.05, and strong effects are still found. On the full
-> sweep, with its 27 route files:
+> `tools/difficulty_validation.py` now come from shuffling the difficulties among route files and weathers.
+> In simulations without an effect 0 to 10% of them are below 0.05, and strong effects are still found. The
+> weather part compares only the results of one agent on one route with each other. On the full sweep, with
+> its 27 route files:
 >
 > | | n | Spearman ρ | p |
 > |---|---:|---:|---:|
 > | all agents | 13,059 | +0.44 | 0.13 |
 > | CILRS / NEAT / Roach / InterFuser / TCP | | +0.53 / +0.45 / +0.40 / +0.36 / +0.30 | 0.14 / 0.14 / 0.17 / 0.17 / 0.25 |
-> | route part / scenario part / weather part | 13,059 | +0.35 / +0.49 / −0.08 | 0.34 / 0.09 / **0.002** |
+> | route part / scenario part | 13,059 | +0.35 / +0.49 | 0.34 / 0.10 |
+> | weather part | 13,059 | −0.10 | **0.002** |
+> | weather part: CILRS / Roach / TCP / NEAT / InterFuser | | −0.20 / −0.15 / −0.04 / −0.03 / −0.03 | **0.001** / **0.001** / 0.23 / 0.43 / 0.48 |
 >
 > So TCP is not shown to be *anti*-correlated, here or under *Per-agent nuance* below, and the positive sign
-> for all agents may come from the 27 files. The practical conclusion stands: the score does not predict
+> for all agents may come from the 27 files. Harder weather goes with lower scores, which is shown for CILRS
+> and Roach. The practical conclusion stands: the score does not predict
 > performance well enough to leave out conditions by it. More in B1 of
 > [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
 

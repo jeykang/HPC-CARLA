@@ -237,6 +237,41 @@ def test_correlations_with_difficulty_count_files_not_routes(monkeypatch):
     expect(result["components"]["scenario"]["spearman"], (None, None), "a component that does not vary")
 
 
+# Jobs are cut off or never started, so a campaign does not drive the same routes in every weather. The
+# routes that were driven then gave the weather a small p-value, also if it made no difference.
+def test_weather_is_compared_on_the_same_routes(monkeypatch):
+    from tools import difficulty_validation as validation
+
+    monkeypatch.setattr(validation, "DEALS", 99)
+
+    def weather_part(seed, loss):
+        """Harder routes were driven in the harder weathers only; loss: points per step of the weather."""
+        numbers = random.Random(seed)
+        recs = [{"agent": "tcp", "route": "file", "route_id": route, "weather": weather, "d_route": 1.0, "d_scenario": 0.0,
+                 "d_weather": weather / 4, "score_composed": 90 - route - loss * weather + numbers.gauss(0, 10)}
+                for weather in range(20) for route in range(40) if route < 20 + weather]
+        result = validation.analyze(recs)
+        expect(result["weather_per_agent"]["tcp"], result["components"]["weather"], "the only agent")
+        assert "| weather, same route |" in validation.render_markdown(recs, result, None)
+        return result["components"]["weather"]["spearman"]
+
+    without_effect = [weather_part(seed, loss=0)[1] for seed in range(40)]
+    assert sum(p < 0.05 for p in without_effect) <= 6, f"significant without an effect: {sorted(without_effect)[:10]}"
+    correlation, p = weather_part(0, loss=1)
+    assert correlation < -0.3 and p < 0.05, (correlation, p)
+
+
+# The difficulties of two route files of the same length can differ in the 16th digit.
+def test_equal_difficulties_share_a_rank():
+    from tools import difficulty_validation as validation
+
+    def correlation(*difficulties):
+        recs = [{"route": n, "weather": 0, "score_composed": 10.0 * n, "d_route": d} for n, d in enumerate(difficulties)]
+        return validation.correlate(recs, ("d_route",))["spearman"]
+
+    expect(correlation(0.1 + 0.2, 0.3, 1.0), correlation(0.3, 0.3, 1.0), "correlation and p-value")
+
+
 # "Multi-axis beats scalar on held-out log-loss: 6/6" was printed also where both were worse than
 # predicting the mean failure rate every time.
 def test_model_comparison_names_models_that_predict_nothing(monkeypatch, capsys):

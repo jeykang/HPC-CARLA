@@ -29,6 +29,7 @@ import math
 import os
 import random
 import sys
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -147,6 +148,7 @@ def load_per_route(csv_path, count_crashes=False, stats=None):
                           f"|w{row.get('weather', '')}|{row.get('route_id', '')}",
                     "agent": row.get("agent", "unknown"),
                     "route": row.get("route_file", ""),
+                    "route_id": row.get("route_id", ""),
                     "town": row.get("town", ""),
                     "weather": weather,
                     "score_composed": _to_float(row.get("score_composed")),
@@ -198,10 +200,13 @@ def _pearson_r(xs, ys):
     return max(-1.0, min(1.0, r))
 
 
-def _spearman_r(xs, ys):
-    if len(xs) < 2:
-        return None
-    return _pearson_r(_rankdata(xs), _rankdata(ys))
+def _within(values, groups):
+    """Each value less the mean of its group; exactly 0 in a group whose values are all the same."""
+    first, total, count = {}, {}, {}
+    for value, group in zip(values, groups):
+        total[group] = total.get(group, 0.0) + value - first.setdefault(group, value)
+        count[group] = count.get(group, 0) + 1
+    return [value - first[group] - total[group] / count[group] for value, group in zip(values, groups)]
 
 
 # ---- p-values: deal the difficulties out anew -----------------------------
@@ -211,7 +216,13 @@ def _spearman_r(xs, ys):
 # few dozen files significant: with rates that differ between towns but not with difficulty, p was below
 # 0.05 in 40 to 80 of 100 simulated campaigns of the July 2026 size. Here the difficulties are dealt out
 # among the files and among the weathers; p is the share of the deals that correlate at least as strongly.
+#
+# A campaign does not drive the same routes in every weather, because jobs are cut off or still pending.
+# The weather part is therefore compared within each agent and route. Over all of them, its p was below 0.05
+# in 15 to 25 of 100 simulated campaigns without an effect of the weather, and in every one of 200 in which
+# the results of July 2026 had been dealt out anew among the weathers of each route.
 DEALS = 999
+SAME_ROUTE = ("agent", "route", "route_id")
 
 
 def _cell_ranks(xs, counts):
@@ -229,51 +240,55 @@ def _cell_ranks(xs, counts):
     return ranks
 
 
-def _cell_covariance(xs, counts, centred_sums):
-    """Proportional to the correlation of all observations: x is constant within a cell, and
-    centred_sums holds the sum of (y - mean of y) over each cell."""
-    mean = sum(x * n for x, n in zip(xs, counts)) / sum(counts)
-    spread = sum(n * (x - mean) ** 2 for x, n in zip(xs, counts))
-    return sum(x * s for x, s in zip(xs, centred_sums)) / math.sqrt(spread) if spread > 0 else 0.0
-
-
-def _p_values(recs, parts):
-    """(p of Spearman, p of Pearson) for the sum of the difficulty components `parts` against the score."""
-    scores = [r["score_composed"] for r in recs]
-    observed = []
-    for ys in (_rankdata(scores), scores):
-        mean = _mean(ys)
-        observed.append([y - mean for y in ys])
-    cells = {}
-    for r, rank, score in zip(recs, *observed):
-        cell = cells.setdefault((r["route"], r["weather"]), [0, 0.0, 0.0])
-        for i, value in enumerate((1, rank, score)):
+def _p_values(recs, parts, groups, ranks, scores):
+    """(p of Spearman, p of Pearson) for the sum of the difficulty components `parts` against the
+    score. ranks and scores are those of the records, less the means of their groups."""
+    # A file has one part of the difficulty, a weather the other: {file: difficulty}, {weather: difficulty}.
+    of_file, of_weather = [p for p in parts if p != "d_weather"], [p for p in parts if p == "d_weather"]
+    axes = [(axis, ps) for axis, ps in (("route", of_file), ("weather", of_weather)) if ps]
+    difficulty = [{r[axis]: sum(r[part] for part in ps) for r in recs} for axis, ps in axes]
+    cells, contents = {}, {}         # the records of one difficulty; how many records of a group are in which cell
+    for r, group, rank, score in zip(recs, groups, ranks, scores):
+        key = tuple(r[axis] for axis, _ps in axes)
+        cell = cells.setdefault(key, [len(cells), 0, 0.0, 0.0])
+        for i, value in enumerate((1, rank, score), 1):
             cell[i] += value
-    counts, rank_sums, score_sums = zip(*cells.values())
-    by_file = {r["route"]: sum(r[part] for part in parts if part != "d_weather") for r in recs}
-    by_weather = {r["weather"]: r["d_weather"] if "d_weather" in parts else 0.0 for r in recs}
+        content = contents.setdefault(group, Counter())
+        content[cell[0]] += 1
+    _numbers, counts, rank_sums, score_sums = zip(*cells.values())
+    # Many groups have the same content: a job drives all routes of its file in one weather.
+    alike = [(times / sum(n for _cell, n in content), content)
+             for content, times in Counter(tuple(sorted(c.items())) for c in contents.values()).items()]
 
-    def strengths(of_file, of_weather):
-        xs = [of_file[route] + of_weather[weather] for route, weather in cells]
-        return (abs(_cell_covariance(_cell_ranks(xs, counts), counts, rank_sums)),
-                abs(_cell_covariance(xs, counts, score_sums)))
+    def strength(xs, sums):
+        """Proportional to the correlation within the groups."""
+        squares = sum(n * x * x for x, n in zip(xs, counts))
+        spread = squares - sum(weight * sum(n * xs[cell] for cell, n in content) ** 2 for weight, content in alike)
+        return abs(sum(x * s for x, s in zip(xs, sums))) / math.sqrt(spread) if spread > 1e-9 * squares else 0.0
 
-    actual, at_least = strengths(by_file, by_weather), [1, 1]
+    def strengths(dealt):
+        xs = [round(sum(of[value] for of, value in zip(dealt, cell)), 9) for cell in cells]
+        return strength(_cell_ranks(xs, counts), rank_sums), strength(xs, score_sums)
+
+    actual, at_least = strengths(difficulty), [1, 1]
     dealer = random.Random(0)
     for _ in range(DEALS):
-        dealt = [dict(zip(of, dealer.sample(list(of.values()), len(of)))) for of in (by_file, by_weather)]
-        for i, strength in enumerate(strengths(*dealt)):
-            at_least[i] += strength >= actual[i] * (1 - 1e-9)
+        dealt = [dict(zip(of, dealer.sample(list(of.values()), len(of)))) for of in difficulty]
+        for i, found in enumerate(strengths(dealt)):
+            at_least[i] += found >= actual[i] * (1 - 1e-9)
     return tuple(count / (DEALS + 1) for count in at_least)
 
 
-def correlate(recs, parts):
+def correlate(recs, parts, same=()):
     """n and (r, p) of Spearman and Pearson, for the sum of the difficulty components `parts` against
-    the score, with a note on how much that difficulty varies. r and p are None where it does not."""
-    xs = [sum(r[part] for part in parts) for r in recs]
+    the score, with a note on how much that difficulty varies. Records are compared only with those that
+    have the same values in the fields `same`. r and p are None where nothing varies."""
+    xs = [round(sum(r[part] for part in parts), 9) for r in recs]     # equal ones can differ in the last digit
     ys = [r["score_composed"] for r in recs]
-    coefficients = _spearman_r(xs, ys), _pearson_r(xs, ys)
-    ps = _p_values(recs, parts) if None not in coefficients else (None, None)
+    groups = [tuple(r.get(field) for field in same) for r in recs]
+    ranks, scores = _within(_rankdata(ys), groups), _within(ys, groups)
+    coefficients = _pearson_r(_within(_rankdata(xs), groups), ranks), _pearson_r(_within(xs, groups), scores)
+    ps = _p_values(recs, parts, groups, ranks, scores) if None not in coefficients else (None, None)
     constant, low, detail = variation_note(xs)
     return {"n": len(recs), "spearman": (coefficients[0], ps[0]), "pearson": (coefficients[1], ps[1]),
             "x_constant": constant, "x_low_var": low, "x_detail": detail}
@@ -322,6 +337,7 @@ def build_records(jobs, model):
             "id": j.get("id"),
             "agent": j.get("agent", "unknown"),
             "route": j.get("route", ""),
+            "route_id": j.get("route_id"),
             "town": j.get("town", ""),
             "weather": j.get("weather"),
             "score_composed": float(j["score_composed"]),
@@ -335,12 +351,16 @@ def build_records(jobs, model):
 
 
 def analyze(recs):
-    """Difficulty against score, pooled and per agent, and each component of the difficulty, pooled."""
+    """Difficulty against score, pooled and per agent, and each component of the difficulty, pooled;
+    the weather also per agent."""
     total = ("d_route", "d_scenario", "d_weather")
-    result = {"n_scored": len(recs), "per_agent": {}, "pooled": correlate(recs, total)}
+    result = {"n_scored": len(recs), "per_agent": {}, "weather_per_agent": {}, "pooled": correlate(recs, total)}
     for agent in sorted(set(r["agent"] for r in recs)):
-        result["per_agent"][agent] = correlate([r for r in recs if r["agent"] == agent], total)
-    result["components"] = {part[2:]: correlate(recs, (part,)) for part in total}
+        mine = [r for r in recs if r["agent"] == agent]
+        result["per_agent"][agent] = correlate(mine, total)
+        result["weather_per_agent"][agent] = correlate(mine, ("d_weather",), SAME_ROUTE)
+    result["components"] = {part[2:]: correlate(recs, (part,), SAME_ROUTE if part == "d_weather" else ())
+                            for part in total}
     result["components"]["total"] = result["pooled"]
     return result
 
@@ -410,6 +430,14 @@ def render_markdown(recs, result, plot_path,
     for label in ("route", "scenario", "weather", "total"):
         c = result["components"][label]
         A(_corr_row(label, c["n"], c["spearman"], c["pearson"], c["x_detail"]))
+    A("")
+    A("The weather row compares only the results of one agent on one route with each other, since not every "
+      "route is driven in every weather. For each agent:")
+    A("")
+    A("| weather, same route | n | Spearman r | Spearman p | Pearson r | Pearson p | variation |")
+    A("|---|--:|--:|--:|--:|--:|---|")
+    for a, s in sorted(result["weather_per_agent"].items()):
+        A(_corr_row(a, s["n"], s["spearman"], s["pearson"], s["x_detail"]))
     A("")
 
     # ---- interpretation ----

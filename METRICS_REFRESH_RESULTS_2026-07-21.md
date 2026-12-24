@@ -173,9 +173,10 @@ sign. **Does not support the prune assumption.**
 > well they go for other reasons, such as the town. In simulated campaigns of this size in which
 > difficulty had no effect, 40 to 80% of such p-values were below 0.05. `tools/difficulty_validation.py`
 > now shuffles the difficulties among route files and weathers and counts how often chance gives as
-> strong a correlation (999 deals). In the same simulations no more than 5% came out below 0.05, and
-> failure rates that rise clearly with difficulty were found in 90 to 98%. For this sweep, with 27 route
-> files:
+> strong a correlation (999 deals). In simulations without an effect 0 to 10% of these p-values are below
+> 0.05, and failure rates that rise clearly with difficulty were found in 90 to 98%. The weather part is
+> compared within each agent and route, because the sweep did not drive the same routes in every weather.
+> For this sweep, with 27 route files:
 >
 > | population | ρ as above, p | ρ (p) with today's scenario files, crashes left out |
 > |---|---:|---:|
@@ -185,15 +186,21 @@ sign. **Does not support the prune assumption.**
 > | roach | +0.396, p = 0.17 | +0.196 (0.55) |
 > | interfuser | +0.356, p = 0.17 | +0.176 (0.60) |
 > | tcp | +0.295, p = 0.25 | +0.101 (0.70) |
-> | route part, pooled | +0.353, p = 0.34 | +0.352 (0.37) |
-> | scenario part, pooled | +0.489, p = 0.09 | +0.394 (0.29) |
-> | weather part, pooled | −0.075, **p = 0.002** | −0.080 (**0.002**) |
+> | route part, pooled | +0.345, p = 0.34 | +0.345 (0.37) |
+> | scenario part, pooled | +0.489, p = 0.10 | +0.394 (0.31) |
+> | weather part on the same routes, pooled | −0.104, **p = 0.002** | −0.106 (**0.002**) |
+> | … cilrs | −0.203, **p = 0.001** | −0.206 (**0.001**) |
+> | … roach | −0.145, **p = 0.001** | −0.147 (**0.001**) |
+> | … tcp | −0.038, p = 0.23 | −0.039 (0.23) |
+> | … neat | −0.034, p = 0.43 | −0.035 (0.42) |
+> | … interfuser | −0.029, p = 0.48 | −0.031 (0.48) |
 >
+> The route part was +0.353 above because files of the same difficulty were given different ranks.
 > The last column is what the tool gives now (n = 12,534): the scenario files of Town07 and Town10HD held
 > triggers of Town02 during the sweep and have been replaced since, and simulator crashes say nothing about
 > an agent's driving. **Only the small weather effect, with worse scores in harder weather, can be told
-> from chance.** Neither the positive sign for all agents nor one for a single agent is established. The
-> conclusion stays: this score gives no reason to leave out conditions.
+> from chance, and only for CILRS and Roach.** Neither the positive sign for all agents nor one for a single
+> agent is established. The conclusion stays: this score gives no reason to leave out conditions.
 
 **B2 · sensitivity_matrix** (§6.4 + the §6.3 λ table, EDITS #7): per-agent noisy-OR λ, 95% CIs.
 `illum_dark` **identified + significant for all 5 agents**; `road_water`, `cloud` also

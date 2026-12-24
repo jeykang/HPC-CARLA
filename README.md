@@ -593,10 +593,12 @@ agents. **None of them has run on a cluster yet.**
   independent. All routes of a file share one difficulty value, though, and files also differ in how well
   they go for other reasons. In simulated campaigns in which difficulty had no effect, 40 to 80% of the
   correlations came out significant at the 5% level. The p-values now come from shuffling the
-  difficulties among route files and weathers, and no more than 5% do. **The p-values published for the
-  final campaign (below 10⁻⁴) do not hold.** Its correlation of difficulty with driving score (+0.44) has
-  p = 0.13, and that of no single agent is significant; only the small one of the weather part is
-  (−0.08, p = 0.002). That the score does not justify dropping conditions still holds. Numbers:
+  difficulties among route files and weathers, which brings that to between 0 and 10%. The weather part is
+  compared within each agent and route, because a campaign does not drive the same routes in every weather.
+  **The p-values published for the final campaign (below 10⁻⁴) do not hold.** Its correlation of difficulty
+  with driving score (+0.44) has p = 0.13, and that of no single agent is significant. Of the three parts
+  only the weather is (−0.10, p = 0.002), and only for CILRS (−0.20) and Roach (−0.15). That the score does
+  not justify dropping conditions still holds. Numbers:
   [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md), B1.
 - **Which attempt counts.** Where several attempts had driven a route, the result tools took the one that
   had got through the most routes. Under a time limit that is the attempt that lost the least time, so
