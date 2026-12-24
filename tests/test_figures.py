@@ -3,8 +3,10 @@
 import csv
 import io
 import json
+import subprocess
 import sys
 import tarfile
+from pathlib import Path
 
 import pytest
 
@@ -26,7 +28,8 @@ def campaign(tmp_path):
     """Four evaluations in allocation 77, two server starts for them, and camera images in both layouts."""
     state, dataset = tmp_path / "state", tmp_path / "dataset"
     (state / "metrics/servers/node-A").mkdir(parents=True)
-    job = {"agent": "tcp", "route": "routes_town01_tiny.xml", "town": "01", "allocation_id": "77"}
+    job = {"agent": "tcp", "route": "routes_town01_tiny.xml", "town": "01", "allocation_id": "77",
+           "start_time": "2026-07-16T07:00:00Z", "end_time": "2026-07-16T09:00:00Z"}
     (state / "completed_jobs.json").write_text(json.dumps({"jobs": [
         dict(job, weather=0, duration=3600, score_composed=10.0),
         dict(job, weather=2, duration=600, score_composed=30.0),
@@ -35,7 +38,7 @@ def campaign(tmp_path):
         dict(job, weather=3, duration=None, start_time="2026-07-16T08:00:00Z", end_time="2026-07-17T08:00:00Z"),
     ]}))
     (state / "runtime_estimates.json").write_text('{"default": 3600}')
-    start = {"event": "boot", "listening": True, "ready_seconds": 90.0, "slurm_job_id": "77"}
+    start = {"event": "boot", "listening": True, "ready_seconds": 90.0, "slurm_job_id": "77", "ts": "2026-07-16T06:58:00+00:00"}
     (state / "metrics/servers/node-A/carla_pool.jsonl").write_text("".join(json.dumps(event) + "\n" for event in (
         dict(start, ready_seconds=300.0, slurm_job_id="12"), start, dict(start, ready_seconds=110.0),
         dict(start, listening=False, ready_seconds=None))))
@@ -86,11 +89,39 @@ def test_savings_use_the_recorded_server_starts(campaign):
     assert genfig.server_start_seconds(state, genfig.load_attempts(state)) == [90, 110]
 
 
+# Without an allocation on record, the server starts of every campaign in the folder were counted.
+@pytest.mark.parametrize("queue, seconds", [({"created_at": "2026-07-16T06:30:00Z"}, [80, 90, 110]), ({}, [90, 110])])
+def test_savings_count_the_starts_of_this_campaign_only(campaign, tmp_path, queue, seconds):
+    state = campaign[0]
+    jobs = [dict(job, allocation_id=None) for job in genfig.load_attempts(state)[:3]]
+    pool = state / "metrics/servers/node-A/carla_pool.jsonl"
+    start = json.loads(pool.read_text().splitlines()[1])
+    with pool.open("a") as target:
+        for taken, ready in (("2026-07-15T07:00:00+00:00", 500), ("2026-07-16T06:40:00+00:00", 80), ("2026-07-17T07:00:00+00:00", 600)):
+            target.write(json.dumps(dict(start, ts=taken, ready_seconds=ready, slurm_job_id=None)) + "\n")
+    pool.write_text("".join(pool.read_text().splitlines(True)[1:]))
+    for folder in (state, state / "previous_queues/20260720T080000Z"):      # as `reset` leaves the earlier queue
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "completed_jobs.json").write_text(json.dumps({"jobs": jobs}))
+        (folder / "job_queue.json").write_text(json.dumps(dict(queue, jobs=[])))
+        assert sorted(genfig.server_start_seconds(folder, genfig.load_attempts(folder))) == seconds
+
+
 # Only a folder called rgb/ was counted. The consolidated agent calls it rgb_<sensor>, and packs it.
 def test_frames_are_counted_loose_and_packed(campaign):
     found = genfig.collect_route_dirs(campaign[1], ["interfuser", "tcp"])
     assert [(agent, weather, genfig.count_frames(directory)) for agent, weather, _, _, directory, _ in found] == [
         ("interfuser", "2", 3), ("tcp", "10", 4)]
+
+
+# tools/unpack_shards.py keeps the archives, and every frame counted twice from then on.
+def test_unpacked_frames_are_counted_once(campaign):
+    route = campaign[1] / "tcp/weather_10/map_01/routes_town01_tiny"
+    unpack = Path(genfig.__file__).parent / "tools/unpack_shards.py"
+    subprocess.run([sys.executable, str(unpack), str(route)], check=True, capture_output=True)
+    assert len(list((route / "rgb_rgb").glob("*.png"))) == 4 == genfig.count_frames(route)
+    (route / "rgb_rgb/99.png").write_bytes(png("yellow"))
+    assert genfig.count_frames(route) == 5
 
 
 # The routes were looked for beside the maps instead of inside them: "No images found".
@@ -126,6 +157,35 @@ def test_topology_scores_from_the_queue_and_from_a_harvest(campaign, tmp_path):
     assert list(scores[["weather", "route", "score"]].iloc[0]) == [14, "routes_town01_tiny.xml", 55.5]
 
 
+# Simulator crashes were drawn as driving with score 0, and a repeated job as the mean of its attempts.
+def test_topology_map_leaves_out_what_was_not_driven(campaign, tmp_path):
+    harvest = tmp_path / "per_route_results.csv"
+    harvest.write_text("agent,route_file,town,weather,status,score_composed\n"
+                       "tcp,routes_town01_tiny.xml,01,0,Completed,80\n"
+                       "tcp,routes_town01_tiny.xml,01,0,Failed - Simulation crashed,0\n"
+                       "tcp,routes_town01_tiny.xml,01,14,Failed - Simulation crashed,0\n"
+                       "tcp,routes_town01_tiny.xml,01,14,Failed - Agent timed out,20\n"
+                       "tcp,routes_town02_tiny.xml,02,14,Failed - Simulation crashed,0\n")
+    scores = genfig.load_scores(harvest, campaign[0])
+    assert list(zip(scores["map"], scores["weather"], scores["score"])) == [(1, 0, 80), (1, 14, 20)]
+
+    job = {"agent": "tcp", "route": "routes_town01_tiny.xml", "town": "01", "route_statuses": ["Completed"], "status": "failed"}
+    crashed = dict(job, route_statuses=["Failed - Simulation crashed"], score_composed=0.0)
+    (campaign[0] / "completed_jobs.json").write_text(json.dumps({"jobs": [
+        dict(job, id=1, weather=1, score_composed=20.0), dict(job, id=1, weather=1, score_composed=60.0, status="completed"),
+        dict(job, id=2, weather=2, score_composed=30.0), dict(job, id=2, weather=2, score_composed=50.0), dict(crashed, id=2, weather=2),
+        dict(crashed, id=3, weather=3)]}))
+    scores = genfig.load_scores(None, campaign[0])
+    assert list(zip(scores["weather"], scores["score"])) == [("1", 60.0), ("2", 50.0)]
+
+
+# The map was drawn from the job scores instead, and the exit status was 0.
+def test_mistyped_scores_file_is_reported(campaign, tmp_path, monkeypatch, capsys):
+    assert draw(monkeypatch, tmp_path, campaign, "--only", "topology", "--scores", "per_route_result.csv") == 1
+    assert "there is no per_route_result.csv" in capsys.readouterr().out
+    assert list((tmp_path / "figures").iterdir()) == []
+
+
 def test_every_figure_is_drawn_once(campaign, tmp_path, monkeypatch, capsys):
     assert draw(monkeypatch, tmp_path, campaign) == 0
     drawn = {path.name for path in (tmp_path / "figures").glob("*.png")}
@@ -152,13 +212,14 @@ def test_figures_without_data_are_not_drawn(campaign, tmp_path, monkeypatch, cap
 # The score was looked for in metadata.json, where the agent does not write it.
 def test_topology_map_reads_the_scores_of_the_results(tmp_path, monkeypatch):
     dataset = tmp_path / "dataset"
-    for path, scores in (("tcp/weather_0/map_01/routes_town01_tiny", (10, 30)), ("tcp/weather_14/map_01/routes_town01_tiny", (50,)),
-                         ("tcp/weather_2/map_01/routes_town01_tiny", ()), ("lav/weather_0/map_10/routes_town10_short", (70,)),
+    for path, scores in (("tcp/weather_0/map_01/routes_town01_tiny", (10, 30, 0)), ("tcp/weather_14/map_01/routes_town01_tiny", (50,)),
+                         ("tcp/weather_2/map_01/routes_town01_tiny", ()), ("tcp/weather_5/map_01/routes_town01_tiny", (0,)), ("lav/weather_0/map_10/routes_town10_short", (70,)),
                          (".previous_attempts/a1/tcp/weather_3/map_01/routes_town01_tiny", (90,))):
         (dataset / path).mkdir(parents=True)
         (dataset / path / "metadata.json").write_text('{"agent": "tcp", "mean_brake_score": 1}')
         (dataset / path / "results.json").write_text(json.dumps({"_checkpoint": {"records": [
-            {"scores": {"score_composed": score}} for score in scores]}}))
+            {"status": "Completed" if score else "Failed - Simulation crashed", "scores": {"score_composed": score}}
+            for score in scores]}}))
     monkeypatch.setattr(sys, "argv", ["topo_map.py", "--dataset-root", str(dataset), "--outdir", str(tmp_path / "out")])
     topo_map.main()
     with (tmp_path / "out/topology_scores.csv").open(newline="") as source:

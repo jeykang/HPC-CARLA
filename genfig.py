@@ -25,7 +25,8 @@ from PIL import Image
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from tools.attempt_history import epoch
+from tools.attempt_history import CLOCK_SLACK_SEC, epoch, metrics_root, queue_record
+from tools.classify_outcomes import is_driving_outcome
 
 # ---------------------------
 # Utilities
@@ -265,17 +266,24 @@ def fig06_throughput_scaling(state_root: Path, outdir: Path, worker_grid=(1,2,4,
 # ---------------------------
 
 def server_start_seconds(state_root: Path, attempts):
-    """How long each server took that came up for these attempts. carla_server_manager.py records
+    """How long each server took that came up for this campaign. carla_server_manager.py records
     every start, and the record outlives a `reset`."""
-    allocations = {str(a["allocation_id"]) for a in attempts if a.get("allocation_id")}
+    record, end = queue_record(state_root/"job_queue.json"), float("inf")
+    begin = record.created or (record.first_start or 0) - CLOCK_SLACK_SEC
+    if record.last_end:
+        end = record.last_end + CLOCK_SLACK_SEC
+    # Attempts outside SLURM, and those before 2026-11-30, are on record without an allocation.
+    allocations = {str(a.get("allocation_id") or "") for a in attempts}
     seconds = []
-    for pool in (state_root/"metrics"/"servers").glob("*/carla_pool.jsonl"):
+    for pool in (metrics_root(state_root)/"metrics"/"servers").glob("*/carla_pool.jsonl"):
         for line in pool.read_text(errors="ignore").splitlines():
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
-            if allocations and str(event.get("slurm_job_id")) not in allocations:
+            if "" not in allocations and str(event.get("slurm_job_id")) not in allocations:
+                continue
+            if not begin <= (epoch(event.get("ts")) or 0) <= end:
                 continue
             if event.get("event") == "boot" and event.get("listening") and event.get("ready_seconds"):
                 seconds.append(float(event["ready_seconds"]))
@@ -301,13 +309,14 @@ def fig07_persistence_savings(state_root: Path, outdir: Path):
 # ---------------------------
 
 def count_frames(route_dir: Path) -> int:
-    """Images per camera of a job, loose and packed. (All cameras of an agent save the same frames.)"""
-    count = Counter()
+    """Images per camera of a job, loose and packed. (All cameras of an agent save the same frames.)
+    tools/unpack_shards.py keeps the archives, so a loose image can be the copy of a packed one."""
+    packed = [member.name for shard in shards(route_dir) for _, _, member in packed_images(shard)]
+    count, names = Counter(name.partition("/")[0] for name in packed), set(packed)
     for folder in camera_folders(route_dir):
         with os.scandir(folder) as entries:     # no stat calls
-            count[folder.name] += sum(e.name.lower().endswith(".png") for e in entries)
-    for shard in shards(route_dir):
-        count.update(folder for folder, _, _ in packed_images(shard))
+            count[folder.name] += sum(e.name.lower().endswith(".png") and f"{folder.name}/{e.name}" not in names
+                                      for e in entries)
     return max(count.values(), default=0)
 
 def collect_route_dirs(dataset_root: Path, agents):
@@ -454,8 +463,12 @@ def table02_hardware_config(outdir: Path):
 
 def load_scores(scores_csv: Path, state_root: Path):
     rows = []
-    if scores_csv and scores_csv.exists():
+    if scores_csv:
+        if not scores_csv.exists():
+            raise NoData(f"there is no {scores_csv}")
         df = pd.read_csv(scores_csv)
+        if "status" in df:      # the 0 of a simulator crash is no driving score
+            df = df[df["status"].map(is_driving_outcome)]
         # The harvest (tools/harvest_results.py) has them under these names
         df = df.rename(columns={old: new for old, new in (("town","map"),("route_file","route"),("score_composed","score"))
                                 if old in df and new not in df})
@@ -466,10 +479,15 @@ def load_scores(scores_csv: Path, state_root: Path):
         df = df.rename(columns={lower[c]:c for c in need})
         rows = df.to_dict(orient="records")
     else:
+        jobs = {}       # one attempt of each: the one that completed it, otherwise the last
         for j in load_attempts(state_root):
-            if j.get("score_composed") is not None:
-                rows.append({"agent": j["agent"], "weather": str(j["weather"]), "map": j.get("town") or "",
-                             "route": j["route"], "score": float(j["score_composed"])})
+            job = j.get("id"), j["agent"], j["weather"], j["route"]
+            if any(map(is_driving_outcome, j.get("route_statuses") or ["Completed"])) and j.get("score_composed") is not None \
+                    and (j.get("status") == "completed" or jobs.get(job, {}).get("status") != "completed"):
+                jobs[job] = j
+        for j in jobs.values():
+            rows.append({"agent": j["agent"], "weather": str(j["weather"]), "map": j.get("town") or "",
+                         "route": j["route"], "score": float(j["score_composed"])})
     return pd.DataFrame(rows)
 
 def topology_3d(scores_df: pd.DataFrame, outdir: Path, agent=None):
@@ -517,7 +535,8 @@ def main():
     ap.add_argument("--agents", nargs="*", default=[], help="Agent subfolders (default: all under dataset/)")
     ap.add_argument("--scores", type=Path, default=None,
                     help="CSV with the scores for the topology map: per_route_results.csv of tools/harvest_results.py, "
-                         "or columns agent,weather,map,route,score (default: the job scores in completed_jobs.json)")
+                         "or columns agent,weather,map,route,score (default: the job scores in completed_jobs.json, "
+                         "in which a route counts as 0 if the simulator crashed)")
     ap.add_argument("--agent-for-mosaic", default=None)
     ap.add_argument("--max-tree-depth", type=int, default=5)
     ap.add_argument("--workers", nargs="*", type=int, default=[1,2,4,8,16])

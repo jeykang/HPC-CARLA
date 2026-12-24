@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import classify_outcomes as co          # noqa: E402
 import verification_report as vr         # noqa: E402
-from attempt_history import CLOCK_SLACK_SEC, epoch, queue_record  # noqa: E402
+from attempt_history import CLOCK_SLACK_SEC, epoch, metrics_root, queue_record  # noqa: E402
 from metrics_streams import samples, streams  # noqa: E402
 
 CATS = ("valid_pass", "valid_fail", "agent_error", "infra_fail", "ran_no_metrics")
@@ -110,19 +110,16 @@ def t_sim_ratio(rows, outdir):
 
 def t_gpu_util(state_root, outdir, all_campaigns=False):
     """GPU utilization / memory / power distribution while the campaign ran (feeds the utilization figure)."""
-    state_root = Path(state_root).resolve()
-    record = queue_record(state_root / "job_queue.json")
+    record = queue_record(Path(state_root) / "job_queue.json")
     first, last = float("-inf"), float("inf")
     if not all_campaigns:
         first = record.first_start - CLOCK_SLACK_SEC if record.first_start is not None else first
         last = record.last_end + CLOCK_SLACK_SEC if record.last_end is not None else last
-    if state_root.parent.name == "previous_queues":     # `reset` moves the queue, not the metrics
-        state_root = state_root.parent.parent
     fields = ("util_sm", "tempC", "power_W")
     acc = {k: [] for k in fields}
     mem_pct = []
     n = 0
-    for _, stream in streams(state_root, "gpu"):
+    for _, stream in streams(metrics_root(state_root), "gpu"):
         for d in samples(stream):
             taken = epoch(d.get("ts"))
             if taken is None or not first <= taken <= last:

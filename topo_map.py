@@ -28,13 +28,16 @@ matplotlib.use("Agg")
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401 (needed for 3D)
 import matplotlib.pyplot as plt
 
+from tools.classify_outcomes import is_driving_outcome
+
 ROUTE_RE = re.compile(r"routes_(town(\d+))_(long|short|tiny)", re.IGNORECASE)
 
 def job_score(results_path: Path) -> Optional[float]:
-    """The mean composed driving score of the routes a job recorded, as in completed_jobs.json."""
+    """The mean composed driving score of the routes that a job drove. The 0 of a simulator crash is no driving score."""
     try:
         records = json.loads(results_path.read_text(encoding="utf-8"))["_checkpoint"]["records"]
-        return float(np.mean([r["scores"]["score_composed"] for r in records])) if records else None
+        scores = [r["scores"]["score_composed"] for r in records if is_driving_outcome(r["status"])]
+        return float(np.mean(scores)) if scores else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

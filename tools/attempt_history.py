@@ -39,8 +39,9 @@ def stamp(seconds):
 class QueueRecord:
     """What a queue and its history have on record about the attempts made for it."""
 
-    def __init__(self, rows=(), campaign_id=None):
+    def __init__(self, rows=(), campaign_id=None, created=None):
         self.campaign_id = campaign_id
+        self.created = created
         self.attempts = set()
         starts, ends, running = [], [], False
         for row in rows:
@@ -59,7 +60,7 @@ class QueueRecord:
 def queue_record(queue_path):
     """Read the record of `job_queue.json` and the `completed_jobs.json` beside it."""
     queue_path = Path(queue_path)
-    rows, campaign = [], None
+    rows, campaign, created = [], None, None
     for path in (queue_path.parent / "completed_jobs.json", queue_path):
         try:
             data = json.loads(path.read_text())
@@ -67,11 +68,17 @@ def queue_record(queue_path):
             continue
         if isinstance(data, dict):
             if path == queue_path:
-                campaign = data.get("campaign_id") or None
+                campaign, created = data.get("campaign_id") or None, epoch(data.get("created_at"))
             data = data.get("jobs")
         if isinstance(data, list):
             rows.extend(data)
-    return QueueRecord(rows, campaign)
+    return QueueRecord(rows, campaign, created)
+
+
+def metrics_root(state_root):
+    """The folder that holds a queue's metrics/. `reset` moves the queue to previous_queues/<time>/, not the metrics."""
+    state_root = Path(state_root).resolve()
+    return state_root.parent.parent if state_root.parent.name == "previous_queues" else state_root
 
 
 def written_before_queue(record, manifest, checkpoint=None, slack=CLOCK_SLACK_SEC):

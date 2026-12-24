@@ -622,7 +622,8 @@ agents. **None of them has run on a cluster yet.**
 - **Figures.** `genfig.py` looked for durations, images and scores under names that nothing writes. Its
   throughput figure showed one job of an hour for any number of GPUs, and the sensor mosaic and the
   topology map were empty. These three images are removed from `paper_figures/`. A figure without data is
-  not drawn any more. See *Figure generation* in [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md) (§10).
+  not drawn any more. The topology maps, also that of `topo_map.py`, leave out simulator crashes, which were
+  drawn as driving with score 0. See *Figure generation* in [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md) (§10).
 
 *Running jobs*
 
