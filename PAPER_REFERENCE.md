@@ -392,7 +392,7 @@ use the `sensor_tick` in the YAML files.
 - Input: 900×256 RGB (no resize/crop — full resolution fed directly)
 - Output: 1000-dim embedding (`feature_emb`) + spatial features `cnn_feature` (8×29×512)
 
-**State head:** Linear(9→128) → ReLU → Linear(128→128)
+**State head:** Linear(9→128) → ReLU → Linear(128→128) → ReLU
 - State vector: `[speed/12, target_x, target_y, cmd_one_hot(6)]`, shape (1, 9)
 
 **Trajectory path (waypoint prediction):**

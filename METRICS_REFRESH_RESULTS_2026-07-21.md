@@ -176,7 +176,8 @@ sign. **Does not support the prune assumption.**
 > strong a correlation (999 deals). In simulations without an effect 0 to 10% of these p-values are below
 > 0.05, and failure rates that rise clearly with difficulty were found in 90 to 98%. The weather part is
 > compared within each agent and route, because the sweep did not drive the same routes in every weather.
-> For this sweep, with 27 route files:
+> For this sweep, with 27 route files (22 without the crashes, which are all of the drives in Town06 and
+> Town10HD):
 >
 > | population | ρ as above, p | ρ (p) with today's scenario files, crashes left out |
 > |---|---:|---:|
@@ -247,7 +248,7 @@ Roach. Full table written to `paper_artifacts/sensitivity_matrix.md`.
 > [−0.05, 0.26], and `road_water`, `cloud` and `fog` are 0.00 with intervals of up to ±0.19. The 0.50
 > [0.35, 0.66] quoted in [`README.md`](README.md#l40s-cross-hardware-run) came from the July model, which had
 > no constant, counted simulator crashes as failures and had axes for the routes as well. Leaving out only
-> the constant gives 0.23 [0.14, 0.31].
+> the constant gives 0.23 [−0.11, 0.57].
 >
 > The failure shares show the same without a model (driving outcomes of the same harvest; intervals
 > from a bootstrap over routes):
