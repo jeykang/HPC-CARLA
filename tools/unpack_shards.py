@@ -21,6 +21,10 @@ that is already there, have different frames of the same name, nothing is unpack
 from that directory and its shards are kept: one frame would replace the other.
 Unpack such shards one by one into directories of their own (tar -xf).
 
+One file per route is left out in data that was collected before 2026-12-24. The
+evaluator read the speed once before the first tick of a route, and that reading has
+the number of the last frame of the route before (`measurements/<frame>.json`).
+
 Usage:
   # one route
   python3 tools/unpack_shards.py dataset/tcp/weather_0/map_01/routes_town01_tiny
@@ -30,7 +34,9 @@ Usage:
   python3 tools/unpack_shards.py --recursive --purge dataset
 """
 import argparse
+import json
 import os
+import re
 import sys
 import tarfile
 
@@ -54,7 +60,41 @@ def _members(tar, route_dir, verbose=False):
             print("  ! skipping unsafe member: %s" % member.name)
 
 
-def _clash(route_dir, paths):
+def _misplaced(route_dir, paths):
+    """(shard, name) of every reading that was made before the first tick of its route.
+
+    Such a reading is the first of its sensor in a shard, the pictures and points beside it
+    begin with a later frame, and its time is not later than that of the reading before: the
+    clock starts anew with a route. Where the clock goes on, a reading that is a frame behind
+    the others belongs to the shard before, whose last frame it has.
+    """
+    found, clock = set(), {}
+    for path in paths:
+        readings, others = {}, []
+        with tarfile.open(path) as tar:
+            for member, _dest in _members(tar, route_dir):
+                name = re.fullmatch(r"(.+)/(\d+)\.(\w+)", member.name)
+                if name and name[3] == "json":
+                    readings.setdefault(name[1], []).append((int(name[2]), member))
+                elif name:
+                    others.append(int(name[2]))
+
+            def time_of(member):
+                try:
+                    return float(json.loads(tar.extractfile(member).read())["_timestamp"])
+                except (ValueError, KeyError, TypeError):
+                    return None
+
+            for sensor, files in readings.items():
+                files.sort(key=lambda file: file[0])
+                (frame, first), began = files[0], time_of(files[0][1])
+                before, clock[sensor] = clock.get(sensor), time_of(files[-1][1])
+                if others and frame < min(others) and None not in (began, before) and began <= before:
+                    found.add((path, first.name))
+    return found
+
+
+def _clash(route_dir, paths, left_out):
     """Name of a frame that exists with two different contents, or None."""
     def content(path, name):
         with tarfile.open(path) as tar:
@@ -64,6 +104,8 @@ def _clash(route_dir, paths):
     for path in paths:
         with tarfile.open(path) as tar:
             for member, dest in _members(tar, route_dir):
+                if (path, member.name) in left_out:
+                    continue
                 if dest in source:
                     if content(source[dest], member.name) != tar.extractfile(member).read():
                         return member.name
@@ -86,7 +128,8 @@ def unpack_route(route_dir, purge=False, verbose=True):
     if not shards:
         return 0
     paths = [os.path.join(shard_dir, name) for name in shards]
-    clash = _clash(route_dir, paths)
+    left_out = _misplaced(route_dir, paths)
+    clash = _clash(route_dir, paths, left_out)
     if clash:
         print("NOT unpacked: %s has different frames named %s" % (route_dir, clash))
         return None
@@ -94,6 +137,8 @@ def unpack_route(route_dir, purge=False, verbose=True):
     for path in paths:
         with tarfile.open(path) as tar:
             for member, dest in _members(tar, route_dir, verbose):
+                if (path, member.name) in left_out:
+                    continue
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 part = dest + ".part"       # an interrupted run leaves no half frame under its name
                 with tar.extractfile(member) as src, open(part, "wb") as out:
@@ -101,7 +146,9 @@ def unpack_route(route_dir, purge=False, verbose=True):
                 os.replace(part, dest)
                 n_files += 1
     if verbose:
-        print("unpacked %-55s %5d files from %2d shards" % (route_dir, n_files, len(shards)))
+        print("unpacked %-55s %5d files from %2d shards%s" % (
+            route_dir, n_files, len(shards),
+            "; left out, read before the first tick of a route: %d" % len(left_out) if left_out else ""))
     if purge:
         for name in shards:
             try:

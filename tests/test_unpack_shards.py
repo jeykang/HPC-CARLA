@@ -1,6 +1,7 @@
 """tools/unpack_shards.py: back from tar shards to one file per frame."""
 
 import io
+import json
 import sys
 import tarfile
 from pathlib import Path
@@ -49,6 +50,28 @@ def test_two_routes_with_the_same_frame_numbers(unpack, capsys):
     assert unpack({"rgb/000001.png": b"route 1"}, {"rgb/000000.png": b"x", "rgb/000001.png": b"route 2"}) == 1
     assert (unpack.files(), unpack.shards()) == ({}, 2)
     assert "different frames named rgb/000001.png" in capsys.readouterr().out
+
+
+# Until 2026-12-24 the first speed of every route but the first was read before the route's first
+# tick. It has the number of the last frame of the route before, and the speeds after it are a tick
+# late. Every job of several routes looks like this, and it must be unpacked nevertheless: each frame
+# with its own speed, or with none if there is none (8 and 12: the route ended before that).
+def test_a_speed_from_before_the_first_tick_of_a_route_is_left_out(unpack, capsys):
+    def shard(pictures, speeds):        # speeds: {frame: (seconds since the route began, speed)}
+        return {**{f"rgb/{frame:06d}.png": b"%d" % frame for frame in pictures},
+                **{f"measurements/{frame:06d}.json": json.dumps({"speed": speed, "_timestamp": time}).encode()
+                   for frame, (time, speed) in speeds.items()}}
+
+    first = shard([1, 2], {1: (0.05, 7), 2: (0.1, 8)})
+    second = [shard([5, 6], {2: (0.05, 0), 5: (0.1, 3)}), shard([7, 8], {6: (0.15, 4), 7: (0.2, 5)})]
+    third = shard([11, 12], {8: (0.05, 0), 11: (0.1, 9)})
+    assert unpack(first, *second, third) == 0
+    files = unpack.files()
+    assert {name: json.loads(files[name])["speed"] for name in sorted(files) if name.startswith("meas")} == {
+        f"measurements/{frame:06d}.json": speed for frame, speed in {1: 7, 2: 8, 5: 3, 6: 4, 7: 5, 11: 9}.items()}
+    assert sorted(name for name in files if name.startswith("rgb")) == [
+        f"rgb/{frame:06d}.png" for frame in (1, 2, 5, 6, 7, 8, 11, 12)]
+    assert unpack.shards() == 0 and "read before the first tick of a route: 2" in capsys.readouterr().out
 
 
 def test_file_that_is_already_there_is_not_replaced(unpack):

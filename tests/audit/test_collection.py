@@ -4,13 +4,14 @@ import errno
 import os
 import sys
 import tarfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import yaml
-from audit_support import ROOT, expect
+from audit_support import ROOT, expect, wait_until
 
 
 def archived_payloads(destination):
@@ -217,6 +218,83 @@ def test_incomplete_sensor_of_an_agent_class_is_the_agents_fault(sensor_types, s
         wrapper.validate_sensor_configuration([sensor], track, "SENSORS")
     complete = dict(sensor, **{key: 0.0 for key in missing.split(", ")})
     wrapper.validate_sensor_configuration([complete], track, "SENSORS")
+
+
+@pytest.fixture
+def evaluator_sensors():
+    """The evaluator's own sensor readers and its clock, importable without CARLA."""
+    pytest.importorskip("numpy")
+    tree = SimpleNamespace(behaviour=SimpleNamespace(Behaviour=object))
+    provider = SimpleNamespace(CarlaDataProvider=Mock())
+    with patch.dict(sys.modules, {"carla": MagicMock(), "py_trees": tree,
+                                  "srunner.scenariomanager.carla_data_provider": provider}):
+        for name in ("srunner.scenariomanager.timer", "leaderboard.envs.sensor_interface"):
+            sys.modules.pop(name, None)
+        import leaderboard.envs.sensor_interface as module
+
+        yield module
+
+
+class Route:
+    """A car on one route of a route file, with a GNSS receiver and a speedometer. It drives as
+    many metres per second as the number of the frame."""
+
+    def __init__(self, module, frame):
+        self.module, self.clock, self.frame = module, module.GameTime, frame
+        self.clock.restart()
+        self.interface = module.SensorInterface()
+        self.interface._queue_timeout = 2
+        car = SimpleNamespace(
+            get_velocity=lambda: SimpleNamespace(x=float(self.frame), y=0.0, z=0.0),
+            get_transform=lambda: SimpleNamespace(rotation=SimpleNamespace(pitch=0.0, yaw=0.0)))
+        self.reader = module.SpeedometerReader(car, 20.0)
+        for tag in ("speed", "gps"):
+            self.interface.register_sensor(tag, "sensor", None)
+        self.reader.listen(lambda value: self.interface.update_sensor("speed", value.data, value.frame))
+
+    def tick(self):
+        """The simulator's next frame, then the evaluator's step. Returns what the agent is given."""
+        self.frame += 1
+        self.clock.on_carla_tick(SimpleNamespace(frame=self.frame, delta_seconds=0.05000000074505806,
+                                                 elapsed_seconds=self.frame * 0.05))
+        self.interface.update_sensor("gps", "position", self.frame)
+        return {tag: (frame, data) for tag, (frame, data) in self.interface.get_data().items()}
+
+
+# The evaluator reads the speed in a thread of its own. From the second route of a file on, the thread
+# sent a value before the first tick, with the number of the last frame of the route before. It stayed
+# ahead in the queue: the agent got every speed a tick late, for a part of the route or all of it, and
+# two frames of a job had the same name.
+def test_every_speed_is_that_of_its_tick(evaluator_sensors):
+    frame = 0
+    for _ in range(3):
+        route = Route(evaluator_sensors, frame)
+        time.sleep(0.05)                # the maps and the scenarios are loaded; the thread runs
+        for _ in range(4):
+            given = route.tick()
+            assert given == {"gps": (route.frame, "position"), "speed": (route.frame, {"speed": route.frame})}
+        route.reader.destroy()
+        frame = route.frame + 300
+
+
+# Whatever the thread is held up by, the next tick has a speed: the evaluator waits ten seconds for one
+# and then takes its absence for a crash of the simulator.
+def test_no_tick_goes_without_a_speed(evaluator_sensors):
+    route = Route(evaluator_sensors, 0)
+    route.tick()
+    sent = []
+
+    def slow(value):                    # the evaluator is a tick ahead before the thread goes on
+        sent.append(value.frame)
+        if len(sent) == 1:
+            route.clock.on_carla_tick(SimpleNamespace(frame=3, delta_seconds=0.05000000074505806,
+                                                      elapsed_seconds=0.15))
+
+    route.reader.listen(slow)
+    route.clock.on_carla_tick(SimpleNamespace(frame=2, delta_seconds=0.05000000074505806, elapsed_seconds=0.1))
+    wait_until(lambda: len(sent) == 2, 2)
+    route.reader.destroy()
+    assert sent == [2, 3]
 
 
 # Audit #19: the summary counts only persisted camera frames.

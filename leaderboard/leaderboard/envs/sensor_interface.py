@@ -53,6 +53,8 @@ class BaseReader(object):
         self._reading_frequency = reading_frequency
         self._callback = None
         self._run_ps = True
+        # Until the first tick of this route, the clock stands at the last frame of the route before.
+        self._last_frame = GameTime.get_frame()
         self.run()
 
     def __call__(self):
@@ -60,21 +62,24 @@ class BaseReader(object):
 
     @threaded
     def run(self):
-        first_time = True
-        latest_time = GameTime.get_time()
+        """
+        Sends one measurement in the first tick, whatever the frequency, and then one per period.
+
+        The agent takes one measurement of every sensor per tick, in the order in which they were
+        sent. One that is sent before the first tick makes all that follow a tick late, and after
+        one that is left out the agent waits for the next in vain. The clock may move on while a
+        measurement is sent, so the period starts at the time that the measurement is for.
+        """
+        latest_time = None
         while self._run_ps:
-            if self._callback is not None:
-                current_time = GameTime.get_time()
-
-                # Second part forces the sensors to send data at the first tick, regardless of frequency
-                if current_time - latest_time > (1 / self._reading_frequency) \
-                        or (first_time and GameTime.get_frame() != 0):
-                    self._callback(GenericMeasurement(self.__call__(), GameTime.get_frame()))
-                    latest_time = GameTime.get_time()
-                    first_time = False
-
-                else:
-                    time.sleep(0.001)
+            frame, current_time = GameTime.get_frame(), GameTime.get_time()
+            if self._callback is None or frame == self._last_frame:
+                time.sleep(0.001)
+                continue
+            self._last_frame = frame
+            if latest_time is None or current_time - latest_time > (1 / self._reading_frequency):
+                latest_time = current_time
+                self._callback(GenericMeasurement(self.__call__(), frame))
 
     def listen(self, callback):
         # Tell that this function receives what the producer does.
