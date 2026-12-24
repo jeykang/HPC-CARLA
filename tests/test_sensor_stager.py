@@ -14,10 +14,14 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "leaderboard"))
 
+from team_code import sensor_stager  # noqa: E402
 from team_code.sensor_stager import SensorStager  # noqa: E402
 
 
@@ -101,6 +105,54 @@ def test_unusable_stage_root_disables_staging():
         assert stager.dir_for("rgb_front") == os.path.join(final_dir, "rgb_front")
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def _stage_dir(stage_root, name, days_old, unpublished=False):
+    """A directory in the stage root with a frame of 10 bytes that was written so long ago."""
+    folder = os.path.join(stage_root, name, "rgb_front")
+    os.makedirs(folder)
+    with open(os.path.join(folder, "000001.png"), "w") as f:
+        f.write("ten bytes.")
+    written = [folder, os.path.dirname(folder)]
+    if unpublished:
+        written.insert(0, os.path.join(stage_root, name, ".unpublished"))
+        open(written[0], "w").close()
+    for path in written:
+        os.utime(path, (time.time() - days_old * 86400,) * 2)
+
+
+def _left_in_stage_root(room):
+    """Which directories are still there after a route has started, if frames of so many
+    bytes fit beside the drives."""
+    root, final_dir, stage_root = _workdir()
+
+    def usage(path):
+        kept = sum(1 for name in os.listdir(path) if ".recovery-" in name)
+        return SimpleNamespace(free=room - 10 * kept)
+
+    try:
+        _stage_dir(stage_root, "job_1.recovery-aa", days_old=3)
+        _stage_dir(stage_root, "job_2", days_old=2)
+        _stage_dir(stage_root, "job_3", days_old=2, unpublished=True)
+        _stage_dir(stage_root, "job_4.recovery-bb", days_old=0.1)
+        _stage_dir(stage_root, "job_5", days_old=0.1)          # another GPU of this node
+        _stage_dir(stage_root, ".storage_errors", days_old=9)
+        with patch.object(sensor_stager.shutil, "disk_usage", usage):
+            stager = SensorStager(final_dir, stage_root=stage_root)
+        assert stager.enabled and os.path.isdir(stager.stage)
+        return sorted(name.split("-")[0] for name in os.listdir(stage_root) if name != os.path.basename(stager.stage))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# Frames that could not be saved stay on the node, by default in its memory, and so did
+# the stages of jobs whose allocation ended. Nothing ever deleted them.
+def test_leftovers_make_room_for_the_drives():
+    in_use = [".storage_errors", "job_5"]
+    assert _left_in_stage_root(room=60) == sorted(in_use + ["job_1.recovery", "job_3.recovery", "job_4.recovery"])
+    assert _left_in_stage_root(room=59) == sorted(in_use + ["job_3.recovery", "job_4.recovery"])
+    assert _left_in_stage_root(room=20) == sorted(in_use + ["job_4.recovery"])
+    assert _left_in_stage_root(room=0) == in_use
 
 
 def _run_all():

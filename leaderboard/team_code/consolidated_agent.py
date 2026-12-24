@@ -28,6 +28,7 @@ preserving near-original behaviour for InterFuser, LAV, TCP, etc.
 """
 
 import gc
+import io
 import os
 import json
 import time
@@ -631,6 +632,13 @@ class ConsolidatedAgent(AutonomousAgent):
                   % (count, message), flush=True)
         if count == 1:
             self._write_storage_note()
+        elif storage_error_note is not None and getattr(self, "save_path", None):
+            # When nothing can be saved at all, only a note that keeps changing
+            # tells carla_watchdog.sh that the drive goes on.
+            try:
+                os.utime(storage_error_note(self.save_path))
+            except OSError:
+                pass
 
     def _write_storage_note(self) -> None:
         """Write the storage-error note (best-effort); nothing when there were none.
@@ -638,6 +646,8 @@ class ConsolidatedAgent(AutonomousAgent):
         Two copies: next to the data, as the record, and on node-local storage
         (beside the sensor stage, which the scheduler on this node can read),
         because a note written to the failing filesystem may not land either.
+        A full disk often still takes an empty file: the note then says that
+        writes failed, only not which.
         """
         count = int(getattr(self, "_storage_errors", 0) or 0)
         save_path = getattr(self, "save_path", None)
@@ -669,14 +679,18 @@ class ConsolidatedAgent(AutonomousAgent):
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         for path in paths:
+            tmp = "%s.%d.tmp" % (path, os.getpid())
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                tmp = "%s.%d.tmp" % (path, os.getpid())
+                open(path, "a").close()
                 with open(tmp, "w") as f:
                     json.dump(note, f, indent=2)
                 os.replace(tmp, path)
             except OSError:
-                pass
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _coerce_control(self, control) -> carla.VehicleControl:
         """Coerce pipeline/agent output into carla.VehicleControl.
@@ -917,26 +931,28 @@ class ConsolidatedAgent(AutonomousAgent):
         if not self.collect_data or self.save_path is None:
             return
 
-        for sensor_id, (frame, raw) in input_data.items():
-            if sensor_id not in self.sensor_data_paths:
-                # This can happen if the sensor list was overridden by the
-                # agent; in that case, we lazily create a directory.
-                sensor_type = self._sensor_type_by_id.get(sensor_id, "")
-                folder_name = self._get_sensor_folder_name(sensor_type, sensor_id)
-                self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
+        try:
+            for sensor_id, (frame, raw) in input_data.items():
+                if sensor_id not in self.sensor_data_paths:
+                    # This can happen if the sensor list was overridden by the
+                    # agent; in that case, we lazily create a directory.
+                    sensor_type = self._sensor_type_by_id.get(sensor_id, "")
+                    folder_name = self._get_sensor_folder_name(sensor_type, sensor_id)
+                    self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
 
-            sensor_dir = self.sensor_data_paths[sensor_id]
-            if self._save_single_sensor(sensor_id, sensor_dir, frame, raw, timestamp):
+                sensor_dir = self.sensor_data_paths[sensor_id]
+                self._save_single_sensor(sensor_id, sensor_dir, frame, raw, timestamp)
                 self._frames_saved_by_sensor[sensor_id] = self._frames_saved_by_sensor.get(sensor_id, 0) + 1
 
-            # Optional: extensions can save additional representations.
-            self._call_extension_hook("on_save_sensor", sensor_id, sensor_dir, frame, raw, timestamp)
-
-        # One tick complete: let the stager roll a tar shard to /scratch every
-        # shard_size ticks (turns the per-frame small-file storm into a few large
-        # sequential writes — WekaFS-friendly; see sensor_stager.py).
-        if self._stager is not None:
-            self._stager.after_tick()
+                # Optional: extensions can save additional representations.
+                self._call_extension_hook("on_save_sensor", sensor_id, sensor_dir, frame, raw, timestamp)
+        finally:
+            # One tick complete: let the stager roll a tar shard to /scratch every
+            # shard_size ticks (turns the per-frame small-file storm into a few large
+            # sequential writes — WekaFS-friendly; see sensor_stager.py). Also after
+            # a tick that could not be saved: a full stage is emptied by nothing else.
+            if self._stager is not None:
+                self._stager.after_tick()
 
     def _save_single_sensor(
         self,
@@ -945,31 +961,43 @@ class ConsolidatedAgent(AutonomousAgent):
         frame: int,
         raw: Any,
         timestamp: float,
-    ) -> bool:
+    ) -> None:
         """
-        Save a single sensor observation.
+        Save a single sensor observation, or raise OSError.
 
         - RGB: PNG
         - LIDAR: NPY (float32)
         - Speedometer / dict-like: JSON
         - GNSS/IMU: JSON (position / compass / accel/gyro)
         - Fallback: NPY via numpy.array(raw)
+
+        cv2.imwrite and numpy.save given a file name can leave a file that a full
+        disk cut short without a word, so the encoded frame is written here.
         """
+        def write(extension: str, data) -> None:
+            with open(os.path.join(sensor_dir, base_name + extension), "wb") as f:
+                f.write(data)
+
+        def as_npy(array) -> bytes:
+            encoded = io.BytesIO()
+            np.save(encoded, array)
+            return encoded.getvalue()
+
         # Use frame number in filename for easier alignment; timestamp is
         # kept in a small JSON sidecar if needed.
         base_name = f"{frame:06d}"
 
         # Camera-like: numpy array with shape (H, W, C)
         if isinstance(raw, np.ndarray) and raw.ndim == 3:
-            # CARLA gives BGRA; drop alpha. cv2.imwrite expects BGR — no conversion needed.
-            img_bgr = raw[:, :, :3]
-            out_path = os.path.join(sensor_dir, base_name + ".png")
-            return bool(cv2.imwrite(out_path, img_bgr))
+            # CARLA gives BGRA; drop alpha. OpenCV expects BGR — no conversion needed.
+            encoded, png = cv2.imencode(".png", raw[:, :, :3])
+            if not encoded:
+                raise OSError("no PNG could be made of %s" % sensor_id)
+            write(".png", png)
 
         # LIDAR: we assume an (N, 3 or 4) numpy array
         elif isinstance(raw, np.ndarray) and raw.ndim == 2:
-            out_path = os.path.join(sensor_dir, base_name + ".npy")
-            np.save(out_path, raw.astype(np.float32))
+            write(".npy", as_npy(raw.astype(np.float32)))
 
         # Dict-like measurements (speedometer etc.)
         elif isinstance(raw, dict):
@@ -1005,15 +1033,11 @@ class ConsolidatedAgent(AutonomousAgent):
         # Fallback: try to cast to numpy and save
         else:
             try:
-                arr = np.array(raw)
-                out_path = os.path.join(sensor_dir, base_name + ".npy")
-                np.save(out_path, arr)
+                extension, data = ".npy", as_npy(np.array(raw))
             except Exception:
                 # Last resort: write repr() for debugging
-                out_path = os.path.join(sensor_dir, base_name + ".txt")
-                with open(out_path, "w") as f:
-                    f.write(repr(raw))
-        return True
+                extension, data = ".txt", repr(raw).encode()
+            write(extension, data)
 
     # ------------------------------------------------------------------
     # Stage 3 – Inner agent loading and inference

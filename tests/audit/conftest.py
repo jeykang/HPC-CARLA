@@ -60,7 +60,7 @@ def agent_type():
     pytest.importorskip("numpy")
     dependencies = {
         "carla": MagicMock(),
-        "cv2": SimpleNamespace(imwrite=Mock(return_value=True)),
+        "cv2": SimpleNamespace(imencode=Mock(return_value=(True, b"png"))),
         "leaderboard.autoagents.autonomous_agent": SimpleNamespace(AutonomousAgent=object, Track=Mock()),
         "leaderboard.envs.sensor_interface": SimpleNamespace(
             CallBack=Mock(), OpenDriveMapReader=Mock(), SpeedometerReader=Mock(),

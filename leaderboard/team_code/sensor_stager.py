@@ -20,6 +20,8 @@ Design notes:
   live file on `/scratch`).
 - Bounded loss on crash: only the current partial shard (< `shard_size` ticks)
   lives on node-local storage; everything rolled is already on `/scratch`.
+- Frames whose shard could not be written stay on the node (`*.recovery-*` beside
+  the stage) for as long as they leave enough room there. See _tidy().
 - Fail-safe: if node-local staging can't be set up, `enabled` stays False and the
   caller transparently falls back to writing directly to `/scratch` (legacy path).
 
@@ -43,6 +45,7 @@ import re
 import json
 import shutil
 import tarfile
+import time
 import uuid
 
 _SHARD_RE = re.compile(r"^shard_(\d+)\.tar(\.gz)?$")
@@ -55,6 +58,7 @@ def _safe_name(path):
 
 STORAGE_ERRORS_FILE = "storage_errors.json"
 DEFAULT_STAGE_ROOT = "/dev/shm/hpc_carla_stage"
+ABANDONED_SEC = 24 * 3600       # a stage without new files for so long has no drive any more
 
 
 def storage_error_note(final_dir, stage_root=None):
@@ -89,6 +93,41 @@ def discard_partial_stage(path):
     return kept, error
 
 
+def _tidy(stage_root, log):
+    """Clear the stage root of what no drive needs. By default it is memory.
+
+    A stage without new files for a day belongs to a job that was cut off and has long
+    been run somewhere else. Frames that discard_partial_stage kept must leave as much
+    room free as they take up; the oldest go first.
+    """
+    def last_write(path):
+        return max(os.path.getmtime(p) for p in [path] + [e.path for e in os.scandir(path)])
+
+    kept = []
+    try:
+        for entry in os.scandir(stage_root):
+            path = entry.path
+            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                continue
+            if ".recovery-" not in entry.name:
+                if time.time() - last_write(path) < ABANDONED_SEC:
+                    continue
+                path, _error = discard_partial_stage(path)
+                if not path:
+                    continue
+            size = sum(os.path.getsize(os.path.join(folder, name))
+                       for folder, _dirs, names in os.walk(path) for name in names)
+            kept.append((last_write(path), path, size))
+        kept.sort()
+        while kept and sum(size for _t, _p, size in kept) > shutil.disk_usage(stage_root).free:
+            _time, path, _size = kept.pop(0)
+            log("[stager] %s is filling up; deleting the frames that an earlier attempt left in %s"
+                % (stage_root, path))
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError as exc:      # another drive may be doing the same
+        log("[stager] could not tidy up %s: %s" % (stage_root, exc))
+
+
 class SensorStager:
     def __init__(self, final_dir, stage_root="/dev/shm/hpc_carla_stage",
                  shard_size=64, compress=False, logger=None):
@@ -97,6 +136,7 @@ class SensorStager:
         self.shard_size = max(1, int(shard_size))
         self.compress = bool(compress)
         self._log = logger if callable(logger) else (lambda _m: None)
+        self.stage_root = stage_root
         self.stage = os.path.join(stage_root, _safe_name(final_dir))
         self._tick = 0
         self._shard_idx = 0
@@ -107,6 +147,7 @@ class SensorStager:
             # unique per-route stage (clear any stale leftovers from a re-run)
             discard_partial_stage(self.stage)
             os.makedirs(self.stage, exist_ok=True)
+            _tidy(stage_root, self._log)
             os.makedirs(self.shard_dir, exist_ok=True)
             self._shard_idx = self._next_shard_index()
             self.enabled = True
@@ -158,7 +199,10 @@ class SensorStager:
         tmp_path = shard_path + ".tmp"
         mode = "w:gz" if self.compress else "w"
         marker = os.path.join(self.stage, ".unpublished")
-        with open(marker, "a"):
+        try:
+            with open(marker, "a"):
+                pass
+        except OSError:     # a full stage: writing the shard is what empties it
             pass
         try:
             with tarfile.open(tmp_path, mode) as tar:
@@ -171,30 +215,29 @@ class SensorStager:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+            # The next roll tries again and clears the marker if it succeeds, so a
+            # passing error loses nothing. After a second one in a row, or when no
+            # roll follows, the marker says why: if the evaluator is killed now,
+            # storage was the cause (discard_partial_stage). Only the first error
+            # is written: a full stage could not take another.
+            again, self._shard_error = bool(self._shard_error), self._shard_error or str(exc)
+            if again or final:
+                try:
+                    if not os.path.getsize(marker):
+                        with open(marker, "w") as f:
+                            f.write(self._shard_error)
+                except OSError:
+                    pass
             if final:
                 raise
-            # The next roll tries again and clears the marker if it succeeds, so a
-            # passing error loses nothing. After a second one in a row the marker
-            # says why: if the evaluator is killed now, storage was the cause
-            # (discard_partial_stage). Only the first error is written: a full
-            # stage could not take another.
-            if not self._shard_error:
-                self._shard_error = str(exc)
-                return
-            try:
-                if not os.path.getsize(marker):
-                    with open(marker, "w") as f:
-                        f.write(self._shard_error)
-            except OSError:
-                pass
+            _tidy(self.stage_root, self._log)
             return
         self._shard_error = ""
-        for f in files:
+        for f in files + [marker]:
             try:
                 os.unlink(f)
             except OSError:
                 pass
-        os.unlink(marker)
         self._manifest.append({"shard": shard_name, "n_files": len(files),
                                "tick_end": self._tick})
         self._log("[stager] wrote %s (%d files)" % (shard_name, len(files)))
@@ -204,16 +247,9 @@ class SensorStager:
     def finalize(self):
         if not self.enabled:
             return
-        # Move the stage out of the worker's disposable staging path first.
-        # A failed final flush then survives both worker and next-route cleanup.
-        recovery = os.path.join(os.path.dirname(self.stage), 'final-' + uuid.uuid4().hex)
-        os.rename(self.stage, recovery)
-        self.stage = recovery
-        try:
-            self._roll(final=True)
-        except OSError:
-            self._log("[stager] final flush failed; recover staged frames from " + recovery)
-            raise
+        # If this fails, or the evaluator is killed in it, the marker that _roll()
+        # leaves keeps the frames through every later cleanup (discard_partial_stage).
+        self._roll(final=True)
         manifest_path = os.path.join(self.final_dir, "shard_manifest.json")
         # Earlier routes of this job already indexed their shards here; extend
         # that index (dropping entries whose shard is gone) rather than replace it.

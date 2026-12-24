@@ -11,7 +11,8 @@
 # What it does:
 #   Monitors whether new sensor data is still being written for the job that is
 #   currently running on THIS GPU, to its dataset directory or to its stage on
-#   this node (sensor_stager.py). If nothing new appears for WATCHDOG_STALL
+#   this node (sensor_stager.py), or the agent notes that it could not write any
+#   (consolidated_agent.py). If neither happens for WATCHDOG_STALL
 #   seconds, it kills the stuck Leaderboard client and CARLA server for this
 #   GPU's port and writes the restart flag that persistent_carla_worker.sh
 #   already consumes, which brings up a fresh server and moves on.
@@ -95,20 +96,22 @@ for j in sorted(mine, key=lambda j: str(j.get('start_time') or ''))[-1:]:
 PY
 }
 
-# The node-local directory where a job's frames wait to be packed into a shard.
-# Same name as _safe_name() in leaderboard/team_code/sensor_stager.py gives.
-_stage() {
-  echo "${HPC_CARLA_STAGE_ROOT:-/dev/shm/hpc_carla_stage}/$(sed 's#^/*##; s#/*$##; s#/#__#g; s# #_#g' <<<"$1")"
-}
+STAGE_ROOT=${HPC_CARLA_STAGE_ROOT:-/dev/shm/hpc_carla_stage}
 
-# Count a job's files (0 if there are none yet). The frames that wait on the node
-# belong to it: with a full dataset disk no shard is written, which is a storage
-# failure and not a stalled drive.
-_count() { find "$1" "$(_stage "$1")" -type f 2>/dev/null | wc -l | tr -d ' '; }
+# What changes for as long as a job drives: the number of its files, and the time of
+# the agent's last note about a failed write. The frames that wait on the node to be
+# packed into a shard belong to the job, and with a full disk there may be nothing but
+# the notes. That is a storage failure and not a stalled drive.
+_progress() {
+  local name       # as _safe_name() in leaderboard/team_code/sensor_stager.py gives it
+  name=$(sed 's#^/*##; s#/*$##; s#/#__#g; s# #_#g' <<<"$1")
+  echo "$(find "$1" "$STAGE_ROOT/$name" -type f 2>/dev/null | wc -l)" \
+       "$(stat -c %Y "$STAGE_ROOT/.storage_errors/$name.json" 2>/dev/null)"
+}
 
 echo "[watchdog] start node=$NODE_NAME gpu=$GPU_ID rpc=$RPC_PORT interval=${WATCHDOG_INTERVAL}s stall=${WATCHDOG_STALL}s" | tee -a "$log"
 
-cur=""; cur_attempt=""; last_count=0; last_change=$(date +%s)
+cur=""; cur_attempt=""; last_seen=""; last_change=$(date +%s)
 while true; do
   sleep "$WATCHDOG_INTERVAL"
   info="$(_current_job)"
@@ -125,13 +128,13 @@ while true; do
   # away and the count starts again from almost nothing, so comparing against
   # the old attempt's count would read a healthy re-run as a stall.
   if [[ "$sp" != "$cur" || "$attempt" != "$cur_attempt" ]]; then
-    cur="$sp"; cur_attempt="$attempt"; last_count=$(_count "$sp"); last_change=$now; continue
+    cur="$sp"; cur_attempt="$attempt"; last_seen=$(_progress "$sp"); last_change=$now; continue
   fi
 
   # Any change is activity, a drop included (the directory was replaced).
-  cnt=$(_count "$sp")
-  if (( cnt != last_count )); then
-    last_count=$cnt; last_change=$now; continue
+  seen=$(_progress "$sp")
+  if [[ "$seen" != "$last_seen" ]]; then
+    last_seen=$seen; last_change=$now; continue
   fi
 
   # No new data since last_change.

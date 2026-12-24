@@ -96,7 +96,7 @@ def test_final_shard_failure_preserves_frames_through_worker_cleanup(tmp_path, m
         stager.finalize()
     ContinuousManager(tmp_path / "state")._purge_sensor_stage(final_dir)
     sensor_stager.SensorStager(final_dir, stage_root=str(stage))
-    assert (Path(stager.stage) / "rgb/image").read_bytes() == b"frame"
+    assert [path.read_bytes() for path in stage.glob("*.recovery-*/rgb/image")] == [b"frame"]
     assert not (Path(final_dir) / "shard_manifest.json").exists()
 
 

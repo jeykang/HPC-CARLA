@@ -34,6 +34,7 @@ from leaderboard.scenarios.scenario_manager import ScenarioManager
 from leaderboard.scenarios.route_scenario import RouteScenario
 from leaderboard.envs.sensor_interface import SensorInterface, SensorConfigurationInvalid
 from leaderboard.autoagents.agent_wrapper import  AgentWrapper, AgentError
+from leaderboard.utils.log_stream import LogStream
 from leaderboard.utils.statistics_manager import StatisticsManager
 from leaderboard.utils.route_indexer import RouteIndexer
 
@@ -477,6 +478,7 @@ def main():
                         help="Path to checkpoint used for saving statistics and resuming")
 
     arguments = parser.parse_args()
+    sys.stdout, sys.stderr = LogStream(sys.stdout), LogStream(sys.stderr)
 
     statistics_manager = StatisticsManager()
 

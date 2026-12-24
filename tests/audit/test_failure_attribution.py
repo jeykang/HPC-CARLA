@@ -174,3 +174,41 @@ def test_policy_exception_fails_job(tmp_path, manager):
     saved = json.loads(Path(hr.results_path_for(tmp_path / "dataset", job)).read_text())
     assert saved["_checkpoint"]["records"][0]["status"] == "Failed - Agent crashed"
     expect(job["status"], "failed", "enclosing job status after a recorded policy exception")
+
+
+# A print() raises when the log disk is full. The leaderboard took that for a crash of
+# the agent or of the simulator, on every route of every job.
+def test_full_log_disk_does_not_fail_the_routes(monkeypatch):
+    driven = []
+
+    class Evaluator:
+        def __init__(self, *_args):
+            pass
+
+        def run(self, _arguments):
+            for route in range(3):
+                print("x" * 10_000, flush=True)
+                driven.append(route)
+
+    for name in ("carla", "pkg_resources", "srunner.scenariomanager.carla_data_provider"):
+        monkeypatch.setitem(sys.modules, name, NS())
+    for name, symbols in {
+        "distutils.version": ["LooseVersion"], "srunner.scenariomanager.timer": ["GameTime"],
+        "srunner.scenariomanager.watchdog": ["Watchdog"],
+        "leaderboard.scenarios.scenario_manager": ["ScenarioManager"],
+        "leaderboard.scenarios.route_scenario": ["RouteScenario"],
+        "leaderboard.envs.sensor_interface": ["SensorInterface", "SensorConfigurationInvalid"],
+        "leaderboard.autoagents.agent_wrapper": ["AgentWrapper", "AgentError"],
+        "leaderboard.utils.route_indexer": ["RouteIndexer"],
+    }.items():
+        monkeypatch.setitem(sys.modules, name, NS(**dict.fromkeys(symbols)))
+    spec = importlib.util.spec_from_file_location(
+        "logging_evaluator", ROOT / "leaderboard/leaderboard/leaderboard_evaluator.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "LeaderboardEvaluator", Evaluator)
+    monkeypatch.setattr(sys, "argv", ["leaderboard_evaluator.py", "--routes=r", "--scenarios=s", "--agent=a"])
+    with contextlib.suppress(OSError), open("/dev/full", "w") as full:
+        monkeypatch.setattr(sys, "stdout", full)
+        module.main()
+    expect(driven, [0, 1, 2], "routes driven with a full log disk")

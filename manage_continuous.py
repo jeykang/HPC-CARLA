@@ -27,6 +27,10 @@ from hpc_metrics import (append_event, evaluators_on_port, find_gpucomp, kill_ev
                          setting as _setting, visible_gpu_device)
 from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
+try:
+    from leaderboard.utils.log_stream import LogStream
+except ModuleNotFoundError:             # run from the project root, not inside the leaderboard's path
+    from leaderboard.leaderboard.utils.log_stream import LogStream
 
 
 class SchedulerLockError(RuntimeError):
@@ -2140,21 +2144,22 @@ def _collect_storage_errors(save_path, unpublished='', on_node=True) -> int:
     count = 0
     notes = {}
     for path in (durable, local) if on_node else (durable,):
-        data = _safe_read_json(path)      # {} when the file is missing or unreadable
-        if isinstance(data, dict) and data:
-            notes[path] = data
+        if os.path.exists(path):
+            data = _safe_read_json(path)      # {} when the full disk took no more than an empty note
+            notes[path] = data if isinstance(data, dict) else {}
+            count = max(count, 1)
             try:
-                count = max(count, int(data.get('errors') or 0))
+                count = max(count, int(notes[path].get('errors')))
             except (TypeError, ValueError):
-                count = max(count, 1)
-    if unpublished and not notes:
-        count = 1
+                pass
+    if unpublished and not any(notes.values()):
+        count = max(count, 1)
         error = {'message': f'writing a sensor shard: {unpublished}'}
-        notes[local] = {'errors': 1, 'first_error': error, 'last_error': error['message']}
+        notes[local] = {'errors': count, 'first_error': error, 'last_error': error['message']}
     if local in notes:
-        if durable not in notes and durable.parent.is_dir():
+        if not notes.get(durable) and durable.parent.is_dir():
             try:
-                _atomic_write_json(durable, notes[local])
+                _atomic_write_json(durable, notes[local] or {'errors': count})
             except OSError:
                 pass
         try:
@@ -2382,33 +2387,6 @@ def _flush_to_storage(f) -> None:
             raise
 
 
-class _LogStream:
-    """Standard output or error of a command whose result must not depend on its log.
-
-    The log disk can be full while the queue's is not. A message that cannot be
-    written is dropped: it must neither keep an outcome out of the queue nor turn
-    the exit status that the worker acts on into Python's 120 (failed flush at exit).
-    """
-
-    def __init__(self, stream):
-        self._stream = stream
-
-    def write(self, text):
-        try:
-            return self._stream.write(text)
-        except OSError:
-            return len(text)
-
-    def flush(self):
-        try:
-            self._stream.flush()
-        except OSError:
-            pass
-
-    def __getattr__(self, name):
-        return getattr(self._stream, name)
-
-
 def main():
     parser = argparse.ArgumentParser(description='Manage continuous data collection')
     subparsers = parser.add_subparsers(dest='command', help='Commands')
@@ -2471,7 +2449,7 @@ def main():
         return
     
     if args.command in ('run', 'reclaim'):
-        sys.stdout, sys.stderr = _LogStream(sys.stdout), _LogStream(sys.stderr)
+        sys.stdout, sys.stderr = LogStream(sys.stdout), LogStream(sys.stderr)
 
     manager = ContinuousManager(args.state_dir)
     

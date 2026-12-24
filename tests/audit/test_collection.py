@@ -84,7 +84,7 @@ def sensor_types():
     pytest.importorskip("numpy")
     dependencies = {
         "carla": MagicMock(),
-        "cv2": SimpleNamespace(imwrite=Mock(return_value=False)),
+        "cv2": SimpleNamespace(imencode=Mock(return_value=(False, None))),
         "leaderboard.autoagents.autonomous_agent": SimpleNamespace(
             AutonomousAgent=object, Track=Mock()
         ),
@@ -146,7 +146,8 @@ def test_camera_write_failure_is_excluded_from_count(sensor_types, tmp_path):
     agent._frames_saved_by_sensor, agent._stager, agent._inner_agent = {}, None, None
     agent._global_step, agent._data_collection_started_at = 0, None
     agent._extensions = []
-    agent._save_sensor_data({"rgb": (11, np.zeros((2, 2, 4), dtype=np.uint8))}, 1.0)
+    with pytest.raises(OSError, match="rgb"):           # run_step notes it and drives on
+        agent._save_sensor_data({"rgb": (11, np.zeros((2, 2, 4), dtype=np.uint8))}, 1.0)
     agent.destroy()
     count = json.loads((tmp_path / "run_summary.json").read_text())["frames_saved_by_sensor"].get(
         "rgb", 0

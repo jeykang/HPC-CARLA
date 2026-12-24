@@ -15,6 +15,12 @@ downstream training/preprocessing:
 
 Stdlib only. Safe to re-run (idempotent). Does NOT delete shards unless --purge.
 
+A job directory holds the frames of every route of its route file, and a frame is
+named after the simulator's frame number only. If two shards, or a shard and a file
+that is already there, have different frames of the same name, nothing is unpacked
+from that directory and its shards are kept: one frame would replace the other.
+Unpack such shards one by one into directories of their own (tar -xf).
+
 Usage:
   # one route
   python3 tools/unpack_shards.py dataset/tcp/weather_0/map_01/routes_town01_tiny
@@ -24,7 +30,6 @@ Usage:
   python3 tools/unpack_shards.py --recursive --purge dataset
 """
 import argparse
-import json
 import os
 import sys
 import tarfile
@@ -37,7 +42,42 @@ def _is_within(base, target):
     return target == base or target.startswith(base + os.sep)
 
 
+def _members(tar, route_dir, verbose=False):
+    """(member, destination) of every file in a shard."""
+    for member in tar.getmembers():
+        if not member.isfile():
+            continue
+        dest = os.path.join(route_dir, member.name)
+        if _is_within(route_dir, dest):
+            yield member, dest
+        elif verbose:
+            print("  ! skipping unsafe member: %s" % member.name)
+
+
+def _clash(route_dir, paths):
+    """Name of a frame that exists with two different contents, or None."""
+    def content(path, name):
+        with tarfile.open(path) as tar:
+            return tar.extractfile(name).read()
+
+    source = {}
+    for path in paths:
+        with tarfile.open(path) as tar:
+            for member, dest in _members(tar, route_dir):
+                if dest in source:
+                    if content(source[dest], member.name) != tar.extractfile(member).read():
+                        return member.name
+                    continue
+                source[dest] = path
+                if os.path.exists(dest):
+                    with open(dest, "rb") as f:
+                        if f.read() != tar.extractfile(member).read():
+                            return member.name
+    return None
+
+
 def unpack_route(route_dir, purge=False, verbose=True):
+    """Number of frames unpacked, or None if two different ones have the same name."""
     shard_dir = os.path.join(route_dir, "shards")
     if not os.path.isdir(shard_dir):
         return 0
@@ -45,21 +85,20 @@ def unpack_route(route_dir, purge=False, verbose=True):
                     if f.startswith("shard_") and (f.endswith(".tar") or f.endswith(".tar.gz")))
     if not shards:
         return 0
+    paths = [os.path.join(shard_dir, name) for name in shards]
+    clash = _clash(route_dir, paths)
+    if clash:
+        print("NOT unpacked: %s has different frames named %s" % (route_dir, clash))
+        return None
     n_files = 0
-    for name in shards:
-        path = os.path.join(shard_dir, name)
+    for path in paths:
         with tarfile.open(path) as tar:
-            for member in tar.getmembers():
-                if not member.isfile():
-                    continue
-                dest = os.path.join(route_dir, member.name)
-                if not _is_within(route_dir, dest):
-                    if verbose:
-                        print("  ! skipping unsafe member: %s" % member.name)
-                    continue
+            for member, dest in _members(tar, route_dir, verbose):
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with tar.extractfile(member) as src, open(dest, "wb") as out:
+                part = dest + ".part"       # an interrupted run leaves no half frame under its name
+                with tar.extractfile(member) as src, open(part, "wb") as out:
                     out.write(src.read())
+                os.replace(part, dest)
                 n_files += 1
     if verbose:
         print("unpacked %-55s %5d files from %2d shards" % (route_dir, n_files, len(shards)))
@@ -77,7 +116,7 @@ def unpack_route(route_dir, purge=False, verbose=True):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("path", help="route dir, or a root to search with --recursive")
     ap.add_argument("--recursive", action="store_true",
                     help="unpack every dir under PATH that contains a shards/ subdir")
@@ -95,15 +134,19 @@ def main():
     else:
         routes.append(a.path)
 
-    total_files, total_routes = 0, 0
+    total_files, total_routes, refused = 0, 0, 0
     for r in routes:
         n = unpack_route(r, purge=a.purge)
-        if n:
+        if n is None:
+            refused += 1
+        elif n:
             total_files += n
             total_routes += 1
     print("---\nunpacked %d routes, %d files total%s"
           % (total_routes, total_files, " (shards purged)" if a.purge else ""))
-    return 0
+    if refused:
+        print("%d not unpacked, their shards are kept (see --help)" % refused)
+    return 1 if refused else 0
 
 
 if __name__ == "__main__":

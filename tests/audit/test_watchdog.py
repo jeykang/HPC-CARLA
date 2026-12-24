@@ -136,6 +136,23 @@ def test_frames_waiting_on_the_node_count_as_progress(watched):
     expect(watched.flag.exists(), True, "server restart requested once the drive stood still")
 
 
+# With the stage full as well, or a dataset directory that has become read-only and no
+# shards, the agent saves nothing any more. What it still does is to note each failure.
+def test_failed_writes_count_as_progress(watched, agent_type):
+    agent = object.__new__(agent_type)
+    agent.save_path = str(watched.directory)
+    watched.attempt("first")
+    watched.start()
+    for _ in range(35):                          # 3.5 s, well past WATCHDOG_STALL=1
+        agent._note_storage_error("saving sensor data", OSError("No space left on device"))
+        time.sleep(0.1)
+    expect(watched.kills.exists(), False, "kill issued while the drive went on")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not watched.flag.exists():
+        time.sleep(0.05)
+    expect(watched.flag.exists(), True, "server restart requested once the drive stood still")
+
+
 def test_a_stalled_job_is_still_recycled(watched):
     watched.attempt("first")
     watched.write_frames(5)

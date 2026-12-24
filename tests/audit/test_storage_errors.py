@@ -2,8 +2,12 @@
 a note, and the scheduler records the job as a storage failure, not an agent crash."""
 
 import errno
+import io
 import json
 import os
+import resource
+import tarfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -121,8 +125,6 @@ def killed_after_shards(monkeypatch, outcomes):
 
     One entry of `outcomes` per shard: an error to fail it with, or None.
     """
-    import tarfile
-
     from team_code.sensor_stager import SensorStager
 
     write_shard = tarfile.open
@@ -164,6 +166,27 @@ def test_drive_killed_while_the_dataset_disk_is_full(manager, tmp_path, monkeypa
     expect(kept_frames(tmp_path), ["000001.png", "000002.png"], "frames kept on the node")
     assert "they are kept on node-A in" in capsys.readouterr().err
     expect((manager.state_dir / "restart" / "node-A_gpu0.restart").exists(), False, "server restart requested")
+
+
+# The last shard of a route is written when the agent is shut down. The stage had been
+# renamed for it: if the evaluator was killed then, its frames stayed in the node's
+# memory for good, and no log said so.
+def test_drive_killed_while_it_writes_the_last_shard(manager, tmp_path, monkeypatch, capsys):
+    from team_code.sensor_stager import SensorStager
+
+    def run(checkpoint_path):
+        stager = SensorStager(os.path.dirname(checkpoint_path), stage_root=os.environ["HPC_CARLA_STAGE_ROOT"])
+        (Path(stager.dir_for("rgb_front")) / "000000.png").write_text("frame")
+        with monkeypatch.context() as disk:
+            disk.setattr(tarfile, "open", Mock(side_effect=KeyboardInterrupt))
+            with pytest.raises(KeyboardInterrupt):
+                stager.finalize()
+        return -9
+
+    evaluate(manager, run)
+    expect(kept_frames(tmp_path), ["000000.png"], "frames kept on the node")
+    assert "they are kept on node-A in" in capsys.readouterr().err
+    expect([path.name for path in (tmp_path / "stage").iterdir() if ".recovery-" not in path.name], [], "other stages")
 
 
 # A shard that failed for a moment loses nothing: the next one takes its frames. If
@@ -255,8 +278,8 @@ def test_note_of_this_node_says_nothing_about_a_drive_on_another(manager, tmp_pa
 
 @pytest.mark.parametrize(
     "durable,local,expected",
-    [(None, None, 0), ({"errors": 3}, None, 3), ({"errors": 3}, {"errors": 5}, 5), ("garbage", None, 0),
-     ({"errors": "many"}, None, 1)],
+    [(None, None, 0), ({"errors": 3}, None, 3), ({"errors": 3}, {"errors": 5}, 5), ("garbage", None, 1),
+     ({"errors": "many"}, None, 1), (None, "", 1), ("", "", 1), ("", {"errors": 5}, 5)],
 )
 def test_note_counting(tmp_path, durable, local, expected):
     from manage_continuous import _collect_storage_errors
@@ -268,9 +291,37 @@ def test_note_counting(tmp_path, durable, local, expected):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content if isinstance(content, str) else json.dumps(content))
     expect(_collect_storage_errors(str(directory)), expected, "failed writes reported for the directory")
+    if local is not None:
+        record = json.loads((directory / "storage_errors.json").read_text())
+        expect(record["errors"], 3 if durable == {"errors": 3} else expected, "record beside the data")
+
+
+# With the dataset disk and the stage both full, no note could be written, and the job
+# counted as complete. An empty file still fits on most full disks.
+def test_note_on_a_disk_that_takes_no_more_data(agent_type, tmp_path):
+    from manage_continuous import _collect_storage_errors
+
+    directory = tmp_path / "job"
+
+    def drive():
+        cut_files_at(0)
+        with redirect_stdout(io.StringIO()):
+            driving_agent(agent_type, directory, SimpleNamespace(after_tick=Mock(side_effect=FULL))).run_step({}, 0.0)
+        os._exit(0)
+
+    fork_and_join(drive)
+    expect({path.name for path in tmp_path.rglob("*") if path.is_file()},
+           {node_local_note(directory).name, "storage_errors.json"}, "files left behind")
+    expect(_collect_storage_errors(str(directory)), 1, "failed writes reported for the directory")
 
 
 # -------------------------------------------------------------------- agent
+
+
+def cut_files_at(size):
+    """This process can write no file beyond `size` bytes: what fits is written, the
+    rest fails, as on a full disk."""
+    resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
 
 
 def driving_agent(agent_type, directory, stager=None):
@@ -312,6 +363,65 @@ def test_failed_write_does_not_stop_the_drive(agent_type, tmp_path):
     expect((durable["errors"], local["errors"]), (3, 3), "final count in both notes")
     summary = json.loads((directory / "run_summary.json").read_text())
     expect(summary["storage_errors"], 3, "run summary")
+
+
+# OpenCV says that an image did not fit by returning False, or not at all if only its
+# end is missing, and so does numpy with an array: "completed" jobs lacked frames or
+# had unreadable ones.
+def test_frame_cut_short_by_a_full_disk_is_noticed(agent_type, tmp_path):
+    import numpy as np
+
+    from team_code import consolidated_agent
+
+    directory = tmp_path / "job"
+    points = np.ones((255, 4), dtype=np.float32)          # 4,080 bytes, and 128 of header
+
+    def drive():
+        cut_files_at(4096)
+        consolidated_agent.cv2.imwrite = Mock(return_value=False)
+        consolidated_agent.cv2.imencode = Mock(return_value=(True, np.zeros((5000, 1), dtype=np.uint8)))
+        agent = driving_agent(agent_type, directory)
+        agent._sensor_type_by_id, agent._get_sensor_folder_name = {}, lambda kind, name: name
+        for sensor, frame in (("rgb_front", np.zeros((2, 2, 4), dtype=np.uint8)), ("lidar", points),
+                              ("speed", {"speed": 1.0})):
+            agent.run_step({sensor: (7, frame)}, 0.35)
+        agent.destroy()
+        os._exit(0)
+
+    fork_and_join(drive)
+    durable, _local = notes(directory)
+    expect((durable or {}).get("errors"), 2, "failed writes counted")
+    summary = json.loads((directory / "run_summary.json").read_text())
+    expect(summary["frames_saved_by_sensor"], {"speed": 1}, "frames that were saved")
+
+
+# With a full dataset disk the frames pile up in the stage. Once it was full too, no
+# tick got as far as the next shard: the stage stayed full after the disk had space
+# again, also for the drives on the node's other GPUs.
+def test_full_stage_is_emptied_when_the_dataset_disk_has_space_again(agent_type, tmp_path, monkeypatch):
+    from team_code.sensor_stager import SensorStager
+
+    directory = tmp_path / "job"
+    stager = SensorStager(str(directory), stage_root=os.environ["HPC_CARLA_STAGE_ROOT"], shard_size=2)
+    agent = driving_agent(agent_type, directory, stager)
+    agent.sensor_data_paths["rgb_front"] = stager.dir_for("rgb_front")
+    saved = []
+
+    def save(_sensor, folder, frame, _raw, _timestamp):
+        if len(os.listdir(folder)) == 3:
+            raise FULL
+        (Path(folder) / f"{frame:06d}.png").touch()
+        saved.append(frame)
+
+    monkeypatch.setattr(agent, "_save_single_sensor", save)
+    write_shard = tarfile.open
+    monkeypatch.setattr(tarfile, "open", Mock(side_effect=FULL))
+    for frame in range(12):
+        if frame == 8:
+            monkeypatch.setattr(tarfile, "open", write_shard)
+        agent.run_step({"rgb_front": (frame, None)}, 0.0)
+    expect(saved, [0, 1, 2, 10, 11], "frames saved")
+    expect(len(list(directory.glob("shards/*.tar"))), 2, "shards in the dataset")
 
 
 def test_errors_that_are_not_io_still_fail_the_agent(agent_type, tmp_path):
