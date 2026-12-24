@@ -36,6 +36,16 @@ simulator crash is classified as an infrastructure failure.
 shard recovery, effective seeds, geometry grouping and launcher errors. It also kills a worker
 process while its stand-in evaluator is active and checks recovery on either side of completion.
 
+`test_original_agents.py` gives the original TCP, InterFuser and LAV agents and their pipelines the
+same synthetic drive and compares, tick by tick, every network input and every control. The networks
+are stand-ins, so it needs neither weights nor a GPU nor CARLA, but it needs torch, torchvision and
+OpenCV and is skipped where they are missing. Run it in the container after every change to
+`tcp.yaml`, `interfuser.yaml`, `lav.yaml` or `pipeline_modules.py` (about half a minute):
+
+```bash
+python -m pytest tests/test_original_agents.py
+```
+
 ## Scheduler, launcher and command-line checks (`tests/audit/`)
 
 Also tier 1: `pytest` runs them by default, and they need neither CARLA nor SLURM nor a GPU.
@@ -58,7 +68,7 @@ stand-ins for the programs it calls.
 | `test_lock_overlap.py` | the scheduler lock with real processes, `tools/fs_lock_selftest.py` | two holders inside the lock are recorded and stop the run, contention on a working lock is not taken for an overlap, state writes on a filesystem without `fsync`, the optional pause after taking the lock, the self-test reports missing updates, stale reads and whether the lock passed between hosts |
 | `test_fs_preflight.py` | `tools/fs_preflight.py` with a stand-in `srun` that starts every node's tasks on this host, the scheduler, a generated job script | the check a multi-node job makes of the shared filesystem before it starts: what it concludes from a measurement (clean, stale reads, a lock that does not exclude, nothing), the pause it stores for stale reads and tries in a second run, that only one exit status of a strict check stops a job and no fault of the check does, that the scheduler takes the stored pause and `status` reports it |
 | `test_health_status.py` | `carla_health_manager.py` | workers that paused or stopped stay visible in the health table |
-| `test_policy.py` | the agent wrapper and the pipelines' planning and control steps with stand-ins for the networks | each agent uses its own controller settings and its own rule for throttle and brake; TCP recognises turns; LAV's network gets the route target in front of the car and the command of a turn until the turn ends |
+| `test_policy.py` | the agent wrapper and the pipelines' planning and control steps with stand-ins for the networks and for torch | each agent uses its own controller settings and its own rule for throttle and brake; TCP recognises turns; LAV's network gets the route target in front of the car and the command of a turn until the turn ends; what TCP, CILRS and LAV do on the first tick; InterFuser's held controls and its pictures; the points and the pose LAV works with |
 | `test_collection.py` | the agent wrapper, the Leaderboard's sensor setup and `sensor_stager.py` | which LiDAR reaches the simulator, with and without settings in the YAML; frames survive a failed shard write; only frames that were saved are counted |
 | `test_analysis.py` | the analysis tools on made-up campaigns | the failure model tells an effect of darkness from the general failure rate, and its comparison predicts that rate; infraction rates, boot counts and route geometry |
 

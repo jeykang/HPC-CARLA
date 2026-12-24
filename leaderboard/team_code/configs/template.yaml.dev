@@ -59,29 +59,31 @@ model_path: /path/to/model/checkpoint.pth
 # compute route command, then convert waypoints->control via PID.
 #
 # pipeline:
-#   # Optional: mimic legacy warmup / frame-skip behavior.
-#   # - module: leaderboard.team_code.pipeline_modules
+#   # Optional: zero control for the first ticks, a new decision only every n-th tick.
+#   # The steps after this one are left out in between; to run them on every tick and
+#   # only repeat the control, put HoldControl at the end of the pipeline instead.
+#   # - module: team_code.pipeline_modules
 #   #   class_name: WarmupAndFrameSkip
 #   #   args:
 #   #     warmup_steps: 4
 #   #     every_n: 2
 #
-#   - module: leaderboard.team_code.pipeline_modules
+#   - module: team_code.pipeline_modules
 #     class_name: ExtractCameraRGB
 #     args: {sensor_id: rgb, out_key: rgb}
-#   - module: leaderboard.team_code.pipeline_modules
+#   - module: team_code.pipeline_modules
 #     class_name: ExtractGNSS
 #     args: {sensor_id: gps, out_key: gps}
-#   - module: leaderboard.team_code.pipeline_modules
+#   - module: team_code.pipeline_modules
 #     class_name: ExtractSpeed
 #     args: {sensor_id: speed, out_key: speed}
-#   - module: leaderboard.team_code.pipeline_modules
+#   - module: team_code.pipeline_modules
 #     class_name: ExtractCompass
 #     args: {sensor_id: imu, out_key: compass}
-#   - module: leaderboard.team_code.pipeline_modules
+#   - module: team_code.pipeline_modules
 #     class_name: RoutePlannerNextCommand
 #     args: {gps_key: gps, out_cmd_key: next_command}
-#   - module: leaderboard.team_code.pipeline_modules
+#   - module: team_code.pipeline_modules
 #     class_name: TargetPointFromNextWaypoint
 #     args: {pos_key: pos, compass_key: compass, next_waypoint_key: next_waypoint, out_key: target_point}
 #
@@ -90,7 +92,7 @@ model_path: /path/to/model/checkpoint.pth
 #   #   class_name: PredictWaypoints
 #   #   args: {...}
 #
-#   - module: leaderboard.team_code.pipeline_modules
+#   - module: team_code.pipeline_modules
 #     class_name: PIDFromWaypoints
 #     args:
 #       waypoints_key: waypoints
@@ -109,7 +111,7 @@ model_path: /path/to/model/checkpoint.pth
 #         max_throttle: 0.75
 
 # Example: if your model predicts (acc, steer) instead, you can do:
-#   - module: leaderboard.team_code.pipeline_modules
+#   - module: team_code.pipeline_modules
 #     class_name: ControlFromAccSteer
 #     args: {acc_key: acc, steer_key: steer, out_key: control}
 
