@@ -754,6 +754,67 @@ def test_a_server_that_somebody_is_starting_is_left_alone(machine):
         by_hand.wait()
 
 
+def test_a_port_is_not_free_while_somebody_is_starting_a_server_there(server, monkeypatch):
+    monkeypatch.setattr(server, "_servers_on_port", lambda gpu, rpc, adopted=True: ([], {7: None}))
+    monkeypatch.setattr(server, "is_port_open", lambda host, port: False)
+    expect(server._kill_gpu_server(0, 2000), False, "port free")
+
+
+# The run before this one had other ports. Its record of the server that one of its evaluations
+# still drives on is overwritten by now: `stop --force` ended the evaluation, said that all was
+# stopped, and left that server on its GPU.
+@pytest.mark.parametrize("how", [["--kill-clients"], ["--idle-only"], []], ids=" ".join)
+def test_stop_finds_the_servers_of_an_earlier_run_with_other_ports(machine, how):
+    expect(machine.manage("first", "ensure", "--gpu", "0")[0], 0, "server of the earlier run")
+    expect(machine.manage("second", "stop", *how)[0], 0, "`stop` of another campaign")
+    expect(len(machine.servers()), 1, "servers after that")
+    record = machine.root / "first" / "carla_servers_node-A.json"
+    record.write_text('{"servers": {}}')
+    evaluation = spawn_for(machine.root / "first", machine.port)
+    try:
+        status, out = machine.manage("first", "stop", *how)
+        expect(status, 0, "exit status")
+        if how == ["--idle-only"]:
+            assert f"STOPPED, except the server of port {machine.port} (in use)" in out, out
+            expect((len(machine.servers()), goes_on(evaluation)), (1, True), "server and its evaluation")
+            reap([evaluation])
+            assert machine.manage("first", "stop", *how)[1].endswith("STOPPED\n")
+        expect(machine.servers(), [], "servers")
+        expect(goes_on(evaluation), how == [], "the evaluation goes on")
+    finally:
+        reap([evaluation])
+
+
+def spawn_for(campaign, port):
+    with patch.dict(os.environ, HPC_CARLA_CAMPAIGN=str(campaign.resolve())):
+        return evaluator(port)
+
+
+# Nodes that are only simulated share a machine. Each looks after its own servers when its
+# coordinator ends; a forced stop is for all of them.
+def test_the_servers_of_other_nodes_are_left_to_them(machine):
+    expect(machine.manage("first", "ensure", "--gpu", "0", SLURMD_NODENAME="node-B")[0], 0, "node-B's server")
+    for how, left in ([], 1), (["--idle-only"], 1), (["--kill-clients"], 0):
+        expect(machine.manage("first", "stop", *how)[0], 0, f"exit status of `stop {how}` on node-A")
+        expect(len(machine.servers()), left, f"servers after `stop {how}` on node-A")
+
+
+# No GPU is known for such a server, so none is taken out of use when it cannot be ended.
+def test_a_server_without_a_record_is_named_by_its_port(server, monkeypatch, capsys):
+    stubborn = spawn([sys.executable, "-c", SLEEPER])
+    monkeypatch.setattr(server, "servers_of_campaign", lambda state_dir: {stubborn.pid: 2000})
+    monkeypatch.setattr(server, "_servers_on_port", lambda gpu, rpc, adopted=True: ([stubborn.pid], {}))
+    kill = server._kill_gpu_server
+    monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc, adopted: kill(gpu, rpc, 0.1, adopted))
+    monkeypatch.setattr(sys, "argv", ["carla_server_manager.py", "stop"])
+    try:
+        expect(server.main(), 1, "exit status")
+    finally:
+        reap([stubborn])
+    assert "NOT STOPPED: the server of port 2000 is still there" in capsys.readouterr().err
+    expect(list(server.STATE_DIR.glob("parked/*")), [], "GPUs taken out of use")
+
+
 # A server from before they carried the name of their campaign: the record tells its process group.
 def test_a_server_without_a_mark_is_known_by_the_record_of_its_process_group(machine):
     earlier = spawn([str(machine.root / "bin" / "singularity"), f"-carla-rpc-port={machine.port}"])

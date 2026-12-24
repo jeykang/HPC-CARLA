@@ -13,7 +13,8 @@ Commands:
 
 import fcntl
 from hpc_metrics import (CAMPAIGN_ENV, append_event, campaign_of, evaluators_of_campaign, evaluators_on_port,
-                         find_gpucomp, iso_now, kill_evaluators, setting, visible_gpu_device)
+                         find_gpucomp, iso_now, kill_evaluators, servers_of_campaign, setting, setting_of,
+                         visible_gpu_device)
 import os, sys, json, time, socket, signal, subprocess, argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -178,12 +179,13 @@ def _wedged_pid_on_port(rpc: int) -> Optional[int]:
             return None
     return suspects[0]
 
-def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0, adopted: bool = True) -> bool:
+def _kill_gpu_server(gpu_id: Optional[int], rpc: int, grace: float = 6.0, adopted: bool = True) -> bool:
     """Kill our server on this GPU's RPC port and wait for the port to free. True if
     nobody has the port then. A segfaulted CARLA can leave a child holding GPU memory or
     the socket; relaunching over it makes the new server's GL init crash (the
     unrecoverable crash-loop). Matches only this port, so sibling GPUs are untouched,
-    and only our own processes there (`adopted`: see _servers_on_port)."""
+    and only our own processes there (`adopted`: see _servers_on_port). Without a GPU
+    (an earlier run had the port, see stop_pool) none is parked."""
     def our_pids():
         return _servers_on_port(gpu_id, rpc, adopted)[0]
 
@@ -208,7 +210,7 @@ def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0, adopted: bool = 
     # running it drags the whole node to a "Kill task failed" drain at teardown.
     # Park the GPU so the worker stops assigning jobs; a later clean boot clears it.
     survivors, others = _servers_on_port(gpu_id, rpc, adopted)
-    if survivors:
+    if survivors and gpu_id is not None:
         _park_gpu(gpu_id, f"unkillable CARLA on rpc {rpc}: pids {survivors} survived SIGKILL")
         print(f"[server_manager] gpu{gpu_id}: PARKED — pids {survivors} on rpc {rpc} survived "
               f"SIGKILL (wedged GPU driver); not assigning further jobs", file=sys.stderr, flush=True)
@@ -531,7 +533,7 @@ def _evaluator_pids_on_port(rpc: int) -> List[int]:
     return list(evaluators_on_port(rpc))
 
 
-def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List[int], List[int]]:
+def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List[str], List[str]]:
     """Stop this node's servers.
 
     idle_only:    leave a server whose evaluator is still running (an in-flight
@@ -541,8 +543,12 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
     Our record can be an old one, and somebody else have the port by now. Only what this
     campaign has started is ended: not a server that it was allowed to use, either.
 
-    Returns the GPUs whose server was left up for its evaluator, and those whose
-    server could not be stopped.
+    A GPU has one server on record. An evaluation can still drive on the one that an
+    earlier run started for it, if that run had other ports: such a server is known by
+    the campaign that it names, and stopped as well.
+
+    Returns the servers that were left up for their evaluator, and those that could not
+    be stopped ("gpu 0", or "port 2000" without a record).
     """
     def end(evaluators):
         if evaluators:
@@ -552,14 +558,18 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
     in_use, failed = [], []
     if kill_clients:
         end(evaluators_of_campaign(STATE_DIR))
-    state = _read_state()
-    for rec in (state.get("servers") or {}).values():
+    servers = [(rec.get("gpu"), rec.get("rpc_port")) for rec in (_read_state().get("servers") or {}).values()]
+    # (The simulated nodes of a test share a machine. A coordinator that ends looks after its own.)
+    servers += [(None, rpc) for rpc in sorted({
+        rpc for pid, rpc in servers_of_campaign(STATE_DIR).items()
+        if kill_clients or setting_of(pid, "SLURMD_NODENAME") in (None, NODE_NAME)} - {rpc for _, rpc in servers})]
+    for gpu, rpc in servers:
         # Signalling only the recorded pid (the `singularity run` session leader)
         # leaves the CarlaUE4 child running, and that pid may be stale. Reuse the
         # port-matched group kill the relaunch path uses instead.
-        gpu = rec.get("gpu")
+        name = f"port {rpc}" if gpu is None else f"gpu {gpu}"
         try:
-            gpu, rpc = int(rec["gpu"]), int(rec["rpc_port"])
+            gpu, rpc = None if gpu is None else int(gpu), int(rpc)
             clients = _evaluator_pids_on_port(rpc) if (idle_only or kill_clients) else []
             if kill_clients:
                 # One that does not say whose it is belongs to the server it drives on.
@@ -569,16 +579,16 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
             if not _servers_on_port(gpu, rpc, adopted=False)[0]:
                 continue            # it has ended already
             if clients and idle_only:
-                print(f"[server_manager] gpu{gpu}: evaluator pid(s) {clients} still running on rpc {rpc}; "
+                print(f"[server_manager] {name}: evaluator pid(s) {clients} still running on rpc {rpc}; "
                       f"server left up", flush=True)
-                in_use.append(gpu)
+                in_use.append(name)
                 continue
             if (not _kill_gpu_server(gpu, rpc, adopted=False)
                     and _servers_on_port(gpu, rpc, adopted=False)[0]):
-                failed.append(gpu)
+                failed.append(name)
         except Exception as exc:
-            print(f"[server_manager] gpu{gpu}: could not stop its server: {exc}", file=sys.stderr, flush=True)
-            failed.append(gpu)
+            print(f"[server_manager] {name}: could not stop its server: {exc}", file=sys.stderr, flush=True)
+            failed.append(name)
     # State file left in place for health checks
     return in_use, failed
 
@@ -701,9 +711,9 @@ def main():
     if args.cmd == "stop":
         in_use, failed = stop_pool(idle_only=args.idle_only, kill_clients=args.kill_clients)
         if failed:
-            print(f"NOT STOPPED: the server of gpu {', '.join(map(str, failed))} is still there", file=sys.stderr)
+            print(f"NOT STOPPED: the server of {', '.join(failed)} is still there", file=sys.stderr)
             return 1
-        print("STOPPED" + (f", except the server of gpu {', '.join(map(str, in_use))} (in use)" if in_use else ""))
+        print("STOPPED" + (f", except the server of {', '.join(in_use)} (in use)" if in_use else ""))
         return 0
     if args.cmd == "health":
         return health()

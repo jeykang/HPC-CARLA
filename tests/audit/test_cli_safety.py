@@ -196,6 +196,9 @@ def test_local_start_records_what_stop_checks(cli):
     pid = int((cli.state_dir / "coordinator.pid").read_text())
     try:
         meta = json.loads((cli.state_dir / "coordinator.meta.json").read_text())
+        # Inside a job of several nodes, the other ones have no coordinator to wait for.
+        with open(f"/proc/{pid}/environ") as environment:
+            assert "COORDINATOR_ALONE=1" in environment.read().split("\0")
         expect(
             (meta["pid"], meta["host"], meta["start_ticks"]),
             (pid, os.uname().nodename, cli._proc_start_ticks(pid)),
@@ -415,6 +418,42 @@ def test_stop_leaves_an_allocation_alone_that_no_longer_serves_the_campaign(cli)
     expect((cli.state_dir / "current_slurm_job.txt").exists(), True, "record of the job, which reports read")
 
 
+# While the run went on, `stop` ended the coordinator and then cancelled the session around
+# it, with whatever else was going on there. Only that way can it be stopped from another
+# machine, and with other nodes of the same job in the campaign.
+@pytest.mark.parametrize("state", ["running", "ended", "from elsewhere", "two nodes"])
+def test_stop_leaves_the_session_alone_in_which_the_run_was_started(cli, monkeypatch, capsys, state):
+    monkeypatch.setenv("SLURMD_NODENAME", "node-A.cluster")      # not what the other terminal calls it
+    monkeypatch.setenv("SLURM_JOB_ID", "5555")
+    markers = cli.state_dir / "slurm_jobs"
+    markers.mkdir()
+    process = coordinator(cli)
+    try:
+        cli._record_coordinator(process.pid)
+        if state == "from elsewhere":
+            record(cli, process, host="compute-7", node="node-A.cluster", slurm_job="5555")
+        (cli.state_dir / "current_slurm_job.txt").write_text("5555\n")          # as the coordinator does
+        (markers / "5555.node-A.cluster").touch()
+        if state == "two nodes":
+            (markers / "5555.node-B.cluster").touch()
+        if state == "ended":
+            reap(process)
+        monkeypatch.delenv("SLURMD_NODENAME")
+        monkeypatch.delenv("SLURM_JOB_ID")
+        cancelled, run = scheduler({})
+        with patch("continuous_cli.subprocess.run", side_effect=run):
+            expect((cli.stop(), cli.stop()), (True, True), "results of two calls")
+        alone = state in ("running", "ended")
+        expect(cancelled, [] if alone else ["5555"], "jobs cancelled")
+        expect((list(markers.iterdir()), records(cli)), ([], []), "markers and records left")
+        expect((cli.state_dir / "current_slurm_job.txt").exists(), alone, "record of the job, which reports read")
+        expect("SLURM job 5555, in which it was started, goes on" in capsys.readouterr().out, alone, "said")
+        if state != "from elsewhere":
+            process.wait(timeout=10)
+    finally:
+        reap(process)
+
+
 # The coordinator on record ran on a compute node. Once its job has been cancelled there is
 # nothing left to stop, but every later `stop` on the login node reported a failure.
 @pytest.mark.parametrize("reply", [(0, ""), (1, "scancel: error: Kill job error on job id 303: Invalid job id specified")])
@@ -479,11 +518,12 @@ def test_forced_stop_ends_what_this_host_still_runs(cli):
 
 # With CARLA_ADOPT_SERVERS=1 the campaign can use a server that was started by hand. None is on
 # record then, and its evaluations went on after a forced stop. The same goes for one whose
-# container is only starting.
+# container is only starting, and for a server on the ports of an earlier run.
 @pytest.mark.parametrize("command", [
     [sys.executable, "-c", SLEEPER, "leaderboard_evaluator.py", "--port", "1"],
-    ["bash", "-c", "sleep 60; python3 leaderboard_evaluator.py --port 1"]], ids=["driving", "starting"])
-def test_forced_stop_ends_evaluations_without_a_server_on_record(cli, monkeypatch, command):
+    ["bash", "-c", "sleep 60; python3 leaderboard_evaluator.py --port 1"],
+    [sys.executable, "-c", SLEEPER, "-carla-rpc-port=1"]], ids=["driving", "starting", "server"])
+def test_forced_stop_ends_what_is_not_on_record(cli, monkeypatch, command):
     monkeypatch.setenv("STATE_DIR", str(cli.state_dir))
     children = []
     for campaign in (cli.state_dir.resolve(), "/another/campaign"):
@@ -495,8 +535,8 @@ def test_forced_stop_ends_evaluations_without_a_server_on_record(cli, monkeypatc
         f"runpy.run_path({str(ROOT / 'carla_server_manager.py')!r}, run_name='__main__')\n")
     try:
         expect(cli._stop_local_processes(), True, "result")
-        expect(ours.wait(timeout=10), -signal.SIGKILL, "exit status of this campaign's evaluation")
-        expect(theirs.poll(), None, "exit status of another campaign's evaluation")
+        expect(-ours.wait(timeout=10) in (signal.SIGKILL, signal.SIGTERM), True, "what is this campaign's was ended")
+        expect(goes_on(theirs), True, "what is another campaign's left alone")
     finally:
         for child in children:
             reap(child)

@@ -20,9 +20,10 @@ clog="$LOG_DIR/coordinator_${NODE_NAME}.log"
 say() { echo "[coordinator] $*" || true; echo "[coordinator] $*" >> "$clog" || true; }
 
 # The run this coordinator belongs to: the SLURM job, or this node alone when
-# started by hand (two such runs on different nodes are independent). SLURM starts
+# started by hand (two such runs on different nodes are independent), which can be
+# inside a job, too: `start --local` says so with COORDINATOR_ALONE. SLURM starts
 # a job that it had put back in its queue under the same number, but counts it.
-if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+if [[ -n "${SLURM_JOB_ID:-}" && "${COORDINATOR_ALONE:-0}" != "1" ]]; then
   ALLOCATION=$SLURM_JOB_ID
   if [[ "${SLURM_RESTART_COUNT:-0}" != "0" ]]; then ALLOCATION+="r${SLURM_RESTART_COUNT}"; fi
   ALLOCATION_NODES=${SLURM_JOB_NUM_NODES:-${SLURM_NNODES:-${NUM_NODES:-1}}}
@@ -156,9 +157,10 @@ cleanup() {
   # This node no longer serves the job. Other nodes keep their own markers, so
   # `stop` still finds a job that is running anywhere. After SIGTERM the marker
   # stays: SLURM also sends it to a job that it puts back in its queue, which will
-  # start again under the same number. (coordinator.pid is left in place: scripts
+  # start again under the same number. That is not so with a coordinator that was
+  # started by hand inside the job. (coordinator.pid is left in place: scripts
   # wait on the pid it names, and `stop` checks that pid.)
-  if [[ -n "$JOB_MARKER" && "$rc" != 143 ]]; then
+  if [[ -n "$JOB_MARKER" && ( "$rc" != 143 || "${COORDINATOR_ALONE:-0}" == "1" ) ]]; then
     rm -f "$JOB_MARKER" "$STATE_DIR/slurm_jobs/${SLURM_JOB_ID}.submitted"
   fi
 

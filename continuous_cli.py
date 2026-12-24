@@ -709,9 +709,11 @@ class ContinuousCLI:
             except (OSError, ValueError, IndexError):
                 verdict = 'gone'
             patience = 0 if verdict == 'ours' else 60
+            # COORDINATOR_ALONE: it is the only one also inside a job that has more nodes.
             with open(log_file, 'w') as log:
                 process = subprocess.Popen(['bash', str(self.coordinator_script)],
-                                         env=dict(os.environ, COORDINATOR_LOCK_WAIT_SEC=str(patience)),
+                                         env=dict(os.environ, COORDINATOR_LOCK_WAIT_SEC=str(patience),
+                                                  COORDINATOR_ALONE='1'),
                                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             # On record while it waits, so that `stop` finds it even if this command
             # is ended. The record of a coordinator that may be running stays until
@@ -753,6 +755,7 @@ class ContinuousCLI:
             (self.state_dir / 'coordinator.meta.json').write_text(json.dumps({
                 'pid': pid,
                 'host': os.uname().nodename,
+                'node': os.environ.get('SLURMD_NODENAME') or os.uname().nodename,
                 'slurm_job': os.environ.get('SLURM_JOB_ID'),        # `start --local` inside an allocation
                 'start_ticks': self._proc_start_ticks(pid),
                 'script': str(self.coordinator_script),
@@ -913,10 +916,15 @@ class ContinuousCLI:
                 out.append(job_id)
         return out
 
-    def _forget_slurm_job(self, job_id: str) -> None:
+    def _nodes_of_slurm_job(self, job_id: str) -> set:
+        """The nodes on which a coordinator works in this SLURM job, by their markers."""
+        markers = (self.state_dir / 'slurm_jobs').glob(f'{job_id}.*')
+        return {marker.name.split('.', 1)[1] for marker in markers} - {'submitted'}
+
+    def _forget_slurm_job(self, job_id: str, is_over: bool = True) -> None:
         job_file = self.state_dir / 'current_slurm_job.txt'
         try:
-            if job_file.read_text().strip() == job_id:
+            if is_over and job_file.read_text().strip() == job_id:
                 job_file.unlink()
         except OSError:
             pass
@@ -933,8 +941,10 @@ class ContinuousCLI:
 
         Signals the local coordinator this campaign recorded (after checking the
         PID still is that coordinator) and cancels every SLURM job recorded for
-        it. A problem with one of them is reported and the rest still runs; the
-        result is False if anything could not be stopped.
+        it, but not the one that this coordinator was started in (`start --local`
+        in an `salloc` session, or in a job script of one's own), unless other nodes
+        of that job work on the campaign, too. A problem with one of them is reported
+        and the rest still runs; the result is False if anything could not be stopped.
 
         Without --force a local coordinator stops taking jobs, stops the idle
         CARLA servers and the metrics daemon, and leaves evaluations that are
@@ -943,9 +953,16 @@ class ContinuousCLI:
         ok = True
         found = False
         elsewhere = None
+        session = None
         cancelled = 0
         pid_file = self.state_dir / 'coordinator.pid'
         meta_file = self.state_dir / 'coordinator.meta.json'
+        node = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
+        try:
+            meta = json.loads(meta_file.read_text())
+            job_of_coordinator, node = meta.get('slurm_job'), meta.get('node') or node
+        except (OSError, ValueError, AttributeError):
+            job_of_coordinator = None
 
         def forget_pid():
             for path in (pid_file, meta_file):
@@ -965,6 +982,8 @@ class ContinuousCLI:
                 forget_pid()
             if pid is not None:
                 verdict, detail = self._coordinator_check(pid)
+                if verdict != 'elsewhere':
+                    session = job_of_coordinator
                 if verdict == 'ours':
                     try:
                         send = os.killpg if os.getpgid(pid) == pid else os.kill
@@ -993,13 +1012,13 @@ class ContinuousCLI:
                           f"{os.uname().nodename}.")
 
         # Every SLURM job recorded for this campaign
-        try:
-            job_of_coordinator = json.loads(meta_file.read_text()).get('slurm_job')
-        except (OSError, ValueError, AttributeError):
-            job_of_coordinator = None
         over = set()
         for job_id in self._recorded_slurm_jobs():
             found = True
+            if job_id == session and self._nodes_of_slurm_job(job_id) <= {node}:
+                print(f"  SLURM job {job_id}, in which it was started, goes on.")
+                self._forget_slurm_job(job_id, is_over=False)
+                continue
             try:
                 result = subprocess.run(['scancel', job_id], capture_output=True, text=True)
             except Exception as e:
@@ -1043,16 +1062,17 @@ class ContinuousCLI:
         False if a server is still there.
 
         Uses what the campaign recorded for THIS host (the server state file and
-        the metrics pid file are per node), and the evaluators that carry its name.
-        On the login node of a SLURM run there is neither and nothing is done:
-        cancelling the job ended those processes.
+        the metrics pid file are per node), and the evaluators and servers that carry
+        its name. On the login node of a SLURM run there is neither and nothing is
+        done: cancelling the job ended those processes.
         """
-        from hpc_metrics import evaluators_of_campaign
+        from hpc_metrics import evaluators_of_campaign, servers_of_campaign
 
         ok = True
         node = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
         if ((self.state_dir / f'carla_servers_{node}.json').exists()
-                or evaluators_of_campaign(self.state_dir)):     # on a server that was started by hand
+                or evaluators_of_campaign(self.state_dir)       # on a server that was started by hand
+                or servers_of_campaign(self.state_dir)):
             print(f"Stopping evaluators and CARLA servers on {node}...")
             try:
                 ok = subprocess.run(['python3', str(self.project_root / 'carla_server_manager.py'),

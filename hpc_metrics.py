@@ -116,15 +116,49 @@ def visible_gpu_device(ordinal, env=None):
 CAMPAIGN_ENV = "HPC_CARLA_CAMPAIGN"
 
 
-def campaign_of(pid):
-    """State directory of the campaign that started this server or evaluator. None if
-    it does not say: started by hand, or not readable."""
-    key = CAMPAIGN_ENV.encode() + b"="
+def setting_of(pid, name):
+    """An environment variable that a process was started with. None if it has none, or
+    if we may not look."""
+    key = os.fsencode(name) + b"="
     try:
         with open(f"/proc/{pid}/environ", "rb") as f:
             return next((os.fsdecode(v[len(key):]) for v in f.read().split(b"\0") if v.startswith(key)), None)
     except OSError:
         return None
+
+
+def campaign_of(pid):
+    """State directory of the campaign that started this server or evaluator. None if
+    it does not say: started by hand, or not readable."""
+    return setting_of(pid, CAMPAIGN_ENV)
+
+
+def _command_lines():
+    """(pid, argv) of every other process on this node."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return
+    for name in names:
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                yield int(name), [os.fsdecode(arg) for arg in f.read().split(b"\0")]
+        except OSError:
+            continue
+
+
+def servers_of_campaign(state_dir):
+    """{pid: RPC port} of the CARLA servers on this node, with their containers, that the
+    campaign with this state directory has started."""
+    campaign = str(Path(state_dir).resolve())
+    found = {}
+    for pid, argv in _command_lines():
+        port = next((arg.partition("=")[2] for arg in argv if re.match(r"-carla-rpc-port=\d+$", arg)), None)
+        if port and campaign_of(pid) == campaign:
+            found[pid] = int(port)
+    return found
 
 
 def running_evaluators():
@@ -134,22 +168,7 @@ def running_evaluators():
     around an evaluator are among them, but carry its whole command as ONE token,
     so only the evaluator itself has its options as arguments of their own.
     """
-    found = {}
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return found
-    for name in names:
-        if not name.isdigit() or int(name) == os.getpid():
-            continue
-        try:
-            with open(f"/proc/{name}/cmdline", "rb") as f:
-                argv = [os.fsdecode(arg) for arg in f.read().split(b"\0")]
-        except OSError:
-            continue
-        if any("leaderboard_evaluator" in arg for arg in argv):
-            found[int(name)] = argv
-    return found
+    return {pid: argv for pid, argv in _command_lines() if any("leaderboard_evaluator" in arg for arg in argv)}
 
 
 def evaluators_on_port(rpc):

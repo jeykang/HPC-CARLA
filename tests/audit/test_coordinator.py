@@ -240,6 +240,16 @@ def test_job_marker_outlives_a_stop_signal(coordinator):
     expect(run.markers("slurm_jobs"), ["77.node-A", "77.submitted"], "markers after the signal")
 
 
+# A run that was started by hand inside the job does not come back with it. Its marker
+# would have made a later `stop` cancel the interactive session around it.
+def test_marker_of_a_run_started_by_hand_goes_with_it(coordinator):
+    run = coordinator().start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=1, COORDINATOR_ALONE=1).started()
+    expect(run.markers("slurm_jobs"), ["77.node-A"], "markers while the run goes on")
+    os.kill(run.process.pid, signal.SIGTERM)
+    expect(run.exit_status(), 143, "exit status after the signal")
+    expect(run.markers("slurm_jobs"), [], "markers after the signal")
+
+
 # The run was over while one worker was still starting a server. That process went on,
 # took the stop of its server for a failed boot, and started another one, which stayed.
 # (What records a job that still drives has to go on.)
@@ -316,6 +326,15 @@ def test_one_node_giving_up_does_not_end_a_multi_node_job(coordinator):
     expect(run.running, True, "coordinator alive while the other node still works")
     (run.state / "gave_up" / "77.node-B").touch()
     expect(run.exit_status(), 1, "exit status once every node gave up")
+
+
+# `start --local` inside a job of two nodes: the other one has no coordinator. A run that
+# no worker could go on with waited for it to give up, too, until the job's time limit.
+def test_a_run_started_by_hand_does_not_wait_for_the_other_nodes_of_its_job(coordinator):
+    run = coordinator(GIVES_UP).start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=2, COORDINATOR_ALONE=1)
+    expect(run.exit_status(), 1, "exit status with jobs pending and no worker left")
+    expect((run.markers("gave_up"), run.markers("slurm_jobs")), ([f"local-{NODE}.{NODE}"], []),
+           "record of the node giving up, marker of the job")
 
 
 # SLURM starts a job that it had put back in its queue under the same number, and
