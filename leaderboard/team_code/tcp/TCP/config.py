@@ -26,6 +26,8 @@ class GlobalConfig:
 	scale = 1 # image pre-processing
 	crop = 256 # image pre-processing
 
+	imagenet_weights = True # start the ResNet from these (a download), for training
+
 	lr = 1e-4 # learning rate
 
 	# Controller

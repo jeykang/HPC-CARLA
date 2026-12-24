@@ -5,7 +5,8 @@ team_code/{tcp,interfuser,lav}/*_agent.py. Each test gives both the same sensor 
 and compares, tick by tick, what reaches the networks and what reaches the car. The
 networks are stand-ins with plausible answers, so this needs neither weights nor a
 GPU nor CARLA, but it needs torch, torchvision and OpenCV: run it in the container.
-The repository has no original agent for CILRS, NEAT and Roach.
+The repository has no original agent for CILRS, NEAT and Roach. The last tests look at
+the real networks.
 """
 import copy
 import importlib
@@ -304,7 +305,7 @@ def test_interfuser(stand_ins):
         waypoints = path(call, 0.1 * math.sin(call / 9.0), 4.0 + call % 3, 10)
         return meta, waypoints[None], tensor([[3.0, 0.0]]), tensor([red]), tensor([[3.0, 0.0]]), None
 
-    def interfuser_baseline():
+    def interfuser_baseline(**options):
         made.append(("policy", Network(answer)))
         return made[-1][1]
 
@@ -368,6 +369,29 @@ def test_lav(stand_ins):
         original._global_plan = pipeline._global_plan = global_plan()
         driven = compare(original, pipeline, made, ["segmentation", "brake", "LiDAR", "planning"], config["sensors"])
     assert (driven[:, 1] > 0).any() and (driven[:, 2] > 0).any(), "the drive should accelerate and brake"
+
+
+@pytest.mark.parametrize("name", ["cilrs", "interfuser", "lav", "neat", "roach", "tcp"])
+def test_networks_need_no_download(name, stand_ins, monkeypatch, tmp_path):
+    """The checkpoint holds every weight: a node without internet must not have to fetch ImageNet's first."""
+    if name == "interfuser":
+        pytest.importorskip("timm")
+
+    def download(url, *args, **kwargs):
+        pytest.fail(f"{name}.yaml downloads {url}")
+
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path))     # which holds nothing from an earlier download
+    monkeypatch.setattr(torch.hub, "download_url_to_file", download)
+    monkeypatch.setattr(torch.nn.Module, "load_state_dict", lambda *args, **kwargs: None)
+    built = []
+    real = torch.nn.Module.eval
+    monkeypatch.setattr(torch.nn.Module, "eval", lambda self: built.append(type(self).__name__) or real(self))
+
+    agent = pipeline_agent(yaml.safe_load((TEAM_CODE / f"configs/{name}.yaml").read_text()))
+    for step in agent._pipeline._modules:               # what is not loaded yet comes with the first tick
+        for load in ("_load", "_load_model", "_ensure_net"):
+            getattr(step, load, lambda: None)()
+    assert built, "no network was built"
 
 
 def test_lav_pillar_maximum():

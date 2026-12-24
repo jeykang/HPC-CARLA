@@ -284,7 +284,8 @@ pipeline:
       model:
         module: team_code.interfuser.interfuser.timm.models.interfuser
         class_name: interfuser_baseline
-        args: {}
+        args:
+          imagenet_weights: false       # the checkpoint replaces them, and a node may be offline
       checkpoint_path: /workspace/leaderboard/team_code/interfuser/interfuser.pth.tar
       checkpoint_state_dict_key: state_dict
       device: cuda

@@ -39,7 +39,7 @@ class TCP(nn.Module):
 		self.turn_controller = PIDController(K_P=config.turn_KP, K_I=config.turn_KI, K_D=config.turn_KD, n=config.turn_n)
 		self.speed_controller = PIDController(K_P=config.speed_KP, K_I=config.speed_KI, K_D=config.speed_KD, n=config.speed_n)
 
-		self.perception = resnet34(pretrained=True)
+		self.perception = resnet34(pretrained=config.imagenet_weights)
 
 		self.measurements = nn.Sequential(
 							nn.Linear(1+2+6, 128),

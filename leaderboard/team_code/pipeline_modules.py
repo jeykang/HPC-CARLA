@@ -1278,6 +1278,7 @@ class TCPModelRunner:
         cfg = GlobalConfig()
         cfg.pred_len = 4
         cfg.seq_len = 1
+        cfg.imagenet_weights = False     # the checkpoint replaces them, and a node may be offline
 
         model = TCP(cfg)
         ckpt = torch.load(self.checkpoint_path, map_location="cpu")

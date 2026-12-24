@@ -644,6 +644,7 @@ class Interfuser(nn.Module):
         use_different_backbone=False,
         use_view_embed=True,
         use_mmad_pretrain=None,
+        imagenet_weights=True,
     ):
         super().__init__()
         self.traffic_pred_head_type = traffic_pred_head_type
@@ -680,21 +681,21 @@ class Interfuser(nn.Module):
         if use_different_backbone:
             if rgb_backbone_name == "r50":
                 self.rgb_backbone = resnet50d(
-                    pretrained=True,
+                    pretrained=imagenet_weights,
                     in_chans=in_chans,
                     features_only=True,
                     out_indices=[4],
                 )
             elif rgb_backbone_name == "r26":
                 self.rgb_backbone = resnet26d(
-                    pretrained=True,
+                    pretrained=imagenet_weights,
                     in_chans=in_chans,
                     features_only=True,
                     out_indices=[4],
                 )
             elif rgb_backbone_name == "r18":
                 self.rgb_backbone = resnet18d(
-                    pretrained=True,
+                    pretrained=imagenet_weights,
                     in_chans=in_chans,
                     features_only=True,
                     out_indices=[4],
@@ -743,19 +744,19 @@ class Interfuser(nn.Module):
         else:
             if rgb_backbone_name == "r50":
                 self.rgb_backbone = resnet50d(
-                    pretrained=True, in_chans=3, features_only=True, out_indices=[4]
+                    pretrained=imagenet_weights, in_chans=3, features_only=True, out_indices=[4]
                 )
             elif rgb_backbone_name == "r101":
                 self.rgb_backbone = resnet101d(
-                    pretrained=True, in_chans=3, features_only=True, out_indices=[4]
+                    pretrained=imagenet_weights, in_chans=3, features_only=True, out_indices=[4]
                 )
             elif rgb_backbone_name == "r26":
                 self.rgb_backbone = resnet26d(
-                    pretrained=True, in_chans=3, features_only=True, out_indices=[4]
+                    pretrained=imagenet_weights, in_chans=3, features_only=True, out_indices=[4]
                 )
             elif rgb_backbone_name == "r18":
                 self.rgb_backbone = resnet18d(
-                    pretrained=True, in_chans=3, features_only=True, out_indices=[4]
+                    pretrained=imagenet_weights, in_chans=3, features_only=True, out_indices=[4]
                 )
             embed_layer = partial(HybridEmbed, backbone=self.rgb_backbone)
 
@@ -1065,7 +1066,7 @@ class Interfuser(nn.Module):
 
 
 @register_model
-def interfuser_baseline(**kwargs):
+def interfuser_baseline(imagenet_weights=True, **kwargs):
     model = Interfuser(
         enc_depth=6,
         dec_depth=6,
@@ -1074,5 +1075,6 @@ def interfuser_baseline(**kwargs):
         lidar_backbone_name="r18",
         waypoints_pred_head="gru",
         use_different_backbone=True,
+        imagenet_weights=imagenet_weights,
     )
     return model
