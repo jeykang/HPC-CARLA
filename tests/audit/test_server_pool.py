@@ -555,7 +555,7 @@ def test_a_dead_server_is_noticed_at_once(server):
 def test_a_new_server_answers_the_requests_made_before_it(server, boots):
     _, fate = boots
     flag = server.STATE_DIR / "restart" / f"{server.NODE_NAME}_gpu0.restart"
-    flag.parent.mkdir()
+    flag.parent.mkdir(parents=True)
     flag.write_text("operator restart-gpu\n")
     expect(server.ensure(0, 2000, 100, 5000), 0, "ensure")
     expect(flag.exists(), False, "request made before the boot")
@@ -958,6 +958,16 @@ def test_where_only_a_connection_can_tell_it_is_not_closed_at_once(monkeypatch):
         expect(hpc_metrics.is_port_open("127.0.0.1", port), True, "open port")
         assert duration.result(10) >= 0.05
     expect(hpc_metrics.is_port_open("127.0.0.1", port), False, "closed port")
+
+
+# The help text and a look at the servers' health made the folders `collection_state/` and
+# `logs/`, and failed in a checkout that is read-only.
+@pytest.mark.parametrize("command", ["--help", "health"])
+def test_a_look_at_the_servers_creates_nothing(tmp_path, command):
+    env = {name: value for name, value in os.environ.items() if name not in ("PROJECT_ROOT", "STATE_DIR", "LOG_DIR")}
+    done = subprocess.run([sys.executable, str(ROOT / "carla_server_manager.py"), command], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=30)
+    expect((done.returncode, done.stderr, os.listdir(tmp_path)), (0, "", []), "exit status, errors and new files")
 
 
 # ------------------------------------------------------------ GPU metrics

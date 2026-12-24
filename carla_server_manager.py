@@ -22,8 +22,6 @@ from typing import List, Dict, Tuple, Optional
 PROJECT_ROOT = Path(os.environ.get("PROJECT_ROOT", os.getcwd()))
 STATE_DIR    = Path(os.environ.get("STATE_DIR", PROJECT_ROOT / "collection_state"))
 LOG_DIR      = Path(os.environ.get("LOG_DIR", PROJECT_ROOT / "logs"))
-STATE_DIR.mkdir(parents=True, exist_ok=True)
-LOG_DIR.mkdir(parents=True, exist_ok=True)
 THIS_CAMPAIGN = str(STATE_DIR.resolve())
 
 DEFAULT_BASE      = setting("BASE_RPC_PORT", 2000)
@@ -47,6 +45,7 @@ def _write_state(state: Dict) -> None:
     # Per-process temp name: every worker on the node runs `ensure` against this
     # one file, and a shared temp name lets one writer rename another's file away
     # (os.replace then raises, which start_one reports as a failed launch).
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = STATE_FILE.with_suffix(f".{os.getpid()}.tmp")
     with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
@@ -476,6 +475,7 @@ def start_one(gpu_id: int, rpc: int, tm: int) -> Optional[int]:
     for sub in ("tmp", ".cache", ".config"):
         (home / sub).mkdir(parents=True, exist_ok=True)
     try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
         with open(log_path, "ab", buffering=0) as logf:
             proc = subprocess.Popen(
                 _build_run_args(gpu_id, rpc, tm),
