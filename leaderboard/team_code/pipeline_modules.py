@@ -304,7 +304,7 @@ class LidarHistogramFromXYZ:
         compass = float(context.get(self.compass_key, 0.0))
         if np.isnan(compass):
             compass = 0.0
-        pos = np.asarray(context[self.pos_key], dtype=np.float32)
+        pos = np.asarray(context[self.pos_key], dtype=np.float64)
         if pos.shape[0] < 2:
             raise ValueError(f"pos must be a 2-vector, got {pos}")
 
@@ -593,8 +593,11 @@ class NumpyToTorch:
 class ImageHWCToTorchCHW:
     """Convert an HxWxC numpy image to torch CHW float tensor.
 
-    - Optionally resizes via PIL before cropping (resize_wh = (width, height)).
-    - Optionally center-crops to a square (center_crop = int side length).
+    - Optionally resizes via PIL before cropping (resize_wh = (width, height)),
+      with the filter named by resample ("bilinear", "bicubic", "nearest", ...).
+      PIL's own default, which an agent gets that names none, is bicubic.
+    - Optionally center-crops to a square (center_crop = int side length), with
+      the rounding of torchvision's CenterCrop when the margin is odd.
     - Optionally divides by 255.
     - Optionally normalizes with mean/std (RGB order).
     """
@@ -610,6 +613,7 @@ class ImageHWCToTorchCHW:
         add_batch_dim: bool = True,
         resize_wh: Optional[Tuple[int, int]] = None,
         center_crop: Optional[int] = None,
+        resample: str = "bilinear",
     ):
         self.in_key = in_key
         self.out_key = out_key or in_key
@@ -620,6 +624,7 @@ class ImageHWCToTorchCHW:
         self.add_batch_dim = bool(add_batch_dim)
         self.resize_wh = tuple(resize_wh) if resize_wh is not None else None
         self.center_crop = int(center_crop) if center_crop is not None else None
+        self.resample = str(resample).upper()
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         import torch
@@ -636,12 +641,12 @@ class ImageHWCToTorchCHW:
             from PIL import Image as _PILImage
             pil = _PILImage.fromarray(img.astype(np.uint8))
             if self.resize_wh is not None:
-                pil = pil.resize(self.resize_wh, _PILImage.BILINEAR)
+                pil = pil.resize(self.resize_wh, getattr(_PILImage, self.resample))
             if self.center_crop is not None:
                 w, h = pil.size
                 c = self.center_crop
-                left = (w - c) // 2
-                top = (h - c) // 2
+                left = int(round((w - c) / 2.0))
+                top = int(round((h - c) / 2.0))
                 pil = pil.crop((left, top, left + c, top + c))
             img = np.asarray(pil)
 
@@ -827,6 +832,29 @@ class WarmupAndFrameSkip:
             context[PIPELINE_STOP_KEY] = True
             return context
 
+        return context
+
+
+class HoldControl:
+    """Pass on a new control only every n-th tick and repeat it in between.
+
+    The steps before this one still run on every tick, and controllers with a
+    memory still get every tick; only their result is dropped. InterFuser drives
+    this way (interfuser_agent.py, end of run_step). WarmupAndFrameSkip leaves
+    the steps after it out instead.
+
+    During the first `warmup_steps` ticks every control is passed on.
+    """
+
+    def __init__(self, every_n: int = 2, warmup_steps: int = 0, control_key: str = "control"):
+        self.every_n = max(1, int(every_n))
+        self.warmup_steps = int(warmup_steps)
+        self.control_key = str(control_key)
+
+    def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        step = int(context["global_step"])
+        if step >= self.warmup_steps and step % self.every_n and context.get("last_control") is not None:
+            context[self.control_key] = context["last_control"]
         return context
 
 

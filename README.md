@@ -556,11 +556,11 @@ reproductions only; **none of them has run on a cluster yet**.
   the same held-out fold against each other.
 
 Changes to how the agents drive. They bring the pipeline closer to the original agents' code and were
-checked against that code with the same inputs, but not in a simulator. **TCP, CILRS and LAV no longer
-drive as they did for the scores above, so new scores of theirs cannot be compared with those.**
-InterFuser, NEAT and Roach still do. For them, too, new scores are not comparable at night (weathers
-14 to 20) and in Town07 and Town10HD: since 2026-11-30 the headlights are on at night, and these two
-towns have their own scenarios (see *Headlights* and *Town07 and Town10HD* above).
+checked against that code with the same inputs, but not in a simulator. **TCP, CILRS, LAV and, since
+2026-12-24, InterFuser no longer drive as they did for the scores above, so new scores of theirs cannot
+be compared with those.** NEAT and Roach still do. For them, too, new scores are not comparable at night
+(weathers 14 to 20) and in Town07 and Town10HD: since 2026-11-30 the headlights are on at night, and
+these two towns have their own scenarios (see *Headlights* and *Town07 and Town10HD* above).
 
 - **LAV's route inputs (2026-12-23).** The network was told on every tick that the next route point
   lay behind the car: the pipeline turned the signs of a target that was already in LAV's frame. The
@@ -585,6 +585,12 @@ towns have their own scenarios (see *Headlights* and *Town07 and Town10HD* above
   agent from the second. On synthetic drives, TCP now gets the original agent's network inputs and
   gives its controls on every tick. `TCPBetaControl` lost four arguments with this; a copy of
   `tcp.yaml` that still names them stops at the start with a message that says so.
+- **InterFuser's held controls and pictures (2026-12-24).** The original decides on every tick, but from
+  the sixth tick on it passes on only every second control and repeats it on the tick after. The pipeline
+  gave the car a new one on each tick. The original also shrinks its pictures with a bicubic filter, where
+  the pipeline used a bilinear one, and the pipeline cut out the two side views one pixel too far to the
+  left. On synthetic drives, InterFuser now gets the original agent's network inputs and gives its
+  controls on every tick. How much this changes its scores is not known.
 - **LiDAR of InterFuser and LAV (2026-12-23).** Neither YAML says what LiDAR the agent needs. Since
   2026-12-01 the Leaderboard lets an agent choose, and the pipeline then filled the gaps with a weaker
   one: 32 channels, 50 m and 100,000 points per second. The agents now get the Leaderboard's own again

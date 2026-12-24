@@ -6,6 +6,8 @@
 #   - LiDAR histogram reused every 2 steps (always recomputed in first 4 steps)
 #   - Traffic-meta tracker updated every 2 steps with EMA (momentum=0)
 #   - InterfuserController with full collision-avoidance and red-light logic
+#   - Every control held for 2 ticks after the first 5, while network, tracker
+#     and controller go on running on every tick
 #
 # To revert to legacy mode, delete the `pipeline:` block and restore:
 #   agent_config:
@@ -174,6 +176,7 @@ pipeline:
   #   size 224 → resize (341w×256h) then center-crop 224
   #   size 128 → resize (195w×146h) then center-crop 128
   #   center (no scale) → center-crop 128, no resize
+  # It resizes with PIL's default filter, which is bicubic (since Pillow 7).
 
   - module: team_code.pipeline_modules
     class: ImageHWCToTorchCHW
@@ -181,6 +184,7 @@ pipeline:
       in_key: rgb_raw
       out_key: rgb_t
       resize_wh: [341, 256]
+      resample: bicubic
       center_crop: 224
       mean: [0.485, 0.456, 0.406]
       std:  [0.229, 0.224, 0.225]
@@ -193,6 +197,7 @@ pipeline:
       in_key: rgb_left_raw
       out_key: rgb_left_t
       resize_wh: [195, 146]
+      resample: bicubic
       center_crop: 128
       mean: [0.485, 0.456, 0.406]
       std:  [0.229, 0.224, 0.225]
@@ -205,6 +210,7 @@ pipeline:
       in_key: rgb_right_raw
       out_key: rgb_right_t
       resize_wh: [195, 146]
+      resample: bicubic
       center_crop: 128
       mean: [0.485, 0.456, 0.406]
       std:  [0.229, 0.224, 0.225]
@@ -234,6 +240,7 @@ pipeline:
       out_key: cmd_one_hot
       num_cmds: 6
       one_based: true
+      negative_to: 5              # a VOID (-1): the original's cmd_one_hot[command - 1] marks the fifth slot
 
   - module: team_code.pipeline_modules
     class: AssembleVector
@@ -350,3 +357,12 @@ pipeline:
       max_speed: 5.0
       collision_buffer: [2.5, 1.2]
       detect_threshold: 0.04
+
+  # From the sixth tick on, the original passes on the control of every second
+  # tick only and repeats it on the tick after.
+
+  - module: team_code.pipeline_modules
+    class: HoldControl
+    args:
+      every_n: 2
+      warmup_steps: 5

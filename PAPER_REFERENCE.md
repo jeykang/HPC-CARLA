@@ -607,7 +607,8 @@ seg_head:    3-channel segmentation + sigmoid
 
 #### Image preprocessing
 
-Matches `create_carla_rgb_transform()` from the original agent exactly:
+As `create_carla_rgb_transform()` of the original agent: resized with PIL's default filter, which is
+bicubic (`resample: bicubic`), and cropped with torchvision's rounding:
 
 | Stream | Input resolution | Resize (W×H) | Crop | Output |
 |--------|-----------------|--------------|------|--------|
@@ -618,6 +619,9 @@ Matches `create_carla_rgb_transform()` from the original agent exactly:
 
 All images normalised: `mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`.
 
+> The published InterFuser scores were driven with bilinear resizing and with the two side views cut out
+> one pixel further left, although this section already called the preprocessing identical.
+
 #### LiDAR preprocessing
 
 ```
@@ -627,6 +631,13 @@ lidar_hist = lidar_to_histogram_features(transformed_xyz, crop=224)
 ```
 
 LiDAR histogram cached every 2 frames (`reuse_every_n=2`, warmup: always update for first 4).
+
+#### Held controls
+
+Network, tracker and controller run on every tick, but from the sixth tick on the car gets only the
+control of every second one, repeated on the tick after (`HoldControl`, as in the original's `run_step`).
+
+> The published InterFuser scores were driven with a new control on every tick.
 
 #### Input tensor assembly
 
@@ -1823,7 +1834,7 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `ExtractLidarXYZ` | Extraction | sensor_id, out_key, flip_y, **num_cols** |
 | `RoutePlannerNextCommand` | Routing | gps_key, out_pos/wp/cmd_key, min/max_distance |
 | `TargetPointFromNextWaypoint` | Routing | pos_key, compass_key, wp_key, out_key |
-| `ImageHWCToTorchCHW` | Image | in_key, resize_wh, center_crop, mean, std |
+| `ImageHWCToTorchCHW` | Image | in_key, resize_wh, resample, center_crop, mean, std |
 | `HorizontalCameraConcat` | Image | in_keys, out_key |
 | `MultiCameraToTorchBatch` | Image | in_keys, out_key, divide_by_255 |
 | `LidarHistogramFromXYZ` | LiDAR/IF | lidar_xyz_key, compass_key, pos_key, crop, reuse_every_n |
@@ -1855,8 +1866,9 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `InterfuserControllerModule` | InterFuser | speed/waypoints/junction/traffic_light/stop_sign_key, detect_threshold |
 | `NumpyToTorch` | Utility | in_key, out_key, device, dtype, add_batch_dim |
 | `TorchModelRunner` | Utility | model spec, checkpoint_path, inputs dict, output_key |
-| `WarmupAndFrameSkip` | Utility | warmup_steps, every_n |
-| `CommandOneHotFromNextCommand` | Glue | cmd_key, num_cmds, one_based |
+| `WarmupAndFrameSkip` | Scheduling | warmup_steps, every_n |
+| `HoldControl` | Scheduling | every_n, warmup_steps |
+| `CommandOneHotFromNextCommand` | Glue | cmd_key, num_cmds, one_based, negative_to |
 | `NormalizeScalar` | Glue | in_key, out_key, denom |
 | `AssembleVector` | Glue | keys, out_key |
 | `SetValue` | Glue | key, value |

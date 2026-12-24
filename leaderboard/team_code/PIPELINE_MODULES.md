@@ -100,8 +100,13 @@ $$\text{target} = R^T(\theta)\,(wp - pos), \quad \theta = \text{compass} + \pi/2
 Convert an HxWxC numpy image to a (1, C, H, W) float32 CUDA tensor with optional resize, crop, and ImageNet normalisation.
 
 - **Args**: `in_key`, `out_key=None` (defaults to `in_key`), `device='cuda'`, `divide_by_255=True`,
-  `mean=None`, `std=None`, `add_batch_dim=True`, `resize_wh=None`, `center_crop=None`
+  `mean=None`, `std=None`, `add_batch_dim=True`, `resize_wh=None`, `center_crop=None`,
+  `resample='bilinear'`
 - **Writes**: `context[out_key]` — `torch.Tensor (1, C, H, W)` float32
+
+`resample` names the filter for `resize_wh` (`bilinear`, `bicubic`, `nearest`, ...). An agent whose own
+code calls PIL's `resize` without a filter, like InterFuser's, needs `bicubic`, PIL's default. When the
+crop's margin is odd, the crop is rounded as in torchvision's `CenterCrop`.
 
 ### `HorizontalCameraConcat`
 Concatenate multiple camera images horizontally (along axis 1) into one wide array.
@@ -439,9 +444,18 @@ fully YAML-driven inference pipelines without writing any Python.
 ### `WarmupAndFrameSkip`
 Optionally short-circuit the rest of the pipeline for a warmup period or on every-N-steps
 frame-skipping. Sets `context['control']` to a hold value and sets `context[stop_key] = True`,
-which causes `PipelineEngine` to stop processing the remaining modules for that tick.
+which causes `PipelineEngine` to stop processing the remaining modules for that tick. The steps before it
+run on every tick, so its place in the list decides what a skipped tick still updates.
 
 - **Args**: `warmup_steps=0`, `every_n=1`, `warmup_control=None`, `stop_key='__pipeline_stop__'`
+
+### `HoldControl`
+Pass on a new control only every `every_n`-th tick and repeat it in between; during the first
+`warmup_steps` ticks every control is passed on. Unlike `WarmupAndFrameSkip` it leaves nothing out: as the
+last step it lets networks, trackers and controllers run on every tick and replaces only the result.
+InterFuser drives this way (`every_n: 2`, `warmup_steps: 5`).
+
+- **Args**: `every_n=2`, `warmup_steps=0`, `control_key='control'`
 
 ---
 
@@ -451,7 +465,8 @@ which causes `PipelineEngine` to stop processing the remaining modules for that 
 Convert `next_command` to a one-hot float32 vector (1-based by default, 6-way).
 
 - **Args**: `cmd_key='next_command'`, `out_key='cmd_one_hot'`, `num_cmds=6`,
-  `one_based=True`, `clamp=True`, `negative_to=4`
+  `one_based=True`, `clamp=True`, `negative_to=4` (the command that a negative one, `VOID`, counts as:
+  4 in TCP's code, 5 in InterFuser's)
 
 ### `NormalizeScalar`
 Normalize a scalar: `out = float(in) / denom`.

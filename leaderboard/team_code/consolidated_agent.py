@@ -486,7 +486,13 @@ class ConsolidatedAgent(AutonomousAgent):
 
         control = self._coerce_control(control)
         if self._pipeline is not None:
-            self._pipeline_last_control = control
+            # A copy: an extension may change the control it is given in place,
+            # and some pipelines give out the previous control once more.
+            self._pipeline_last_control = carla.VehicleControl(
+                throttle=control.throttle, steer=control.steer, brake=control.brake,
+                hand_brake=control.hand_brake, reverse=control.reverse,
+                manual_gear_shift=control.manual_gear_shift, gear=control.gear,
+            )
 
         # Optional: allow extensions to postprocess control with access to inputs.
         control = (
