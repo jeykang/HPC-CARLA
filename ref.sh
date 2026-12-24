@@ -11,8 +11,12 @@ unset PROJECT_ROOT STATE_DIR LOG_DIR DATASET_DIR
 export HPC_CARLA_SERVER_METRICS=0 HPC_CARLA_WRITE_RUN_META=0 HPC_CARLA_WRITE_STATIC_INFO=0 HPC_CARLA_DISABLE_METRICS_DAEMON=1
 
 # Nothing is deleted under a run that could not be stopped, or that is still shutting down.
-jobs=$({ ls collection_state/slurm_jobs 2>/dev/null || true; } | cut -d. -f1 | sort -u | paste -sd, -)
-python3 continuous_cli.py stop --force
+jobs=$({ ls collection_state/slurm_jobs 2>/dev/null || true; } | cut -d. -f1 | sort -u)
+said=$(python3 continuous_cli.py stop --force) || { echo "$said"; exit 1; }
+echo "$said"
+# `stop` lets a job go on in which `start --local` was typed. That one is not waited for.
+kept=$(sed -n 's/^ *SLURM job \([0-9_]*\), in which it was started, goes on\.$/\1/p' <<<"$said")
+jobs=$({ grep -vxF -e "${kept:-none}" <<<"$jobs" || true; } | paste -sd, -)
 while [ -n "$jobs" ]; do
   if left=$(squeue -h -j "$jobs" 2>&1); then
     [ -n "$left" ] || break

@@ -269,14 +269,33 @@ def test_starting_over_waits_until_slurm_says_that_the_job_has_ended(checkout):
     marker = checkout / "collection_state/slurm_jobs/77.node-A"
     marker.parent.mkdir(parents=True)
     marker.touch()
-    (checkout / "squeue.1").write_text("1\nUnable to contact slurm controller\n")
-    (checkout / "squeue.2").write_text("0\n77 main carla CG\n")
-    (checkout / "squeue.3").write_text("1\nslurm_load_jobs error: Invalid job id specified\n")
+    (checkout / "squeue.1").write_text("0\nR 0\n")                    # `stop` asks first
+    (checkout / "squeue.2").write_text("1\nUnable to contact slurm controller\n")
+    (checkout / "squeue.3").write_text("0\n77 main carla CG\n")
+    (checkout / "squeue.4").write_text("1\nslurm_load_jobs error: Invalid job id specified\n")
     result, calls = start_over(checkout)
     asked = "squeue -h -j 77 with 1 agent"
-    expect(calls[:6], ["scancel 77 with 1 agent", asked, "sleep 5 with 1 agent", asked, "sleep 5 with 1 agent", asked],
+    expect(calls[1:7], ["scancel 77 with 1 agent", asked, "sleep 5 with 1 agent", asked, "sleep 5 with 1 agent", asked],
            "calls before anything was deleted")
     assert not (checkout / "dataset").exists() or not list((checkout / "dataset").iterdir()), result.stdout
+
+
+# `start --local` was typed in the interactive job 77. `stop` ends the run and lets that job go on,
+# and ref.sh waited until it had ended: in that very session for ever.
+def test_starting_over_does_not_wait_for_the_job_it_is_typed_in(checkout):
+    state = checkout / "collection_state"
+    (state / "slurm_jobs").mkdir(parents=True)
+    (state / "slurm_jobs/77.node-A").touch()
+    (state / "coordinator.pid").write_text(str(2 ** 22 + 1))         # it has ended already
+    (state / "coordinator.meta.json").write_text(json.dumps(
+        {"pid": 2 ** 22 + 1, "host": os.uname().nodename, "node": "node-A", "slurm_job": "77"}))
+    (checkout / "carla_official.sif").touch()
+    for number in "123":
+        (checkout / f"squeue.{number}").write_text("0\nR 0\n")
+    result, calls = start_over(checkout)
+    assert "SLURM job 77, in which it was started, goes on" in result.stdout, result.stdout + result.stderr
+    expect([call.split(" with ")[0].split()[0] for call in calls], ["squeue", "sbatch"], "calls")
+    expect(calls[-1].endswith("with 0 agent"), True, "results deleted before the new run")
 
 
 # A plain `stop` would let it finish, and `reset` then refuses.

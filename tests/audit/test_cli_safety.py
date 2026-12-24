@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -72,7 +73,8 @@ def test_command_line_follows_the_campaign_of_the_environment(tmp_path, monkeypa
     monkeypatch.setattr(continuous_cli.ContinuousCLI, "status",
                         lambda self: seen.update(state=self.state_dir, logs=self.log_dir, data=self.dataset_dir))
     monkeypatch.setattr(sys, "argv", ["continuous_cli.py", "status"])
-    continuous_cli.main()
+    with pytest.raises(SystemExit):
+        continuous_cli.main()
     expect(
         seen,
         {"state": tmp_path / "state", "logs": tmp_path / "logs", "data": tmp_path / "dataset"},
@@ -80,7 +82,8 @@ def test_command_line_follows_the_campaign_of_the_environment(tmp_path, monkeypa
     )
     other = tmp_path / "other"
     monkeypatch.setattr(sys, "argv", ["continuous_cli.py", "--project-root", str(other), "status"])
-    continuous_cli.main()
+    with pytest.raises(SystemExit):
+        continuous_cli.main()
     expect(
         seen,
         {"state": other / "collection_state", "logs": other / "logs", "data": other / "dataset"},
@@ -154,6 +157,103 @@ def test_stop_signals_the_coordinator_it_recorded(cli, force, expected):
         reap(process)
 
 
+# A plain `stop` lets a running evaluation finish, but it ended everything in the coordinator's
+# process group, and with that what records the job: it stayed "running" until the next start.
+@pytest.mark.parametrize("force", [False, True])
+def test_a_plain_stop_leaves_what_records_a_running_job(cli, force):
+    note = cli.project_root / "job"
+    cli.coordinator_script.write_text(
+        f"{sys.executable} -c '{SLEEPER}' manage_continuous.py run & echo $! > {note}; wait\n")
+    process = coordinator(cli)
+    try:
+        wait_until(lambda: note.exists() and note.read_text().endswith("\n"))
+        recording = int(note.read_text())
+        record(cli, process)
+        with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
+            assert cli.stop(force=force)
+        process.wait(timeout=10)
+        time.sleep(0.2)
+        expect(running(recording), not force, "what records the job goes on")
+    finally:
+        reap(process)
+
+
+def running(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+# A coordinator that was killed (out of memory, `kill -9`) leaves its workers behind, and they go on
+# taking jobs. `stop` said that it was not running, or that there was nothing to stop.
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("coordinator_is", ["killed", "at work"])
+def test_workers_without_a_coordinator_are_ended(cli, force, coordinator_is):
+    folder = cli.project_root / "scripts"
+    folder.mkdir()
+    worker = f"""{sys.executable} -c '{SLEEPER}' manage_continuous.py run &
+{sys.executable} -c '{SLEEPER}' carla_server_manager.py ensure &
+echo $$ $! $(jobs -p) > "$0.$1.pids"
+wait
+"""
+    (folder / "persistent_carla_worker.sh").write_text(worker)
+    (folder / "continuous_collection_persistent.sh").write_text(
+        f"bash {folder}/persistent_carla_worker.sh $1 &\nwait\n")
+    groups = {}
+    try:
+        for campaign in ("ours", "theirs"):
+            state = cli.state_dir if campaign == "ours" else cli.project_root / "another"
+            with patch.dict(os.environ, HPC_CARLA_CAMPAIGN=str(state.resolve())):
+                groups[campaign] = spawn(["bash", str(folder / "continuous_collection_persistent.sh"), campaign])
+            wait_until(lambda: len(pids(folder, campaign)) >= 3)
+            if coordinator_is == "killed":
+                os.kill(groups[campaign].pid, signal.SIGKILL)
+                groups[campaign].wait()
+        with patch("continuous_cli.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+            expect(cli.stop(force=force), True, "result of `stop`")
+        time.sleep(0.3)
+        shell, ensure, run = pids(folder, "ours")[:3]
+        left = coordinator_is == "at work"
+        expect((running(shell), running(ensure), running(run)), (left, left, left or not force),
+               "worker, the start of its server, and what records its job")
+        expect([running(pid) for pid in pids(folder, "theirs")[:3]], [True] * 3, "the workers of another campaign")
+    finally:
+        for process in groups.values():
+            reap(process)
+
+
+def pids(folder, campaign):
+    """The worker, what starts its server, and what records its job."""
+    note = folder / f"persistent_carla_worker.sh.{campaign}.pids"
+    if not note.exists() or not note.read_text().endswith("\n"):
+        return []
+    worker, ensure, *children = map(int, note.read_text().split())
+    return [worker, ensure, *(pid for pid in children if pid != ensure)]
+
+
+# The server of an evaluation that was left to finish. The next `stop` said that there was nothing
+# to stop, and only `stop --force` freed the GPU.
+@pytest.mark.parametrize("coordinator_is", ["gone", "at work"])
+def test_another_stop_ends_the_servers_that_are_idle_by_then(cli, capsys, coordinator_is):
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append((args[2:], kwargs["env"]["SLURMD_NODENAME"]))
+        return SimpleNamespace(returncode=0)
+
+    with patch("hpc_metrics.servers_of_campaign", return_value={41: 2000}), \
+            patch("continuous_cli.subprocess.run", side_effect=run), \
+            open(cli.state_dir / "coordinator_node-A.lock", "w") as node_lock:
+        if coordinator_is == "at work":
+            fcntl.flock(node_lock, fcntl.LOCK_EX)
+        expect(cli.stop(), True, "result")
+    idle = coordinator_is == "gone"
+    expect(commands, [(["stop", "--idle-only"], "node-A")] if idle else [], "calls of the server manager")
+    expect("Nothing to stop" in capsys.readouterr().out, not idle, "said that there is nothing to stop")
+
+
 def test_same_program_under_a_reused_pid_is_not_signalled(cli):
     process = coordinator(cli)
     try:
@@ -225,6 +325,36 @@ def start_locally(cli):
     (cli.state_dir / "job_queue.json").write_text('{"jobs": []}')
     with patch.object(cli, "check_prerequisites", return_value=True), patch.object(cli, "_setup_eval_env"):
         return cli.start(use_slurm=False)
+
+
+# A local run started eight workers unless it was told the number of GPUs. In an interactive job
+# with one GPU, a list of one device then seemed too short to be meant for them and was ignored,
+# so that seven servers went to GPUs that belonged to the jobs of others.
+@pytest.mark.parametrize("environment, nvidia_smi, expected", [
+    ({"GPUS_PER_NODE": "2", "CUDA_VISIBLE_DEVICES": "5"}, "", "2"),
+    ({"LOCAL_GPUS": "3"}, "", "3"),
+    ({"CUDA_VISIBLE_DEVICES": "5", "SLURM_GPUS_ON_NODE": "1"}, "GPU 0\nGPU 1", "1"),
+    ({"CUDA_VISIBLE_DEVICES": "GPU-12ab, GPU-34cd"}, "", "2"),
+    ({"CUDA_VISIBLE_DEVICES": "NoDevFiles", "SLURM_GPUS_ON_NODE": "4"}, "", "4"),
+    ({}, "GPU 0: A100 (UUID: GPU-1)\n  MIG 1g.5gb\nGPU 1: A100 (UUID: GPU-2)", "2"),
+    ({}, "", "8")], ids=["told so", "told so in the older way", "one device of a shared node", "by name", "in a job",
+                       "nvidia-smi", "nobody says"])
+def test_a_local_run_uses_the_gpus_that_it_has(cli, monkeypatch, tmp_path, capsys, environment, nvidia_smi, expected):
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "nvidia-smi").write_text(f"#!/bin/bash\necho '{nvidia_smi}'\nexit {0 if nvidia_smi else 9}\n")
+    (tools / "nvidia-smi").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.delenv("GPUS_PER_NODE")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    cli.coordinator_script.write_text(f"echo $GPUS_PER_NODE > {tmp_path}/gpus\necho '[coordinator] ready'\nsleep 120\n")
+    assert start_locally(cli)
+    pid = int((cli.state_dir / "coordinator.pid").read_text())
+    os.killpg(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    expect((tmp_path / "gpus").read_text().strip(), expected, "number of GPUs that the coordinator was given")
+    assert f"Using {expected} GPU" in capsys.readouterr().out
 
 
 # A coordinator ends at once while another one owns the node. After a second
@@ -363,10 +493,17 @@ def test_example_job_script_uses_the_queue_of_the_campaign(tmp_path, monkeypatch
 # ------------------------------------------------------- stop: the SLURM jobs
 
 
-def scheduler(replies):
+def scheduler(replies, state="R 0"):
+    """Stands in for scancel, and for squeue: the state of a job, and how often SLURM has started it again.
+    `state` can also be a dict with the replies about single jobs."""
     cancelled = []
 
     def run(args, **kwargs):
+        if args[0] == "squeue":
+            says = state.get(args[3], "R 0") if isinstance(state, dict) else state
+            if says == "unknown job":
+                return SimpleNamespace(returncode=1, stdout="", stderr="slurm_load_jobs error: Invalid job id specified")
+            return SimpleNamespace(returncode=1 if says == "" else 0, stdout=says + "\n", stderr="")
         assert args[0] == "scancel", args
         cancelled.append(args[1])
         code, message = replies.get(args[1], (0, ""))
@@ -397,6 +534,22 @@ def test_stop_cancels_every_job_of_the_campaign(cli, three_jobs):
     expect((cli.state_dir / "current_slurm_job.txt").exists(), False, "record of the latest job")
 
 
+# SLURM 23.11 keeps jobs that are over for some minutes, and its scancel reports success for them as
+# well as for numbers that it does not know. `stop` said that it had cancelled them, and then left
+# out that the coordinator goes on elsewhere.
+@pytest.mark.parametrize("squeue_says", [" ", "unknown job"])
+def test_a_job_that_is_over_is_not_said_to_be_cancelled(cli, three_jobs, capsys, squeue_says):
+    record(cli, SimpleNamespace(pid=2 ** 22 + 1), host="workstation-7")
+    cancelled, run = scheduler({}, {name: squeue_says for name in ("101", "202", "303")})
+    with patch("continuous_cli.subprocess.run", side_effect=run):
+        expect(cli.stop(), False, "result while the coordinator goes on")
+    said = capsys.readouterr().out
+    expect(sorted(cancelled), ["101", "202", "303"], "jobs a cancel was attempted for all the same")
+    expect([f"SLURM job {name} has already ended" in said for name in cancelled], [True] * 3, "said about them")
+    assert "Cancelled" not in said and "Run `continuous_cli.py stop` on workstation-7" in said, said
+    expect(sorted(p.name for p in three_jobs.iterdir()), ["README"], "markers left")
+
+
 def test_one_failed_cancel_does_not_stop_the_rest(cli, three_jobs):
     cancelled, run = scheduler({"303": (1, "scancel: error: Unable to contact slurm controller")})
     with patch("continuous_cli.subprocess.run", side_effect=run):
@@ -420,11 +573,16 @@ def test_stop_leaves_an_allocation_alone_that_no_longer_serves_the_campaign(cli)
 
 # While the run went on, `stop` ended the coordinator and then cancelled the session around
 # it, with whatever else was going on there. Only that way can it be stopped from another
-# machine, and with other nodes of the same job in the campaign.
-@pytest.mark.parametrize("state", ["running", "ended", "from elsewhere", "two nodes"])
-def test_stop_leaves_the_session_alone_in_which_the_run_was_started(cli, monkeypatch, capsys, state):
+# machine, and with other nodes of the same job in the campaign. A batch job whose script calls
+# `start --local` begins the run again when SLURM has put it back in its queue: `stop` let that go on.
+@pytest.mark.parametrize("state, slurm_says", [
+    ("running", "R 1"), ("ended", "R 1"), ("ended", "S 1"), ("ended", ""), ("from elsewhere", "R 1"), ("two nodes", "R 1"),
+    ("ended", "PD 1"), ("ended", "R 2")], ids=["running", "ended", "suspended", "SLURM does not answer", "from elsewhere",
+                                              "two nodes", "put back", "started again"])
+def test_stop_leaves_the_session_alone_in_which_the_run_was_started(cli, monkeypatch, capsys, state, slurm_says):
     monkeypatch.setenv("SLURMD_NODENAME", "node-A.cluster")      # not what the other terminal calls it
     monkeypatch.setenv("SLURM_JOB_ID", "5555")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
     markers = cli.state_dir / "slurm_jobs"
     markers.mkdir()
     process = coordinator(cli)
@@ -440,10 +598,11 @@ def test_stop_leaves_the_session_alone_in_which_the_run_was_started(cli, monkeyp
             reap(process)
         monkeypatch.delenv("SLURMD_NODENAME")
         monkeypatch.delenv("SLURM_JOB_ID")
-        cancelled, run = scheduler({})
+        monkeypatch.delenv("SLURM_RESTART_COUNT")
+        cancelled, run = scheduler({}, slurm_says)
         with patch("continuous_cli.subprocess.run", side_effect=run):
             expect((cli.stop(), cli.stop()), (True, True), "results of two calls")
-        alone = state in ("running", "ended")
+        alone = state in ("running", "ended") and slurm_says not in ("PD 1", "R 2")
         expect(cancelled, [] if alone else ["5555"], "jobs cancelled")
         expect((list(markers.iterdir()), records(cli)), ([], []), "markers and records left")
         expect((cli.state_dir / "current_slurm_job.txt").exists(), alone, "record of the job, which reports read")
@@ -504,7 +663,7 @@ def test_forced_stop_ends_what_this_host_still_runs(cli):
             return SimpleNamespace(returncode=0)
 
         with patch("continuous_cli.subprocess.run", side_effect=run):
-            expect(cli._stop_local_processes(), True, "result")
+            expect(cli._stop_local_processes(node), True, "result")
         expect(
             commands,
             [[str(cli.project_root / "carla_server_manager.py"), "stop", "--kill-clients"]],
@@ -534,7 +693,7 @@ def test_forced_stop_ends_what_is_not_on_record(cli, monkeypatch, command):
         f"import runpy, sys; sys.path.insert(0, {str(ROOT)!r})\n"
         f"runpy.run_path({str(ROOT / 'carla_server_manager.py')!r}, run_name='__main__')\n")
     try:
-        expect(cli._stop_local_processes(), True, "result")
+        expect(cli._stop_local_processes("node-A"), True, "result")
         expect(-ours.wait(timeout=10) in (signal.SIGKILL, signal.SIGTERM), True, "what is this campaign's was ended")
         expect(goes_on(theirs), True, "what is another campaign's left alone")
     finally:
@@ -554,7 +713,7 @@ def test_forced_stop_on_the_login_node_touches_nothing(cli):
     try:
         (cli.state_dir / f"metrics_daemon_{os.environ['SLURMD_NODENAME']}.pid").write_text(str(stranger.pid))
         with patch("continuous_cli.subprocess.run", side_effect=AssertionError("nothing is recorded for this host")):
-            cli._stop_local_processes()
+            cli._stop_local_processes(os.environ["SLURMD_NODENAME"])
         expect(goes_on(stranger), True, "an unrelated process named by a stale pid file left alone")
     finally:
         reap(stranger)
@@ -633,6 +792,18 @@ def test_start_refuses_damaged_records(queued, manager, monkeypatch, capsys, nam
     said = capsys.readouterr().err
     assert str(manager.state_dir / name) in said and "--reset" in said, said
     expect(list(queued.log_dir.glob("slurm_submission*")), [], "scripts left behind")
+
+
+# It looked at them under the scheduler's lock. As long as anything held that, `start` waited
+# without a word: a process that hangs, or a node that is gone and whose lock its file server keeps.
+def test_start_does_not_wait_for_the_scheduler(queued, manager):
+    answers = []
+    look = threading.Thread(target=lambda: answers.append(queued._records_are_readable()), daemon=True)
+    with open(manager.state_dir / ".scheduler.lock", "a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        look.start()
+        look.join(timeout=10)
+        expect(answers, [True], "answer while somebody holds the lock")
 
 
 def test_submission_is_recorded_for_stop(queued, manager):
@@ -856,3 +1027,102 @@ def test_retry_resets_every_failed_job_unless_limited(tmp_path, arguments, expec
         manager.queue_file.write_text(json.dumps({"jobs": jobs}))
         subprocess.run([sys.executable, str(ROOT / script), "retry", *arguments], check=True, capture_output=True)
         expect([job["status"] for job in read_jobs(manager.queue_file)], expected, f"queue after {script} retry")
+
+
+def queue_command(state, *arguments):
+    """The command line for a queue of its own; what it said and its exit status."""
+    env = dict(os.environ, STATE_DIR=str(state), LOG_DIR=str(state / "logs"), DATASET_DIR=str(state / "dataset"))
+    done = subprocess.run([sys.executable, "-W", "ignore", "continuous_cli.py", *arguments], cwd=ROOT, env=env,
+                          capture_output=True, text=True, timeout=60)
+    return done.returncode, done.stdout + done.stderr
+
+
+# A name that does not exist made a queue that lacks it, or one whose jobs can only fail.
+@pytest.mark.parametrize("wrong, message", [
+    (["--agents", "tcp", "tpc"], "no such agent: tpc. There are: tcp"),
+    (["--routes", ROUTE, "routes_town02_p2"], "no such route file: routes_town02_p2. There are: routes_town02_p2.xml"),
+    (["--weather", "0", "21"], "Weather indices must be in the range 0 through 20"),
+])
+def test_a_mistyped_name_builds_no_queue(tmp_path, wrong, message):
+    status, said = queue_command(tmp_path, "reset", *wrong)
+    assert status == 1 and message in said and "Traceback" not in said, said
+    assert not (tmp_path / "job_queue.json").exists()
+
+    status, said = queue_command(tmp_path, "reset", "--agents", "tcp", "tcp", "--weather", "0", "0", "--routes", ROUTE, ROUTE)
+    assert status == 0, said
+    before = (tmp_path / "job_queue.json").read_bytes()
+    expect(len(json.loads(before)["jobs"]), 1, "jobs of a queue whose names were given twice")
+    status, said = queue_command(tmp_path, "add", *(wrong[-1:] if wrong[0] == "--agents" else ["tcp", *wrong]))
+    assert status == 1 and message in said and "Traceback" not in said, said
+    assert (tmp_path / "job_queue.json").read_bytes() == before
+
+
+# These ended with status 0, some of them after the traceback of a missing file.
+@pytest.mark.parametrize("command", [["retry"], ["add", "tcp"], ["cancel"], ["optimize"], ["analyze"], ["reclaim"]], ids=" ".join)
+def test_a_command_without_a_queue_says_so(tmp_path, command):
+    status, said = queue_command(tmp_path, *command)
+    assert status == 1 and "There is no queue in" in said and "Traceback" not in said, said
+
+
+# A file that was cut off, for example on a full disk: thirty lines of a traceback, or status 0.
+@pytest.mark.parametrize("name, not_read_by", [
+    ("job_queue.json", ["export", "optimize"]),
+    ("completed_jobs.json", ["status", "retry", "cancel", "add tcp"]),
+    (".terminal-commit.json", ["status", "summary", "analyze"]),
+    ("runtime_estimates.json", ["status", "summary", "export", "reclaim", "analyze", "optimize", "retry", "cancel", "add tcp"]),
+])
+def test_every_command_names_a_damaged_file(tmp_path, name, not_read_by):
+    commands = ["status", "summary", "export", "reclaim", "analyze", "optimize", "retry", "cancel", "add tcp"]
+    first = tmp_path / "first"
+    assert queue_command(first, "reset", "--agents", "tcp", "--weather", "0", "--routes", ROUTE)[0] == 0
+    (first / "completed_jobs.json").write_text(json.dumps({"jobs": [
+        {"id": 1, "agent": "tcp", "route": ROUTE, "status": "failed", "attempts": 1, "duration": 5}]}))
+    (first / name).write_text('{"jobs": [{"id": ')
+
+    def one(command):
+        state = tmp_path / command.replace(" ", "_")
+        shutil.copytree(first, state)
+        output = ["--output", str(state / "out.json")] if command == "export" else []
+        return queue_command(state, *command.split(), *output)
+
+    with ThreadPoolExecutor(4) as pool:
+        for command, (status, said) in zip(commands, pool.map(one, commands)):
+            assert "Traceback" not in said, said
+            expect(status, 0 if command in not_read_by else 1, f"exit status of `{command}`")
+            expect(name in said, command not in not_read_by, f"file named by `{command}`: {said}")
+
+
+# The attempts of a job are in the logs of different workers. `logs --job` wanted to be told the
+# GPU, looked at the last node only, and showed fifty lines, of the next job as well.
+def test_the_log_of_a_job_is_found_wherever_it_ran(cli, capsys):
+    def heading(job):
+        return f"{'=' * 42}\n[GPU 0] Starting Job #{job}\nAgent: tcp\n{'=' * 42}\n"
+
+    first, second = (cli.log_dir / f"worker_node-{node}.log" for node in ("A_gpu0", "B_gpu1"))
+    first.write_text(heading(1) + "first try\n" + heading(10) + "another job\n")
+    second.write_text(heading(2) + "another job\n" + heading(1) + "second try\n" * 60)
+    os.utime(first, (1, 1))
+    expect(cli.logs(job_id=1), True, "result")
+    said = capsys.readouterr().out
+    assert said.index("worker_node-A_gpu0.log") < said.index("first try") < said.index("worker_node-B_gpu1.log")
+    expect((said.count("second try"), "another job" in said), (60, False), "lines of the second attempt, and of other jobs")
+    expect((cli.logs(job_id=1, gpu_id=1), "first try" in capsys.readouterr().out), (True, False), "one GPU")
+    expect(cli.logs(job_id=3), False, "result for a job that has not run")
+    assert "Job 3 not found" in capsys.readouterr().out
+
+
+# Apptainer runs an unpacked image as well.
+@pytest.mark.parametrize("unpacked", [True, False])
+def test_the_image_may_be_a_directory(tmp_path, monkeypatch, capsys, unpacked):
+    from continuous_cli import ContinuousCLI
+
+    image = tmp_path / "carla.sif"
+    image.mkdir() if unpacked else image.touch()
+    monkeypatch.setenv("CARLA_SIF", str(image))
+    for name, value in (("PROJECT_ROOT", ROOT), ("STATE_DIR", tmp_path / "state"), ("LOG_DIR", tmp_path / "logs")):
+        monkeypatch.setenv(name, str(value))
+    cli = ContinuousCLI()
+    expect(cli.check_prerequisites(), True, "start with this image")
+    monkeypatch.setenv("CARLA_SIF", str(tmp_path / "other.sif"))
+    expect(cli.check_prerequisites(), False, "start with an image that is not there")
+    assert str(tmp_path / "other.sif") in capsys.readouterr().out

@@ -4,6 +4,7 @@ Management utility for continuous data collection system
 Provides control over job queue, retries, and collection parameters
 """
 
+import difflib
 import json
 import uuid
 from contextlib import ExitStack
@@ -34,6 +35,11 @@ except ModuleNotFoundError:             # run from the project root, not inside 
 
 class SchedulerLockError(RuntimeError):
     """The scheduler lock was found held by two processes at once."""
+
+
+class DamagedRecord(RuntimeError, ValueError):
+    """The queue, the history or the record of a commit that was cut off cannot be read.
+    The message names the file and says what can be done."""
 
 
 class ContinuousManager:
@@ -110,7 +116,7 @@ class ContinuousManager:
             if isinstance(queue, dict) and isinstance(queue.get('jobs'), list):
                 return queue
             error = ValueError("no job list")
-        raise RuntimeError(f"{self.queue_file} is unreadable after {retries} reads: {error}")
+        raise DamagedRecord(f"{self.queue_file} is unreadable after {retries} reads: {error}") from error
 
     def _read_history(self) -> Dict[str, Any]:
         """The record of all attempts. FileNotFoundError if there is none yet."""
@@ -121,8 +127,19 @@ class ContinuousManager:
                 return history
         except ValueError as exc:
             problem = exc
-        raise ValueError(f"{self.completed_file} is damaged: {problem}. Repair it, or start a new queue "
-                         f"with `reset`, which keeps the old files.")
+        raise DamagedRecord(f"{self.completed_file} is damaged: {problem}. Repair it, or start a new queue "
+                            f"with `reset`, which keeps the old files.")
+
+    def _read_estimates(self) -> Dict[str, Any]:
+        """How long the jobs are expected to take. This only orders them, and `optimize` works
+        it out anew, so a file that is missing or damaged counts as one without entries."""
+        try:
+            estimates = json.loads(self.runtime_file.read_text())
+            if isinstance(estimates['combinations'], dict) and estimates['default'] > 0:
+                return estimates
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return {'default': 3600, 'combinations': {}}
 
     def _with_lock(self, func, finish_commit=True):
         """Execute function with file lock.
@@ -217,8 +234,8 @@ class ContinuousManager:
         _atomic_write_json(self.journal, intent)
         self._publish_terminal(intent, queue)
 
-    def _finish_commit(self):
-        """Carry out what a process had begun to commit when it was killed."""
+    def _read_commit(self):
+        """What a process had begun to commit when it was killed. FileNotFoundError if there is nothing."""
         try:
             intent = json.loads(self.journal.read_text())
             wanted = {'queue_rows', 'attempts', 'gpu_state', 'event_offset'}
@@ -226,10 +243,13 @@ class ContinuousManager:
         except ValueError as exc:
             problem = exc
         if problem is not None:
-            raise ValueError(f"{self.journal} is damaged: {problem}. It holds the end of an attempt that was being "
-                             f"recorded. Move it away, and the attempt is repeated if the queue does not have its "
-                             f"end yet, or start a new queue with `reset`, which keeps the old files.")
-        self._publish_terminal(intent)
+            raise DamagedRecord(f"{self.journal} is damaged: {problem}. It holds the end of an attempt that was being "
+                                f"recorded. Move it away, and the attempt is repeated if the queue does not have its "
+                                f"end yet, or start a new queue with `reset`, which keeps the old files.")
+        return intent
+
+    def _finish_commit(self):
+        self._publish_terminal(self._read_commit())
 
     def _publish_terminal(self, intent, queue=None):
         replay = queue is None
@@ -341,13 +361,14 @@ class ContinuousManager:
             print(f"  Checked scenarios dir: {self.scenarios_dir}")
             return []
         
-        # Default agents
+        configs_dir = self.project_root / 'leaderboard/team_code/configs'
         if agents_list is None:
-            configs_dir = self.project_root / 'leaderboard/team_code/configs'
             agents_list = [f.stem for f in configs_dir.glob('*.yaml')] if configs_dir.exists() else []
             if not agents_list:
                 print("Warning: No agent configs found, using default")
                 agents_list = ['interfuser']
+        else:
+            agents_list = _known(agents_list, sorted(f.stem for f in configs_dir.glob('*.yaml')), 'agent')
         
         # Default weather: 0-20 covers all CARLA presets including night conditions.
         # (0=ClearNoon … 13=SoftRainSunset; 14=ClearNight … 20=HardRainNight)
@@ -356,9 +377,12 @@ class ContinuousManager:
         
         if not weather_list or any(w < 0 or w >= 21 for w in weather_list):
             raise ValueError("Weather indices must be in the range 0 through 20")
+        weather_list = list(dict.fromkeys(weather_list))
 
         # Filter routes if specific ones requested
         if routes_list is not None:
+            routes_list = _known(routes_list, sorted(r for routes in town_routes.values() for r in routes),
+                                 'route file')
             filtered_town_routes = {}
             for town, routes in town_routes.items():
                 filtered = [r for r in routes if r in routes_list]
@@ -911,8 +935,7 @@ class ContinuousManager:
         are the ones with many attempts.
         """
         def _retry():
-            with open(self.queue_file, 'r') as f:
-                queue_data = json.load(f)
+            queue_data = self._read_queue()
             retry_count = skipped = 0
             for job in queue_data['jobs']:
                 if job['status'] != 'failed':
@@ -939,8 +962,7 @@ class ContinuousManager:
             return 0
         route_scores = self._route_scores(j['route'] for j in combinations)
         def _add(agent_name):
-            with open(self.queue_file, 'r') as f:
-                queue_data = json.load(f)
+            queue_data = self._read_queue()
             max_id = max((j['id'] for j in queue_data['jobs']), default=-1)
             job_id = max_id + 1
             campaign_id = queue_data.get('campaign_id')   # None for a pre-campaign-id queue
@@ -968,8 +990,7 @@ class ContinuousManager:
             queue_data['total'] = len(queue_data['jobs'])
             _atomic_write_json(self.queue_file, queue_data)
             
-            with open(self.runtime_file, 'r') as f:
-                runtime_data = json.load(f)
+            runtime_data = self._read_estimates()
             for job in new_jobs:
                 key = f"{job['agent']}_{job['route']}"
                 if key not in runtime_data['combinations']:
@@ -988,8 +1009,7 @@ class ContinuousManager:
     def cancel_pending(self, agent: str = None):
         """Cancel pending jobs"""
         def _cancel(agent_name):
-            with open(self.queue_file, 'r') as f:
-                queue_data = json.load(f)
+            queue_data = self._read_queue()
             cancel_count = 0
             for job in queue_data['jobs']:
                 if job['status'] == 'pending' and (agent_name is None or job['agent'] == agent_name):
@@ -1020,8 +1040,7 @@ class ContinuousManager:
     def get_status(self):
         """Get current collection status"""
         try:
-            with open(self.queue_file, 'r') as f:
-                queue_data = json.load(f)
+            queue_data = self._read_queue()
 
             # Derive ALL counts from job statuses. The stored 'completed'/'total'
             # fields are written once at reset and never updated, so trusting them
@@ -1145,8 +1164,7 @@ class ContinuousManager:
         """Optimize runtime estimates based on completed jobs"""
         def _optimize():
             completed_data = self._read_history()
-            with open(self.runtime_file, 'r') as f:
-                runtime_data = json.load(f)
+            runtime_data = self._read_estimates()
             
             if not completed_data['jobs']:
                 print("No completed jobs to analyze")
@@ -1176,63 +1194,58 @@ class ContinuousManager:
     
     def show_runtime_analysis(self):
         """Show detailed runtime analysis"""
-        try:
-            completed_data = self._read_history()
-            with open(self.runtime_file, 'r') as f:
-                runtime_data = json.load(f)
-            with open(self.queue_file, 'r') as f:
-                queue_data = json.load(f)
-            
-            if not completed_data['jobs']:
-                print("No completed jobs to analyze")
-                return
-            
-            print("\nRUNTIME ANALYSIS")
-            print("="*60)
-            
-            failed_jobs = [j for j in queue_data['jobs'] if j['status'] == 'failed']
-            if failed_jobs:
-                print("\nFAILURE ANALYSIS:")
-                print(f"Total failed jobs: {len(failed_jobs)}")
-                failures_by_town = {}
-                for job in failed_jobs:
-                    failures_by_town.setdefault(job.get('town', 'unknown'), []).append(job)
-                print("\nFailures by town:")
-                for town, jobs in sorted(failures_by_town.items()):
-                    print(f"  Town {town}: {len(jobs)} failures")
-                    failed_routes = set(j['route'] for j in jobs)
-                    for route in sorted(failed_routes):
-                        count = sum(1 for j in jobs if j['route'] == route)
-                        print(f"    - {route}: {count} failures")
-            
-            by_agent = {}
-            for job in completed_data['jobs']:
-                if job.get('status') == 'completed' and job.get('duration'):
-                    a = job['agent']
-                    by_agent.setdefault(a, {'durations': [], 'routes': {}})
-                    by_agent[a]['durations'].append(job['duration'])
-                    r = job['route']
-                    by_agent[a]['routes'].setdefault(r, []).append(job['duration'])
-            
-            for agent, data in sorted(by_agent.items()):
-                durations = data['durations']
-                avg_time = sum(durations) / len(durations)
-                min_time = min(durations); max_time = max(durations)
-                print(f"\n{agent}:")
-                print(f"  Jobs completed: {len(durations)}")
-                print(f"  Average time: {str(timedelta(seconds=int(avg_time)))}")
-                print(f"  Min/Max: {str(timedelta(seconds=int(min_time)))} - {str(timedelta(seconds=int(max_time)))}")
-                print("  By route:")
-                for route, route_times in sorted(data['routes'].items()):
-                    route_avg = sum(route_times) / len(route_times)
-                    estimate_key = f"{agent}_{route}"
-                    estimate = runtime_data['combinations'].get(estimate_key, runtime_data['default'])
-                    accuracy = (1 - abs(route_avg - estimate) / max(route_avg, 1e-6)) * 100
-                    print(f"    {route[:30]:30} Avg: {route_avg:6.0f}s Est: {estimate:6.0f}s ({accuracy:.0f}% accurate)")
-            print("="*60)
-        except FileNotFoundError:
-            print("State files not found")
-    
+        completed_data = self._read_history()
+        runtime_data = self._read_estimates()
+        queue_data = self._read_queue()
+        
+        if not completed_data['jobs']:
+            print("No completed jobs to analyze")
+            return
+        
+        print("\nRUNTIME ANALYSIS")
+        print("="*60)
+        
+        failed_jobs = [j for j in queue_data['jobs'] if j['status'] == 'failed']
+        if failed_jobs:
+            print("\nFAILURE ANALYSIS:")
+            print(f"Total failed jobs: {len(failed_jobs)}")
+            failures_by_town = {}
+            for job in failed_jobs:
+                failures_by_town.setdefault(job.get('town', 'unknown'), []).append(job)
+            print("\nFailures by town:")
+            for town, jobs in sorted(failures_by_town.items()):
+                print(f"  Town {town}: {len(jobs)} failures")
+                failed_routes = set(j['route'] for j in jobs)
+                for route in sorted(failed_routes):
+                    count = sum(1 for j in jobs if j['route'] == route)
+                    print(f"    - {route}: {count} failures")
+        
+        by_agent = {}
+        for job in completed_data['jobs']:
+            if job.get('status') == 'completed' and job.get('duration'):
+                a = job['agent']
+                by_agent.setdefault(a, {'durations': [], 'routes': {}})
+                by_agent[a]['durations'].append(job['duration'])
+                r = job['route']
+                by_agent[a]['routes'].setdefault(r, []).append(job['duration'])
+        
+        for agent, data in sorted(by_agent.items()):
+            durations = data['durations']
+            avg_time = sum(durations) / len(durations)
+            min_time = min(durations); max_time = max(durations)
+            print(f"\n{agent}:")
+            print(f"  Jobs completed: {len(durations)}")
+            print(f"  Average time: {str(timedelta(seconds=int(avg_time)))}")
+            print(f"  Min/Max: {str(timedelta(seconds=int(min_time)))} - {str(timedelta(seconds=int(max_time)))}")
+            print("  By route:")
+            for route, route_times in sorted(data['routes'].items()):
+                route_avg = sum(route_times) / len(route_times)
+                estimate_key = f"{agent}_{route}"
+                estimate = runtime_data['combinations'].get(estimate_key, runtime_data['default'])
+                accuracy = (1 - abs(route_avg - estimate) / max(route_avg, 1e-6)) * 100
+                print(f"    {route[:30]:30} Avg: {route_avg:6.0f}s Est: {estimate:6.0f}s ({accuracy:.0f}% accurate)")
+        print("="*60)
+
     def check_setup(self):
         """Check if the environment is properly set up"""
         print("\nCHECKING SETUP")
@@ -1353,11 +1366,7 @@ class ContinuousManager:
             # This is evaluated inside the sort key, i.e. once per pending job while
             # the scheduler lock is held, so read the estimates file only once.
             if not _runtime_estimates:
-                try:
-                    with open(self.runtime_file, 'r') as f:
-                        _runtime_estimates.append(json.load(f))
-                except Exception:
-                    _runtime_estimates.append({"default": 3600, "combinations": {}})
+                _runtime_estimates.append(self._read_estimates())
             rt = _runtime_estimates[0]
             key = f"{job['agent']}_{job['route']}"
             est = rt.get("combinations", {}).get(key, rt.get("default", 3600))
@@ -1721,7 +1730,7 @@ class ContinuousManager:
 
 
         # Emit a per-job header ("[GPU g] Starting Job #N") into the worker log;
-        # `continuous_cli.py logs --job N --gpu G` greps for it.
+        # `continuous_cli.py logs --job N` looks for it.
         print("=" * 42)
         print(f"[GPU {job.get('gpu', '?')}] Starting Job #{job['id']}")
         print(f"Agent: {agent_name}")
@@ -2043,6 +2052,15 @@ def _wait_for_evaluator(proc, job, host, port) -> int:
 
 
 _SETUP_FAILURES = ("Failed - Agent couldn't be set up", "Failed - Agent's sensors were invalid")
+
+
+def _known(names, existing, what) -> list:
+    """The names, each once. One that does not exist is an error: the queue would lack it without a word."""
+    unknown = [name for name in dict.fromkeys(names) if name not in existing]
+    if unknown:
+        similar = [n for name in unknown for n in difflib.get_close_matches(name, existing)]
+        raise ValueError(f"no such {what}: {', '.join(unknown)}. There are: {', '.join(similar or existing)}")
+    return list(dict.fromkeys(names))
 
 
 def _launch_fail_sec() -> float:
@@ -2582,7 +2600,20 @@ def main():
         sys.stdout, sys.stderr = LogStream(sys.stdout), LogStream(sys.stderr)
 
     manager = ContinuousManager(args.state_dir)
-    
+    try:
+        _carry_out(args, manager)
+    except FileNotFoundError as exc:
+        if not manager.queue_file.exists():
+            sys.exit(f"There is no queue in {manager.state_dir}. `continuous_cli.py reset` builds one; STATE_DIR "
+                     f"or --state-dir names another directory.")
+        if str(exc.filename) != str(manager.completed_file):
+            raise
+        sys.exit(f"{args.command}: {exc.filename} does not exist: no attempt has ended yet")
+    except (DamagedRecord, SchedulerLockError) as exc:
+        sys.exit(f"{args.command}: {exc}")
+
+
+def _carry_out(args, manager):
     if args.command == 'check':
         manager.check_setup()
     elif args.command == 'status':
@@ -2609,19 +2640,23 @@ def main():
             count = manager.reset_queue(args.agents, args.weather, args.routes,
                                 smoke=getattr(args, 'smoke', False),
                                 limit=getattr(args, 'limit', None))
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             sys.exit(f"Not reset: {exc}")
         sys.exit(0 if count else 1)
     elif args.command == 'retry':
         manager.retry_failed(args.max_attempts)
     elif args.command == 'add':
-        manager.add_jobs(args.agent, args.weather, args.routes)
+        try:
+            added = manager.add_jobs(args.agent, args.weather, args.routes)
+        except ValueError as exc:               # an agent, a weather or a route file that there is not
+            sys.exit(f"Nothing added: {exc}")
+        sys.exit(0 if added else 1)
     elif args.command == 'cancel':
         manager.cancel_pending(args.agent)
-    elif args.command == 'export':
-        sys.exit(0 if manager.export_results(args.output) else 1)
     elif args.command == 'optimize':
         manager.optimize_runtime_estimates()
+    elif args.command == 'export':
+        sys.exit(0 if manager.export_results(args.output) else 1)
     elif args.command == 'analyze':
         manager.show_runtime_analysis()
     elif args.command == 'prune':
