@@ -662,9 +662,9 @@ Fixes made on 2026-12-23, after another code review. They were tested in the sam
 
 Fixes made on 2026-12-24: the smaller faults that the same review had found, and those that came up when the
 pipeline then ran with the real CARLA 0.9.10.1, SLURM 23.11.4 and Apptainer 1.6.1. That was on one computer
-without a GPU: CARLA ran without graphics, and a small agent without cameras drove. **None of the fixes has
-run on a GPU cluster yet**, and those to the six agents have not driven in the simulator. What was tried is
-listed in [`tests/README.md`](tests/README.md#tried-with-the-real-programs).
+without a GPU: CARLA ran without graphics for the scheduler's part, and with pictures drawn by the processor
+for the six agents. **None of the fixes has run on a GPU cluster yet.** What was tried is listed in
+[`tests/README.md`](tests/README.md#tried-with-the-real-programs).
 
 *Results and analysis*
 
@@ -860,12 +860,13 @@ listed in [`tests/README.md`](tests/README.md#tried-with-the-real-programs).
 - **`tools/lav_probe.py`** reported that LAV's models load without having loaded them. It does load them now.
 
 Changes to how the agents drive. They bring the pipeline closer to the original agents' code and were
-checked against that code with the same inputs, but not in a simulator. **TCP, CILRS, LAV and, since
-2026-12-24, InterFuser no longer drive as they did for the scores above, so new scores of theirs cannot
-be compared with those.** NEAT and Roach still do, but for the first item. For them, too, new scores are
-not comparable at night (weathers 14 to 20) and in Town07 and Town10HD: since 2026-11-30 the headlights
-are on at night, and these two towns have their own scenarios (see *Headlights* and *Town07 and Town10HD*
-above).
+checked against that code with the same inputs. Each agent then drove a little in the real simulator, but
+TCP, InterFuser, LAV and Roach without (all of) their released weights, so how well these drive now is still
+open. **TCP, CILRS, LAV and, since 2026-12-24, InterFuser no longer drive as they did for the scores above, so
+new scores of theirs cannot be compared with those.** NEAT and Roach still do, but for the first item. For
+them, too, new scores are not comparable at night (weathers 14 to 20) and in Town07 and Town10HD: since
+2026-11-30 the headlights are on at night, and these two towns have their own scenarios (see *Headlights* and
+*Town07 and Town10HD* above).
 
 - **Speeds one tick late, all agents (2026-12-24).** The evaluator reads the speed in a thread of its own.
   From the second route of a file on, this thread sent one value too many before the first tick, and the agent

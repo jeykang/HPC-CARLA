@@ -97,9 +97,9 @@ there because they import a function that did not exist, and 41 pass on both: th
 behaviour that was meant to stay the same, or something the earlier code could not get wrong
 (a job script without a filesystem check is not stopped by one). Of the 88 added on 2026-12-23, 69
 fail on the code as it was before that day's fixes (10 of them because it lacks a function they use)
-and 19 pass on both. On 2026-12-24 the suite grew from 549 tests to 771, of which 209 fail on the code
-as it was before that day's fixes, 8 of them because it lacks something they use. `test_figures.py` (10
-tests) and `test_original_agents.py` (5) come on top; both were run with the packages they need.
+and 19 pass on both. On 2026-12-24 the suite grew from 549 tests to 1,018, of which 475 fail on the code
+as it was before that day's fixes, 70 of them because it lacks something they use. `test_figures.py` (14
+tests) and `test_original_agents.py` (11) come on top; both were run with the packages they need.
 
 **Python versions.** The whole suite was run with Python 3.13. Many files in `tests/audit/`
 use parenthesised `with` blocks, which Python 3.8 does not support (those tests fail there with
@@ -115,8 +115,9 @@ exercise it (`test_pipeline_engine.py`, `test_sensor_stager.py`, `test_config_sc
 
 The stand-ins behave the way the code expects the real programs to behave. On 2026-12-24 the pipeline also
 ran with the real ones: CARLA 0.9.10.1 from its official image, SLURM 23.11.4 and Apptainer 1.6.1, on one
-computer that played a cluster of two nodes with two GPUs each. It has no GPU, so CARLA ran without graphics
-(`CARLA_RENDER_FLAG=-nullrhi`), and a small agent without cameras drove, by GPS, compass, speed and LiDAR.
+computer that played a cluster of two nodes with two GPUs each. It has no GPU. In the runs of the scheduler
+CARLA therefore ran without graphics (`CARLA_RENDER_FLAG=-nullrhi`), and a small agent without cameras drove,
+by GPS, compass, speed and LiDAR.
 
 - **Whole campaigns**, on one node (12 jobs, 20 routes) and on two, with the check of the shared filesystem
   at the start. Every job completed in one attempt, and each run ended by itself. The result tools agreed with
@@ -127,6 +128,31 @@ computer that played a cluster of two nodes with two GPUs each. It has no GPU, s
 - **Failures:** agents that crash, stand still, stall or are too slow, an evaluation that was killed, a
   coordinator that was killed, a CARLA server that was killed in mid-drive, towns without a map, and a
   dataset disk of 1 MB. Each was recorded as the README says, and the next jobs ran.
+- **A town without its roads:** a server that had Town03's level file from `carla_maps/` but not its road
+  meshes. Both jobs ended as `map` after one attempt; the car had fallen 11.9 m below the road network. With
+  the whole town unpacked as the README describes, `retry` completed them. At the 398 places in Towns 1 to 5
+  where a route starts, the road was at most 0.25 m from the height that the check expects.
+
+**The six agents.** CARLA also drew camera pictures, on the processor (Mesa's Vulkan driver for it), at one
+to four seconds a tick. Each agent drove with its own YAML file and its real networks in Town02: NEAT and
+CILRS with their released weights on routes of the July sweep, the others through a left and a right turn.
+Of these, only LAV had some released weights, for its segmentation and its brake. The other networks had
+random weights: they ran on every tick, but their answer was replaced by the path of the route.
+
+- **Inputs:** on every tick the agents got the position within about 1 cm of the car's own (LAV, which reckons
+  with another earth radius, within 29 cm), the compass within 3.5°, the speed of that tick, and the targets and
+  commands of the route. Roach gets the next route point as seen from the car instead of a position; that was
+  within 0.6 m. The pictures, points, GPS and compass values in the shards were those of the same tick, on the
+  second route as well. The classes that LAV paints on its LiDAR points fitted the vehicles around it.
+- **Driving:** TCP, InterFuser, LAV and Roach completed both turns, at most 1.1 m beside the path (Roach 1.8 m,
+  after a collision). LAV's brake stopped the car at a red light and let it go when the light turned green. The
+  path that replaced the other answers knows nothing of lights and cars: on the right turn TCP, InterFuser and
+  Roach ran a red light, and on the left one Roach hit a car.
+- **Three routes of the July sweep** (weather 0) ended as they did then. In `routes_town02_tiny.xml` CILRS got
+  100.0 on route 3 and 89.0 on route 5, where it drives straight on instead of turning. NEAT got 100.0 on
+  route 0 of `routes_town02_illum.xml`, on which it waited at a red light. That takes the campaign's drawing
+  quality: with `CARLA_QUALITY=Low`, which the other four drove with to save time, CILRS did not set off on
+  route 3.
 
 Several faults showed only here: speeds that reached the agent one tick late, a server that took up more and
 more memory after a killed evaluation, servers that crashed when their port was looked at, evaluations that
@@ -137,8 +163,9 @@ fixed and have tests with stand-ins now.
 
 What needs a GPU, a real cluster or its filesystem is still open:
 
-- **Graphics and cameras.** The crashes at the creation of the graphics context, and all that the six agents
-  see, have no counterpart in a simulator without graphics.
+- **Graphics.** The crashes at the creation of the graphics context have no counterpart in a simulator
+  without graphics. The pictures that the processor drew, with roads that are almost white, were not compared
+  with those of a GPU.
 - **Per-GPU `HOME`.** Whether the site's container runtime permits `--home <dir>:/carla_home`.
   Apptainer 1.6.1 does, and CARLA starts with it. The launcher checks this itself before launching a server
   and falls back if not, so a refusal costs nothing new, but the servers then still share the host home.
@@ -165,8 +192,10 @@ What needs a GPU, a real cluster or its filesystem is still open:
   different, `stop` reports an error for such a job and still cancels the others.
 - **How the agents drive.** The changes to TCP, InterFuser and LAV were checked against the original
   agents' code on synthetic drives with made-up network output (`test_original_agents.py`), those to CILRS
-  and the LiDAR's settings by reading it. What they do to the scores only new runs show. InterFuser's
-  strict loading was tried with a checkpoint made from its network, not with the released file.
+  and the LiDAR's settings by reading it. The drives in the simulator (above) show that each agent gets the
+  right inputs and that the car follows its answer, not how well TCP, InterFuser, LAV and Roach drive with
+  their own weights. What the changes do to the scores only new runs show. InterFuser's strict loading was
+  tried with a checkpoint made from its network, not with the released file.
 - **A full dataset disk.** Tried on a small RAM disk, not with a project quota or on a shared
   filesystem.
 - **Containers that hide things.** The scheduler finds an earlier evaluation in the host's process list, and
