@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -7,13 +8,22 @@ import pytest
 from audit_support import ROOT, ROUTE
 
 
+# All that a test sees of the shell that the suite runs in. On a cluster some of the many
+# settings that the pipeline reads from the environment may be exported there.
+KEPT = re.compile(r"PATH|HOME|USER|LANG|TMPDIR|(LC_|LD_|PYTHON|PYTEST|CONDA|VIRTUAL_ENV)\w*")
+
+
+@pytest.fixture
+def clean_environment():
+    """Also undoes what the code under test sets: the launcher does so for its children."""
+    with patch.dict(os.environ, {k: v for k, v in os.environ.items() if KEPT.fullmatch(k)}, clear=True):
+        yield
+
+
 @pytest.fixture(autouse=True)
-def isolated_campaign(monkeypatch, tmp_path):
+def isolated_campaign(clean_environment, monkeypatch, tmp_path):
     for path in (ROOT, ROOT / "tools", ROOT / "leaderboard", ROOT / "scenario_runner"):
         monkeypatch.syspath_prepend(str(path))
-    for key in list(os.environ):
-        if key.startswith(("SLURM_", "SLURMD_", "CARLA_", "COVERAGE_", "EVAL_CMD_", "SMOKE_")):
-            monkeypatch.delenv(key)
     for key, value in {
         "PROJECT_ROOT": ROOT,
         "STATE_DIR": tmp_path / "state",

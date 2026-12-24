@@ -58,7 +58,7 @@ python -m pytest tests/test_original_agents.py
 Also tier 1: `pytest` runs them by default, and they need neither CARLA nor SLURM nor a GPU.
 Tests of the agents' code need numpy, a few also Pillow or `ffmpeg`, and are skipped where these are
 missing. Where a shell script is under test, the real script runs in a temporary project directory with
-stand-ins for the programs it calls.
+stand-ins for the programs it calls. Settings that are exported in your shell do not reach these tests.
 
 If you name single files on the command line, group those of `tests/` and those of `tests/audit/`:
 pytest 9.1 loses the fixtures of `tests/audit/conftest.py` when the two are named alternately
