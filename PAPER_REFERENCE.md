@@ -1723,7 +1723,8 @@ was killed, and the watchdog counts the frames waiting on the node as progress. 
 node-local memory (`/dev/shm`) until the route ends.
 
 *Full disks (2026-12-24).* `cv2.imwrite` and `numpy.save` can leave a file cut short by a full disk without
-an error, so the agent now writes the encoded frame itself and notices. A stage that has run full is
+an error, so the agent now writes the encoded frame itself, notices, and removes what the disk had taken of it.
+The other sensors of that tick are still saved. A stage that has run full is
 emptied by the next shard; before, no job on that node got as far as writing one. With a full log disk,
 `print()` raised in the evaluator, and the leaderboard recorded every route as a crash of the agent
 (`leaderboard/utils/log_stream.py` now drops what cannot be logged).

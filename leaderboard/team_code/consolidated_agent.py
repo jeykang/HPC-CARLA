@@ -936,21 +936,27 @@ class ConsolidatedAgent(AutonomousAgent):
         if not self.collect_data or self.save_path is None:
             return
 
+        failed = None
         try:
             for sensor_id, (frame, raw) in input_data.items():
-                if sensor_id not in self.sensor_data_paths:
-                    # This can happen if the sensor list was overridden by the
-                    # agent; in that case, we lazily create a directory.
-                    sensor_type = self._sensor_type_by_id.get(sensor_id, "")
-                    folder_name = self._get_sensor_folder_name(sensor_type, sensor_id)
-                    self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
+                try:
+                    if sensor_id not in self.sensor_data_paths:
+                        # This can happen if the sensor list was overridden by the
+                        # agent; in that case, we lazily create a directory.
+                        sensor_type = self._sensor_type_by_id.get(sensor_id, "")
+                        folder_name = self._get_sensor_folder_name(sensor_type, sensor_id)
+                        self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
 
-                sensor_dir = self.sensor_data_paths[sensor_id]
-                self._save_single_sensor(sensor_id, sensor_dir, frame, raw, timestamp)
-                self._frames_saved_by_sensor[sensor_id] = self._frames_saved_by_sensor.get(sensor_id, 0) + 1
+                    sensor_dir = self.sensor_data_paths[sensor_id]
+                    self._save_single_sensor(sensor_id, sensor_dir, frame, raw, timestamp)
+                    self._frames_saved_by_sensor[sensor_id] = self._frames_saved_by_sensor.get(sensor_id, 0) + 1
 
-                # Optional: extensions can save additional representations.
-                self._call_extension_hook("on_save_sensor", sensor_id, sensor_dir, frame, raw, timestamp)
+                    # Optional: extensions can save additional representations.
+                    self._call_extension_hook("on_save_sensor", sensor_id, sensor_dir, frame, raw, timestamp)
+                except OSError as exc:      # where an image does not fit, a speed still may
+                    failed = failed or exc
+            if failed is not None:
+                raise failed
         finally:
             # One tick complete: let the stager roll a tar shard to /scratch every
             # shard_size ticks (turns the per-frame small-file storm into a few large
@@ -980,8 +986,16 @@ class ConsolidatedAgent(AutonomousAgent):
         disk cut short without a word, so the encoded frame is written here.
         """
         def write(extension: str, data) -> None:
-            with open(os.path.join(sensor_dir, base_name + extension), "wb") as f:
-                f.write(data)
+            path = os.path.join(sensor_dir, base_name + extension)
+            try:
+                with open(path, "wb") as f:
+                    f.write(data)
+            except OSError:     # part of a frame would go into the dataset like a whole one
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
 
         def as_npy(array) -> bytes:
             encoded = io.BytesIO()
@@ -1006,11 +1020,7 @@ class ConsolidatedAgent(AutonomousAgent):
 
         # Dict-like measurements (speedometer etc.)
         elif isinstance(raw, dict):
-            out_path = os.path.join(sensor_dir, base_name + ".json")
-            payload = dict(raw)
-            payload["_timestamp"] = float(timestamp)
-            with open(out_path, "w") as f:
-                json.dump(payload, f)
+            write(".json", json.dumps(dict(raw, _timestamp=float(timestamp))).encode())
 
         # CARLA GNSS / IMU types
         elif isinstance(raw, carla.GnssMeasurement):
@@ -1020,9 +1030,7 @@ class ConsolidatedAgent(AutonomousAgent):
                 "alt": raw.altitude,
                 "_timestamp": float(timestamp),
             }
-            out_path = os.path.join(sensor_dir, base_name + ".json")
-            with open(out_path, "w") as f:
-                json.dump(payload, f)
+            write(".json", json.dumps(payload).encode())
 
         elif isinstance(raw, carla.IMUMeasurement):
             payload = {
@@ -1031,9 +1039,7 @@ class ConsolidatedAgent(AutonomousAgent):
                 "compass": raw.compass,
                 "_timestamp": float(timestamp),
             }
-            out_path = os.path.join(sensor_dir, base_name + ".json")
-            with open(out_path, "w") as f:
-                json.dump(payload, f)
+            write(".json", json.dumps(payload).encode())
 
         # Fallback: try to cast to numpy and save
         else:

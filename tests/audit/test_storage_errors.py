@@ -395,6 +395,31 @@ def test_frame_cut_short_by_a_full_disk_is_noticed(agent_type, tmp_path):
     expect(summary["frames_saved_by_sensor"], {"speed": 1}, "frames that were saved")
 
 
+# What the disk had taken of such a frame stayed and went into the dataset like a whole
+# one. The tick's other sensors were not saved at all, although a speed still fitted.
+def test_a_full_disk_costs_only_what_does_not_fit(agent_type, tmp_path):
+    import numpy as np
+
+    from team_code import consolidated_agent
+
+    directory = tmp_path / "job"
+
+    def drive():
+        cut_files_at(4096)
+        consolidated_agent.cv2.imencode = Mock(return_value=(True, np.zeros((5000, 1), dtype=np.uint8)))
+        agent = driving_agent(agent_type, directory)
+        agent._sensor_type_by_id, agent._get_sensor_folder_name = {}, lambda kind, name: name
+        agent.run_step({"rgb_front": (7, np.zeros((2, 2, 4), dtype=np.uint8)), "imu": (7, {"compass": "x" * 5000}),
+                        "lidar": (7, np.ones((255, 4), dtype=np.float32)), "speed": (7, {"speed": 1.0})}, 0.35)
+        agent.destroy()
+        os._exit(0)
+
+    fork_and_join(drive)
+    expect(sorted(str(path.relative_to(directory)) for path in directory.glob("*/*")), ["speed/000007.json"], "frames")
+    expect(json.loads((directory / "speed/000007.json").read_text()), {"speed": 1.0, "_timestamp": 0.35}, "saved speed")
+    expect((notes(directory)[0] or {}).get("errors"), 1, "ticks with a failed write")
+
+
 # With a full dataset disk the frames pile up in the stage. Once it was full too, no
 # tick got as far as the next shard: the stage stayed full after the disk had space
 # again, also for the drives on the node's other GPUs.
