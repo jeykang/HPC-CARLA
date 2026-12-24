@@ -791,10 +791,51 @@ def spawn_for(campaign, port):
         return evaluator(port)
 
 
+# The coordinator before this one was killed, and its workers go on. They would take jobs for the
+# GPUs of the new workers.
+def test_a_new_run_ends_the_workers_of_a_coordinator_that_is_gone(machine):
+    script = machine.root / "persistent_carla_worker.sh"
+    script.write_text("sleep 120\n")
+    workers = {}
+    try:
+        for campaign in ("first", "second"):
+            with patch.dict(os.environ, HPC_CARLA_CAMPAIGN=str((machine.root / campaign).resolve())):
+                workers[campaign] = spawn(["bash", str(script)])
+        status, out = machine.manage("first", "start", "--gpus", "0")
+        expect(status, 0, "exit status")
+        assert f"ended workers whose coordinator is gone (process group {workers['first'].pid})" in out, out
+        expect(workers["first"].wait(timeout=10), -signal.SIGTERM, "exit status of the worker")
+        expect(goes_on(workers["second"]), True, "the worker of another campaign goes on")
+    finally:
+        reap(workers.values())
+
+
+# A plain `stop` takes no server away from an evaluation. In the seconds in which its container
+# starts there are only the shells around it, whose command line is one long word.
+@pytest.mark.parametrize("campaign", ["first", "second", None])
+def test_an_evaluation_that_is_only_starting_keeps_its_server(machine, campaign):
+    expect(machine.manage("first", "ensure", "--gpu", "0")[0], 0, "server")
+    name = {} if campaign is None else {"HPC_CARLA_CAMPAIGN": str((machine.root / campaign).resolve())}
+    with patch.dict(os.environ, name):
+        starting = spawn(["bash", "-c", f"sleep 60; python3 leaderboard_evaluator.py --port \"{machine.port}\" --x 1"])
+        next_gpu = spawn(["bash", "-c", f"sleep 60; python3 leaderboard_evaluator.py --port \"{machine.port}1\""])
+    try:
+        expect(machine.manage("first", "stop", "--idle-only")[0], 0, "exit status")
+        # A shell that no campaign has started can be anybody's, for example `watch` or an editor.
+        expect(len(machine.servers()), int(campaign is not None), "servers while an evaluation is starting")
+        reap([starting])
+        machine.manage("first", "stop", "--idle-only")
+        expect(machine.servers(), [], "servers after that")
+    finally:
+        reap([starting, next_gpu])
+
+
 # Nodes that are only simulated share a machine. Each looks after its own servers when its
-# coordinator ends; a forced stop is for all of them.
-def test_the_servers_of_other_nodes_are_left_to_them(machine):
-    expect(machine.manage("first", "ensure", "--gpu", "0", SLURMD_NODENAME="node-B")[0], 0, "node-B's server")
+# coordinator ends; a forced stop is for all of them. A server that was started without a node's
+# name (outside SLURM) belongs to the machine's own name.
+@pytest.mark.parametrize("node", ["node-B", ""])
+def test_the_servers_of_other_nodes_are_left_to_them(machine, node):
+    expect(machine.manage("first", "ensure", "--gpu", "0", SLURMD_NODENAME=node)[0], 0, "the other node's server")
     for how, left in ([], 1), (["--idle-only"], 1), (["--kill-clients"], 0):
         expect(machine.manage("first", "stop", *how)[0], 0, f"exit status of `stop {how}` on node-A")
         expect(len(machine.servers()), left, f"servers after `stop {how}` on node-A")

@@ -229,25 +229,26 @@ def test_job_markers_last_as_long_as_the_node_serves_the_job(coordinator):
 
 
 # SLURM ends a job with SIGTERM when it puts it back in its queue, and starts it again
-# under the same number. Without a marker, `stop` did not find it in between.
-def test_job_marker_outlives_a_stop_signal(coordinator):
+# under the same number. Without a marker, `stop` did not find it in between. The script of
+# a batch job can also call `start --local`, which was taken for an interactive session.
+@pytest.mark.parametrize("by_hand", [{}, {"COORDINATOR_ALONE": 1}], ids=["batch job", "start --local"])
+def test_job_marker_outlives_a_stop_signal(coordinator, by_hand):
     run = coordinator()
     (run.state / "slurm_jobs").mkdir()
     (run.state / "slurm_jobs" / "77.submitted").touch()
-    run.start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=1).started()
+    run.start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=1, **by_hand).started()
     os.kill(run.process.pid, signal.SIGTERM)
     expect(run.exit_status(), 143, "exit status after the signal")
     expect(run.markers("slurm_jobs"), ["77.node-A", "77.submitted"], "markers after the signal")
 
 
-# A run that was started by hand inside the job does not come back with it. Its marker
-# would have made a later `stop` cancel the interactive session around it.
-def test_marker_of_a_run_started_by_hand_goes_with_it(coordinator):
-    run = coordinator().start(SLURM_JOB_ID=77, SLURM_JOB_NUM_NODES=1, COORDINATOR_ALONE=1).started()
-    expect(run.markers("slurm_jobs"), ["77.node-A"], "markers while the run goes on")
-    os.kill(run.process.pid, signal.SIGTERM)
-    expect(run.exit_status(), 143, "exit status after the signal")
-    expect(run.markers("slurm_jobs"), [], "markers after the signal")
+# The scheduler, the workers and the servers of the run carry its name, however it was
+# started. `stop` finds them by it if the coordinator has been killed.
+def test_everything_the_run_starts_carries_its_name(coordinator):
+    run = coordinator().start().started()
+    worker = int((run.root / "daemon_pid").read_text())
+    environment = open(f"/proc/{worker}/environ", "rb").read().split(b"\0")
+    expect(f"HPC_CARLA_CAMPAIGN={run.state.resolve()}".encode() in environment, True, "the name in a process of the run")
 
 
 # The run was over while one worker was still starting a server. That process went on,
@@ -384,10 +385,12 @@ def test_rows_running_here_are_reclaimed_beside_pending_jobs_if_no_worker_is_lef
     expect(run.exit_status(), 1, "exit status once only pending jobs are left")
 
 
-def parked(run, gpu, seconds, reason="CARLA failed to boot 3x on rpc 2000"):
+def parked(run, gpu, seconds, last_try=0, reason="CARLA failed to boot 3x on rpc 2000"):
+    """GPU without a server for so many seconds, the last failed start of one `last_try` seconds ago."""
     (run.state / "parked").mkdir(exist_ok=True)
-    (run.state / "parked" / f"{NODE}_gpu{gpu}.parked").write_text(
-        json.dumps({"reason": reason, "at": "", "since": time.time() - seconds}))
+    (run.state / "parked" / f"{NODE}_gpu{gpu}.parked").write_text(json.dumps({
+        "reason": reason, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - last_try)),
+        "since": time.time() - seconds}))
 
 
 # With an image or a driver that cannot start CARLA, every GPU is parked and its worker
@@ -402,7 +405,40 @@ def test_run_ends_when_no_gpu_has_had_a_server_for_long(coordinator):
     expect((run.running, run.markers("gave_up")), (True, []), "run while the other GPU is parked for a minute")
     parked(run, 1, 3000)
     expect(run.exit_status(), 1, "exit status with no server on any GPU for 50 minutes")
-    assert "no CARLA server on gpu 0 1" in run.output
+    assert "no usable CARLA server on gpu 0 1" in run.output
+
+
+# SLURM can suspend the job, or its filesystem can hang. After an hour of that every GPU
+# seemed to have had no server for so long, although its worker was just about to try.
+def test_a_parked_gpu_gets_its_next_try_after_a_standstill(coordinator):
+    run = coordinator().start(GPUS_PER_NODE=1).started()
+    parked(run, 0, 3000, last_try=2900)
+    time.sleep(0.5)
+    expect(run.running, True, "run before the next try")
+    parked(run, 0, 3000)
+    expect(run.exit_status(), 1, "exit status after it has failed, too")
+
+
+# A server that starts, but dies before each job. Its worker has tried nine times, over half
+# an hour, when it says so. It stopped then, and the GPU was lost for the rest of the run.
+def test_a_gpu_whose_servers_die_does_not_count(coordinator):
+    run = coordinator()
+    (run.state / "parked").mkdir()
+    for gpu in (0, 1):                               # of an earlier run
+        (run.state / "parked" / f"{NODE}_gpu{gpu}.dying").touch()
+    run.start(PARK_GIVE_UP_SEC=0).started()
+    time.sleep(0.5)
+    expect((run.running, run.markers("parked")), (True, []), "run and marks after a new start")
+    (run.state / "parked" / f"{NODE}_gpu0.dying").touch()
+    time.sleep(0.5)
+    expect(run.running, True, "run while the other GPU works")
+    (run.state / "parked" / f"{NODE}_gpu1.dying").touch()
+    run.queue(pending=1, running_here=1)
+    time.sleep(0.5)
+    expect(run.running, True, "run while such a GPU drives a job after all")
+    run.queue(pending=2)
+    expect(run.exit_status(), 1, "exit status")
+    assert "no usable CARLA server on gpu 0 1" in run.output
 
 
 @pytest.mark.parametrize("patience, ends", [("0", False), ("100", True), ("45m", False)])
@@ -537,7 +573,15 @@ def test_run_ends_when_nothing_moves_any_more(coordinator):
     run.queue(pending=1, running_here=1, since=800)
     expect(run.exit_status(), 1, "exit status")
     assert time.monotonic() - before > 1.2, "the run ended at once"
-    assert "no job has started or ended for 1.5s" in run.output
+    assert "no job has started or ended for 1.5s or more" in run.output
+
+
+# Of the time between two looks only a part counts, see below. With long pauses between
+# them that was far less than had passed, and the run ended hours later than it should.
+def test_a_long_pause_between_two_looks_counts_in_full(coordinator):
+    run = coordinator().start(PARK_GIVE_UP_SEC=1.5, COORDINATOR_POLL_SEC=1).started()
+    expect(run.exit_status(), 1, "exit status")
+    expect(run.output.count("pending=1 running=0") <= 3, True, "three looks at most, one second apart")
 
 
 # Everything on a node can stand still for longer than that: SLURM has suspended the job, or
@@ -572,7 +616,7 @@ def test_run_waits_for_ever_if_told_so(coordinator):
 # The GPU has its own time, counted from when it lost its server.
 def test_a_gpu_that_waits_for_a_server_is_given_its_time(coordinator):
     run = coordinator().start(PARK_GIVE_UP_SEC=1).started()
-    parked(run, 1, -2)
+    parked(run, 1, -2, last_try=-2)                  # in two seconds
     time.sleep(2)
     expect(run.running, True, "run while a GPU still waits for a server")
     expect(run.exit_status(), 1, "exit status")

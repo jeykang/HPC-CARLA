@@ -149,9 +149,30 @@ def is_port_open(host, port):
         return False
 
 
-# In the environment of every CARLA server and evaluator: the state directory of the
-# campaign that started it. Two campaigns on one machine take the same ports unless
-# they are told otherwise, so a port does not say whose a process is.
+def local_gpus(env=None):
+    """(number of GPUs that a run started by hand has on this machine, what says so)"""
+    env = os.environ if env is None else env
+    for name in ("GPUS_PER_NODE", "LOCAL_GPUS"):
+        if safe_int(env.get(name)):
+            return safe_int(env[name]), name
+    listed = (env.get("CUDA_VISIBLE_DEVICES") or "").strip()
+    entries = [e.strip() for e in listed.split(",") if e.strip()]
+    if entries and all(_DEVICE_TOKEN.match(e) for e in entries):
+        return len(entries), f"CUDA_VISIBLE_DEVICES={listed}"
+    if safe_int(env.get("SLURM_GPUS_ON_NODE")):
+        return safe_int(env["SLURM_GPUS_ON_NODE"]), "SLURM_GPUS_ON_NODE"
+    try:
+        answer = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=30).stdout
+        found = sum(line.startswith("GPU ") for line in answer.splitlines())
+    except (OSError, subprocess.SubprocessError):
+        found = 0
+    return (found, "nvidia-smi") if found else (8, "the default, as nvidia-smi names none")
+
+
+# In the environment of everything that a coordinator starts, and of every CARLA server and
+# evaluator: the state directory of the campaign that started it. Two campaigns on one
+# machine take the same ports unless they are told otherwise, so a port does not say whose
+# a process is.
 CAMPAIGN_ENV = "HPC_CARLA_CAMPAIGN"
 
 
@@ -198,6 +219,46 @@ def servers_of_campaign(state_dir):
         if port and campaign_of(pid) == campaign:
             found[pid] = int(port)
     return found
+
+
+def _process_groups():
+    """{process group: {pid: the names in its command line, without directories}} on this node."""
+    groups = {}
+    for pid, argv in _command_lines():
+        if any(argv):                       # not one that has ended and only waits to be cleared away
+            try:
+                groups.setdefault(os.getpgid(pid), {})[pid] = {os.path.basename(arg) for arg in argv}
+            except OSError:
+                pass
+    return groups
+
+
+def end_orphaned_workers(state_dir, force=False):
+    """End the workers and watchdogs that a coordinator of this campaign left behind on this
+    node when it was killed. They go on taking jobs. What records a job that still drives goes
+    on (`manage_continuous.py run`), unless `force`; its evaluation always does. Returns their
+    process groups. One in which anything else runs as well is left alone."""
+    campaign = str(Path(state_dir).resolve())
+    shells = {"persistent_carla_worker.sh", "carla_watchdog.sh"}
+    ended = []
+    for group, members in _process_groups().items():
+        names = set().union(*members.values())
+        if (not names & shells or "continuous_collection_persistent.sh" in names
+                or any(campaign_of(pid) != campaign and os.path.exists(f"/proc/{pid}") for pid in members)):
+            continue
+        ended.append(group)
+        try:
+            if force:
+                os.killpg(group, signal.SIGKILL)
+                continue
+            os.killpg(group, signal.SIGSTOP)        # none may start another process in between
+            for pid, names in _process_groups().get(group, {}).items():
+                if names & (shells | {"carla_server_manager.py"}):          # (it would start a server)
+                    os.kill(pid, signal.SIGTERM)
+            os.killpg(group, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+    return ended
 
 
 def running_evaluators():

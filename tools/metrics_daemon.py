@@ -277,7 +277,7 @@ def main() -> int:
 
     project_root = Path(args.project_root)
     state_dir = Path(os.environ.get("STATE_DIR", project_root / "collection_state"))
-    node = os.environ.get("SLURMD_NODENAME", os.uname().nodename)
+    node = os.environ.get("SLURMD_NODENAME") or os.uname().nodename
     run_id = os.environ.get("HPC_CARLA_RUN_ID") or os.environ.get("SLURM_JOB_ID")
 
     metrics_dir = state_dir / "metrics" / "node" / node

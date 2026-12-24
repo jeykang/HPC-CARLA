@@ -19,6 +19,8 @@ from pathlib import Path
 root = Path(os.environ["PROJECT_ROOT"])
 if sys.argv[1] == "run":
     (root / "restart_flag").write_text(os.environ.get("RESTART_FLAG", "not told"))
+    with (root / "dying").open("a") as handle:
+        handle.write(str(len(list(Path(os.environ["STATE_DIR"], "parked").glob("*.dying")))))
     plan = (root / "plan").read_text().split()
     runs = root / "runs"
     taken = len(runs.read_text().split()) if runs.exists() else 0
@@ -146,10 +148,19 @@ def test_jobs_that_never_drove_count_however_long_they_took(worker):
 
 
 # A server can die each time as soon as it is up. The job went back to the queue, the server
-# was replaced, and so on for as long as the allocation lasted.
-def test_a_server_that_is_always_gone_ends_the_worker(worker):
-    code = worker.run("6", FAST_FAIL_LIMIT=2, FAST_FAIL_MAX_BACKOFFS=2, FAST_FAIL_SEC=0)
-    expect((code, worker.jobs_taken, worker.pauses), (75, 4, 2), "exit, jobs and pauses")
+# was replaced, and so on for as long as the allocation lasted. The coordinator is told now
+# that this GPU does not count. The worker stopped for good at first, although the GPU of a
+# server that does not even start is tried again and again.
+def test_a_server_that_is_always_gone_is_tried_now_and_then(worker):
+    code = worker.run("6 6 6 6 6 0 130", FAST_FAIL_LIMIT=2, FAST_FAIL_MAX_BACKOFFS=2, FAST_FAIL_SEC=0, PARK_RETRY_SEC=0)
+    expect((code, worker.jobs_taken, worker.pauses), (130, 7, 2), "exit, jobs and pauses")
+    expect((worker.root / "dying").read_text(), "0000110", "whether the GPU was marked at each job")
+    expect(worker.output.count("next try in 0s"), 2, "tries after that")
+
+
+def test_a_worker_whose_jobs_fail_as_well_stops(worker):
+    code = worker.run("6 6 6 6 5", FAST_FAIL_LIMIT=2, FAST_FAIL_MAX_BACKOFFS=2, PARK_RETRY_SEC=0)
+    expect((code, worker.jobs_taken), (75, 5), "exit and jobs")
     assert "found no CARLA server" in worker.heartbeat["message"]
 
 

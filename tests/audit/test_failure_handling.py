@@ -540,7 +540,12 @@ def test_a_broken_agent_does_not_get_every_turn(tmp_path, how):
 
 
 def test_an_agent_without_its_config_file_does_not_get_every_turn(tmp_path):
-    campaign = Campaign(tmp_path, broken="absent_agent", weather=range(4))
+    campaign = Campaign(tmp_path, weather=range(4))
+    jobs = read_jobs(campaign.manager.queue_file)
+    for job in jobs:
+        if job["agent"] == campaign.broken:
+            job["agent"] = "absent_agent"            # its file was removed after the queue had been built
+    write_jobs(campaign.manager.queue_file, jobs)
     evaluate(campaign.manager, None)                  # ends before an evaluator is launched
     (failed,) = [job for job in read_jobs(campaign.manager.queue_file) if job["status"] == "failed"]
     expect((failed["agent"], failed.get("failure_kind")), ("absent_agent", "agent"), "job without a config file")

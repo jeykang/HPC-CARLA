@@ -38,13 +38,16 @@ say() { echo "[worker] $*" || true; echo "[worker] $*" >> "$log" || true; }
 # the count. After
 # FAST_FAIL_MAX_BACKOFFS pauses in a row the worker stops taking jobs and exits,
 # and the coordinator ends the allocation once no worker is left, with the queue
-# intact. FAST_FAIL_LIMIT=0 turns all of this off; FAST_FAIL_MAX_BACKOFFS=0 keeps
-# pausing and probing forever.
+# intact. If the last job only found no server, which costs it nothing, the worker
+# stays and tries one every PARK_RETRY_SEC, like that of a parked GPU, but the
+# coordinator does not count on it until a job has driven. FAST_FAIL_LIMIT=0 turns
+# all of this off; FAST_FAIL_MAX_BACKOFFS=0 keeps pausing and probing forever.
 FAST_FAIL_LIMIT=${FAST_FAIL_LIMIT:-3}
 FAST_FAIL_SEC=${FAST_FAIL_SEC:-120}
 FAST_FAIL_BACKOFF_SEC=${FAST_FAIL_BACKOFF_SEC:-60}
 FAST_FAIL_BACKOFF_MAX_SEC=${FAST_FAIL_BACKOFF_MAX_SEC:-900}
 FAST_FAIL_MAX_BACKOFFS=${FAST_FAIL_MAX_BACKOFFS:-6}
+PARK_RETRY_SEC=${PARK_RETRY_SEC:-300}
 fast_fails=0
 backoffs=0
 
@@ -110,9 +113,10 @@ fi
 # `run` reads it: a restart asked for while a job is being chosen comes first.
 export RESTART_FLAG="$STATE_DIR/restart/${NODE_NAME}_gpu${GPU_ID}.restart"
 PARK_FLAG="$STATE_DIR/parked/${NODE_NAME}_gpu${GPU_ID}.parked"
+DYING_FLAG="$STATE_DIR/parked/${NODE_NAME}_gpu${GPU_ID}.dying"      # read by the coordinator
 
 # A job ran normally.
-clear_fast_fails() { fast_fails=0; backoffs=0; }
+clear_fast_fails() { fast_fails=0; backoffs=0; rm -f "$DYING_FLAG" || true; }
 
 # ----- Main job loop -----
 while true; do
@@ -150,9 +154,9 @@ while true; do
     # GPU of the allocation comes back (PARK_GIVE_UP_SEC).
     if [[ -f "$PARK_FLAG" ]]; then
       reason=$(sed -n 's/.*"reason": "\([^"]*\)".*/\1/p' "$PARK_FLAG" 2>/dev/null || true)
-      say "gpu still parked (${reason:-CARLA failed to boot}); backing off ${PARK_RETRY_SEC:-300}s"
-      heartbeat parked "${reason:-CARLA failed to boot}; GPU parked (auto-retrying)" "${PARK_RETRY_SEC:-300}"
-      sleep "${PARK_RETRY_SEC:-300}"
+      say "gpu still parked (${reason:-CARLA failed to boot}); backing off ${PARK_RETRY_SEC}s"
+      heartbeat parked "${reason:-CARLA failed to boot}; GPU parked (auto-retrying)" "$PARK_RETRY_SEC"
+      sleep "$PARK_RETRY_SEC"
       continue
     fi
   fi
@@ -211,6 +215,14 @@ while true; do
           if (( fast_fails >= FAST_FAIL_LIMIT )); then
             what="${fast_fails} jobs in a row failed within ${FAST_FAIL_SEC}s, drove no route or found no CARLA server"
             if (( FAST_FAIL_MAX_BACKOFFS > 0 && backoffs >= FAST_FAIL_MAX_BACKOFFS )); then
+              if (( rc == 6 )); then
+                { mkdir -p "$STATE_DIR/parked" && echo "$what" > "$DYING_FLAG"; } || true
+                what+="; next try in ${PARK_RETRY_SEC}s"
+                say "$what"
+                heartbeat parked "$what" "$PARK_RETRY_SEC"
+                sleep "$PARK_RETRY_SEC"
+                continue
+              fi
               say "$what; worker stopped (see $log)"
               heartbeat failed "$what; worker stopped (see $log)"
               exit 75

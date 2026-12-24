@@ -13,7 +13,7 @@ Commands:
 
 import fcntl
 from hpc_metrics import (CAMPAIGN_ENV, append_event, campaign_of, evaluations_on_port, evaluators_of_campaign,
-                         find_gpucomp, is_port_open, iso_now, kill_evaluators,
+                         end_orphaned_workers, find_gpucomp, is_port_open, iso_now, kill_evaluators, local_gpus,
                          servers_of_campaign, setting, setting_of, visible_gpu_device)
 import os, sys, json, time, signal, subprocess, argparse
 from pathlib import Path
@@ -32,7 +32,7 @@ DEFAULT_TM_OFFSET = setting("TM_OFFSET", 5000)
 
 # Use container’s default CARLA_ROOT (/home/carla per your .def) via %environment/%runscript.
 SIF_PATH   = str(os.environ.get("CARLA_SIF", PROJECT_ROOT / "carla_official.sif"))
-NODE_NAME  = os.environ.get("SLURMD_NODENAME", os.uname().nodename)
+NODE_NAME  = os.environ.get("SLURMD_NODENAME") or os.uname().nodename
 
 STATE_FILE = STATE_DIR / f"carla_servers_{NODE_NAME}.json"
 
@@ -249,12 +249,7 @@ def _clear_park(gpu_id: int) -> None:
     except Exception: pass
 
 def discover_gpus() -> List[int]:
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd:
-        mapping = [x for x in cvd.split(",") if x.strip() != ""]
-        return list(range(len(mapping)))
-    n = int(os.environ.get("SLURM_GPUS_ON_NODE", os.environ.get("GPUS_PER_NODE", "8")))
-    return list(range(n))
+    return list(range(local_gpus()[0]))
 
 def _derive_ports(gpu_id: int, base: int, spacing: int, tm_off: int) -> Tuple[int,int]:
     rpc = base + gpu_id*spacing
@@ -558,7 +553,8 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
     # (The simulated nodes of a test share a machine. A coordinator that ends looks after its own.)
     servers += [(None, rpc) for rpc in sorted({
         rpc for pid, rpc in servers_of_campaign(STATE_DIR).items()
-        if kill_clients or setting_of(pid, "SLURMD_NODENAME") in (None, NODE_NAME)} - {rpc for _, rpc in servers})]
+        if kill_clients or (setting_of(pid, "SLURMD_NODENAME") or os.uname().nodename) == NODE_NAME
+    } - {rpc for _, rpc in servers})]
     for gpu, rpc in servers:
         # Signalling only the recorded pid (the `singularity run` session leader)
         # leaves the CarlaUE4 child running, and that pid may be stale. Reuse the
@@ -701,6 +697,9 @@ def main():
     args = parse_args()
     if args.cmd == "start":
         gpus = discover_gpus() if args.gpus == "auto" else [int(x) for x in args.gpus.split(",")]
+        # They would take jobs for the same GPUs as the workers of the run that starts now.
+        for group in end_orphaned_workers(STATE_DIR):
+            print(f"[server_manager] ended workers whose coordinator is gone (process group {group})", flush=True)
         info = start_pool(gpus, args.base_rpc_port, args.port_spacing, args.tm_offset)
         print(json.dumps({"started": info}, indent=2))
         return 0

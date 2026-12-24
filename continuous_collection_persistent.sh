@@ -7,6 +7,8 @@ set -euo pipefail
 STATE_DIR=${STATE_DIR:-$PROJECT_ROOT/collection_state}
 LOG_DIR=${LOG_DIR:-$PROJECT_ROOT/logs}
 mkdir -p "$STATE_DIR/health" "$STATE_DIR/restart" "$STATE_DIR/slurm_jobs" "$STATE_DIR/gave_up" "$LOG_DIR"
+# Everything started from here says whose it is (hpc_metrics.py: CAMPAIGN_ENV).
+export HPC_CARLA_CAMPAIGN=$(cd "$STATE_DIR" && pwd -P)
 
 PORT_SPACING=${PORT_SPACING:-100}
 TM_OFFSET=${TM_OFFSET:-5000}
@@ -64,7 +66,7 @@ if [[ -n "${SLURM_JOB_ID:-}" ]]; then
 fi
 rm -f "$GAVE_UP_MARKER"
 # Every GPU gets a new chance, and its time without a server is counted from now.
-rm -f "$STATE_DIR/parked/${NODE_NAME}_gpu"*.parked
+rm -f "$STATE_DIR/parked/${NODE_NAME}_gpu"*.{parked,dying}
 
 # The scheduler writes this record when it finds its lock held by two processes
 # at once (manage_continuous.py: _with_lock), which means file locks in
@@ -157,10 +159,10 @@ cleanup() {
   # This node no longer serves the job. Other nodes keep their own markers, so
   # `stop` still finds a job that is running anywhere. After SIGTERM the marker
   # stays: SLURM also sends it to a job that it puts back in its queue, which will
-  # start again under the same number. That is not so with a coordinator that was
-  # started by hand inside the job. (coordinator.pid is left in place: scripts
-  # wait on the pid it names, and `stop` checks that pid.)
-  if [[ -n "$JOB_MARKER" && ( "$rc" != 143 || "${COORDINATOR_ALONE:-0}" == "1" ) ]]; then
+  # start again under the same number, also if its script calls `start --local`.
+  # (`stop` itself removes the marker of a job that it lets go on. coordinator.pid
+  # is left in place: scripts wait on the pid it names, and `stop` checks that pid.)
+  if [[ -n "$JOB_MARKER" && "$rc" != 143 ]]; then
     rm -f "$JOB_MARKER" "$STATE_DIR/slurm_jobs/${SLURM_JOB_ID}.submitted"
   fi
 
@@ -237,8 +239,9 @@ for gpu in $(seq 0 $((GPUS_PER_NODE - 1))); do
 done
 
 # Whether a worker of this node can still take a job: one that is running, and whose GPU
-# is not among those that have had no CARLA server for PARK_GIVE_UP_SEC (their numbers
-# in $1). These keep trying, and count again once a server starts.
+# is not among those (their numbers in $1) that have had no CARLA server for
+# PARK_GIVE_UP_SEC, or one that dies before each job. These keep trying, and count again
+# once a server starts, or a job has driven on it.
 some_worker_is_able() {
   local gpu
   for gpu in ${worker_pids[@]+"${!worker_pids[@]}"}; do
@@ -253,6 +256,7 @@ an_evaluation_runs_here() {
   pgrep -f "leaderboard_evaluator.*--port[ =](${ports#|})($|[^0-9])" >/dev/null
 }
 PARK_GIVE_UP_SEC=${PARK_GIVE_UP_SEC:-2700}       # 0: never
+POLL_SEC=${COORDINATOR_POLL_SEC:-30}
 reported_no_worker=0
 unreadable=0
 failed_reclaims=0
@@ -268,17 +272,20 @@ while true; do
   fi
   # (`read` also answers a stop request at once, see `attended`.)
   IFS=, read -r pending running running_here late_here parked stuck seen < <(
-    python3 - "$STATE_DIR" "$NODE_NAME" "$GPUS_PER_NODE" "$PARK_GIVE_UP_SEC" "$seen" 9>&- <<'PY'
+    python3 - "$STATE_DIR" "$NODE_NAME" "$GPUS_PER_NODE" "$PARK_GIVE_UP_SEC" "$POLL_SEC" "$seen" 9>&- <<'PY'
 import calendar, json, os, sys, time
 state, node, gpus = sys.argv[1], sys.argv[2], int(sys.argv[3])
-try:
-  patience=float(sys.argv[4])
-except ValueError:
-  patience=2700.0
+def when(stamp):
+  return calendar.timegm(time.strptime(stamp[:19],'%Y-%m-%dT%H:%M:%S'))
+def number(text, usual):
+  try:
+    return float(text)
+  except ValueError:
+    return usual
+patience, poll = number(sys.argv[4], 2700.0), number(sys.argv[5], 30.0)
 def late(j):     # its worker would have ended it by now, see _is_late in manage_continuous.py
   try:
-    age=time.time()-calendar.timegm(time.strptime(j['start_time'][:19],'%Y-%m-%dT%H:%M:%S'))
-    return age > float(j.get('timeout_sec') or os.environ.get('JOB_TIMEOUT_SEC') or 3600)+120
+    return time.time()-when(j['start_time']) > float(j.get('timeout_sec') or os.environ.get('JOB_TIMEOUT_SEC') or 3600)+120
   except Exception:
     return True
 version, driving = '', False
@@ -294,19 +301,26 @@ try:
 except Exception:
   jobs="NA,NA,NA,NA"
 parked, retrying = [], False     # GPUs that have had no server for so long, and any that has none yet
-for gpu in range(gpus if patience > 0 else 0):
+for gpu in range(gpus):
+  note=os.path.join(state,'parked',f"{node}_gpu{gpu}.")
+  if os.path.exists(note + 'dying'):
+    parked.append(str(gpu))
+    continue
   try:
-    record=json.load(open(os.path.join(state,'parked',f"{node}_gpu{gpu}.parked")))
-    if time.time() - record['since'] >= patience: parked.append(str(gpu))
-    else: retrying=True
+    record=json.load(open(note + 'parked'))
+    # Up to the last try, not up to now: after a standstill of the node it is about to try again.
+    tried=when(record['at'])
+    if 0 < patience <= tried - record['since']: parked.append(str(gpu))
+    elif time.time() - tried < patience: retrying=True
   except Exception:
     pass
 # For how long no job has been driven and the queue has not changed: for too long? Of the time
 # since the last look only a part counts. It can be an hour, if SLURM suspends the job or the
 # filesystem hangs. All jobs are over their time then, and the workers are about to go on.
-before, idle, looked = (sys.argv[5].split('@') + ['', ''])[:3]
+before, idle, looked = (sys.argv[6].split('@') + ['', ''])[:3]
 now=time.monotonic()
-idle=0.0 if driving or not looked or version != before else float(idle) + min(now-float(looked), patience/4)
+most=max(patience/4, 2*poll)
+idle=0.0 if driving or not looked or version != before else float(idle) + min(now-float(looked), most)
 stuck=int(0 < patience <= idle and not retrying)
 print(f"{jobs},{' '.join(parked)},{stuck},{version}@{idle}@{now}")
 PY
@@ -344,7 +358,7 @@ PY
   if [[ "$pending" == "NA" ]]; then unreadable=$(( unreadable + 1 )); else unreadable=0; fi
   if (( ! able )); then
     if (( ! reported_no_worker )); then
-      say "no worker on $NODE_NAME can take a job${parked:+ (no CARLA server on gpu $parked for ${PARK_GIVE_UP_SEC}s)}"
+      say "no worker on $NODE_NAME can take a job${parked:+ (no usable CARLA server on gpu $parked)}"
       reported_no_worker=1
     fi
     if [[ "$running_here" == "0" && "$pending" =~ ^[1-9][0-9]*$ ]] || (( unreadable >= 5 )) ||
@@ -370,12 +384,12 @@ PY
   if (( gave_up >= ALLOCATION_NODES )); then
     why="every worker of this allocation stopped after repeated fast failures, or has no CARLA server"
     if [[ "$stuck" == 1 ]]; then
-      why="no job has started or ended for ${PARK_GIVE_UP_SEC}s, and none within its time limit is running"
+      why="no job has started or ended for ${PARK_GIVE_UP_SEC}s or more, and none within its time limit is running"
     fi
     say "$why; ${pending} job(s) are still pending and ${running} marked running." \
         "Ending the run; see the worker logs in $LOG_DIR."
     exit 1
   fi
 
-  attended sleep "${COORDINATOR_POLL_SEC:-30}" || true
+  attended sleep "$POLL_SEC" || true
 done
