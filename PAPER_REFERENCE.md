@@ -206,10 +206,10 @@ self-test.
 | `collection_state/health/<gpu>.json` | Per-GPU live status |
 | `collection_state/metrics/` | Node-level GPU/system utilisation time-series |
 | `collection_state/restart/<node>_gpu<N>.restart` | Request to replace that GPU's CARLA server; the text is the reason (operator, watchdog, or the job that failed) |
-| `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits, except after a SIGTERM, which SLURM also sends to a job that it will start again; `stop` cancels each job listed |
+| `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits, except after a SIGTERM, which SLURM also sends to a job that it will start again; `stop` cancels each job listed, but not the session in which `start --local` was typed (README, "Stopping") |
 | `collection_state/gave_up/<allocation>.<node>` | No worker of the node can take a job although jobs are pending: all have stopped, or their GPUs have had no CARLA server for `PARK_GIVE_UP_SEC`. Or nothing in the campaign has moved for that long. Also written when the node's coordinator ends with an error (§9, "Failure handling") |
 | `collection_state/parked/<node>_gpu<N>.parked` | That GPU has no usable CARLA server: why, and since when |
-| `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling |
+| `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling, and the node and SLURM job in which it was started, if any |
 | `collection_state/coordinator_<node>.ending` | That node's coordinator is shutting down (its PID); `start --local` waits for it instead of refusing. The next coordinator removes it |
 | `collection_state/lock_violation.json` | Written when the scheduler lock was found held twice; halts the run until removed |
 | `collection_state/previous_queues/<UTC time>/` | `job_queue.json` and `completed_jobs.json` of a queue that `reset` replaced, kept when one of its jobs was ever started. Nothing reads them by itself; `tools/harvest_results.py --queue` takes them |
@@ -1550,7 +1550,7 @@ crash precedes UE4's own logging, so `-stdout` capture shows only the crash hand
 - **Boot health-check:** a server counts as up only if the port opens **and** the process is still
   alive a few seconds later (catches segfault-right-after-bind).
 - **Retry + park:** retry `CARLA_BOOT_ATTEMPTS` (default 3); if every boot segfaults, **park** the
-  GPU — the worker stops pulling jobs (which would fast-fail `rc=3` and burn the queue) and
+  GPU — the worker stops pulling jobs (which would fail at once, for want of a server) and
   periodically re-attempts recovery.
 - **Per-GPU HOME isolation** (`/carla_home`): each server gets its own directory for `TMPDIR` and
   `XDG_CACHE_HOME`; first-render is staggered by GPU index. *Correction (2026-12-22):* `HOME`
@@ -1618,7 +1618,7 @@ transient:
   parks instead of dispatching a job into a dead server.
 
 The point of parking is to **stop one wedged GPU from draining the whole node** — the worker on
-that GPU quiesces (it does not fast-fail jobs `rc=3` and burn the queue), while the other GPUs keep
+that GPU quiesces (it does not take jobs that would fail at once), while the other GPUs keep
 producing. This contains the *drain* severity. It does **not** and cannot prevent a full
 kernel-level "Not responding" crash, which needs an admin reboot and a SLURM `UnkillableStepProgram`
 to clean up the D-state step. As of this writing the run is **paused** on that admin dependency
@@ -1714,7 +1714,13 @@ example because of a broken image, idled to its limit, since a parked GPU is tri
 whose coordinator ends with an error, and a queue file that stays unreadable, do not keep the others waiting
 either. The same time limits a run in which nothing moves although workers are left: no job has started or
 ended, and none within its own time limit is running. An evaluator in uninterruptible sleep, for example,
-cannot be ended; it keeps the lock of its job, and every worker passes that job over.
+cannot be ended; it keeps the lock of its job, and every worker passes that job over. The coordinator adds up
+the time between its looks at the queue, and none of these steps counts for more than a quarter of the limit:
+otherwise a node that had stood still for an hour, with its file system, would end a healthy run on waking up.
+
+A server that dies between the check of the worker and the start of the evaluation costs no attempt of the
+job. When that happens each time, the worker pauses and stops as described above; before, it took the next
+job every few seconds without end.
 
 **Servers of other campaigns (2026-12-24).** Every server and every evaluation carries the state directory of
 its campaign in its environment (`HPC_CARLA_CAMPAIGN`). A campaign neither uses nor ends a server of another

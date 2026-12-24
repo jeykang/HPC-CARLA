@@ -125,7 +125,8 @@ to keep the server after a `simulator` or `no_result` failure.
 
 A worker whose jobs keep failing within seconds (a broken container, checkout or GPU) pauses
 instead of taking the next job: after `FAST_FAIL_LIMIT` (3) failures in a row that each ended
-within `FAST_FAIL_SEC` (120 s), or drove no route, it waits `FAST_FAIL_BACKOFF_SEC` (60 s,
+within `FAST_FAIL_SEC` (120 s), drove no route, or found the CARLA server gone again before the
+evaluation began, it waits `FAST_FAIL_BACKOFF_SEC` (60 s,
 doubling up to `FAST_FAIL_BACKOFF_MAX_SEC`, 900 s) and then tries one job. After
 `FAST_FAIL_MAX_BACKOFFS` (6) pauses in a row it stops, about 45 minutes with the defaults. The
 health table shows such a worker as `degraded` while it pauses and `failed` once it has stopped.
@@ -136,7 +137,8 @@ without a worker until a server does start. When no GPU of an allocation has a w
 are still pending, the coordinators end the run with the queue intact. They also end it when nothing
 has moved for `PARK_GIVE_UP_SEC`: no job has started or ended, and none within its time limit is
 running. That happens when an evaluator hangs in the kernel, where nothing can end it, and keeps its
-job. Set it higher than `FAST_FAIL_BACKOFF_MAX_SEC`, or to 0 to wait for ever.
+job. A standstill of the whole node, for example while its file system does not answer, counts for a
+quarter of that time at most. Set it higher than `FAST_FAIL_BACKOFF_MAX_SEC`, or to 0 to wait for ever.
 
 An agent that cannot drive (its weights are missing, or it crashes in its first tick) fails as
 quickly, on every worker. After such a job the agent's next one waits `AGENT_REST_SEC` (600 s)
@@ -217,12 +219,17 @@ still accepted and has no effect.
   location explicitly.
 - **Filters.** `--agents`, `--weather` and `--routes` choose jobs when the queue is built
   (`reset`, or `start --reset`). `start` with filters that do not describe the existing queue
-  stops with a message instead of running the queue as it is.
+  stops with a message instead of running the queue as it is. It also stops if the queue or the
+  history of the campaign is damaged; `reset` begins with a new queue and keeps the old files in
+  `collection_state/previous_queues/`.
 - **Stopping.** `continuous_cli.py stop` cancels every SLURM job recorded for the campaign, not only
   the latest, and exits non-zero if one could not be cancelled. For a run started without SLURM it
-  signals the coordinator only if the recorded PID still is that process on this host. A local
+  signals the coordinator only if the recorded PID still is that process on this host. An interactive
+  job in which `start --local` was typed goes on after that; it is cancelled only if `stop` is called
+  on another machine, or if more nodes of that job work on the campaign. A local
   run stops its idle CARLA servers and its metrics daemon when it ends; a server whose evaluation
-  is still running is left up, and `stop --force` ends those too. `KEEP_CARLA_SERVERS=1` keeps
+  is still running is left up. `stop --force` ends every evaluation and every server of the campaign
+  on this machine, also those of an earlier run with other ports. `KEEP_CARLA_SERVERS=1` keeps
   the servers for the next local run with the same state directory; a server belongs to the campaign
   that started it, and no other campaign uses or ends it. If a new run starts while such an
   evaluation is still going on, that GPU takes no job and its server is not restarted until it has
@@ -644,9 +651,12 @@ agents. **None of them has run on a cluster yet.**
   one GPU is left to the others while any of them is at work: near the end of a queue, a broken node could
   use up all three starts of a job. An allocation in which no GPU gets a CARLA server ends after
   `PARK_GIVE_UP_SEC` instead of idling until its time limit, and so does one in which nothing moves any more.
+  A worker whose server dies each time before the evaluation begins took the same job again and again; it now
+  pauses, and stops in the end, like one whose jobs fail at once.
 - **Finished results stay finished.** An evaluator that died or hung after its last route, while it let go
   of the simulator, turned a complete job into a failed one. And while the evaluator of an earlier attempt
-  still held the lock of its job, no worker was given any job; that job is now passed over. An evaluation that
+  still held the lock of its job, no worker was given any job; that job is now passed over, and the jobs of
+  workers that have died are taken back also while all others are held in this way. An evaluation that
   outlived its worker is ended at its time limit also if the next run has no worker on its GPU, or if it
   hangs in the start of its container.
 - **Several campaigns on one computer.** Two campaigns with the same ports used and ended each other's
@@ -656,15 +666,20 @@ agents. **None of them has run on a cluster yet.**
   `BASE_RPC_PORT`, which generated SLURM jobs now follow. That holds as well for a campaign that had a
   server of its own on this port before. `CARLA_ADOPT_SERVERS=1` allows a server that was started by hand;
   `stop` leaves it up.
-- **Start and stop.** A stop request during the start-up could get lost. `stop` cancelled a `salloc`
-  session in which an earlier `start --local` had ended, and did not find a job that SLURM had put back in
-  its queue, and `stop --force` left an evaluation alone whose container was still starting. `start` now
+- **Start and stop.** A stop request during the start-up could get lost. `stop` cancelled the `salloc`
+  session in which `start --local` had been typed, and did not find a job that SLURM had put back in
+  its queue, and `stop --force` left an evaluation alone whose container was still starting, or a server
+  that an earlier run with other ports had started. `start --local` in a session of several nodes never gave
+  up, because it waited for the other nodes, which have no coordinator then. `start` now
   refuses settings that are not numbers, and hands on those that used to stay on the
   login node, such as `COVERAGE_QUOTA` and `HPC_CARLA_COLLECT_DATA`. `--slurm-extra` takes options that begin
   with a dash (`--slurm-extra=--constraint=v100`). A request for GPUs given that way, such as
   `--slurm-extra=--gres=gpu:8` or `--slurm-extra=--gpus-per-node=a100:4`, replaces the launcher's own.
-  Typed inside an interactive job, `start --slurm` took that job's number of GPUs for the new one, which
-  then used a single GPU of eight. `reset` can now also replace a damaged queue.
+  Typed inside an interactive job, `start --slurm` took that job's numbers of GPUs and tasks for the new one,
+  which then used a single GPU of eight, or one node of several. Of that job's settings, the new one is now
+  given only those that say how to reach SLURM. A job on a damaged queue ended as soon as it had its nodes;
+  `start` now refuses to submit it. `reset` replaces a damaged queue or history, also when the end of an
+  attempt was cut off while it was being recorded, and keeps the old files.
 - **Directories outside the project.** `DATASET_DIR` and `HPC_CARLA_STAGE_ROOT` are bound into the
   evaluator's container. Before, they were missing there unless the site binds them for every container.
 - **Metrics.** The GPU and system files are continued in a new file at `METRICS_ROTATE_MB` (100), and the old
@@ -706,8 +721,9 @@ agents. **None of them has run on a cluster yet.**
   on further `sbatch` options (`SLURM_EXTRA`). A download of model weights that was cut short is noticed
   and does not stay in place, and other users of a shared checkout can read the weights. `ref.sh`, which starts
   over, deletes `logs/` and `dataset/` only after every evaluation has ended; it could delete them under a running
-  one. `make_timelapses.sh`, `list_limited.sh`, `tools/generate_scenarios.py` and the stand-ins in `slurm-shim/`
-  did not do what they describe.
+  one. If the shell still named another campaign (`STATE_DIR`), it ended that one and deleted the results of its
+  own checkout; now it always works on its own. `make_timelapses.sh`, `list_limited.sh`,
+  `tools/generate_scenarios.py` and the stand-ins in `slurm-shim/` did not do what they describe.
 
 Changes to how the agents drive. They bring the pipeline closer to the original agents' code and were
 checked against that code with the same inputs, but not in a simulator. **TCP, CILRS, LAV and, since
