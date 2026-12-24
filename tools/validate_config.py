@@ -173,10 +173,15 @@ def _leaderboard_limits():
     raise LookupError(f"SENSORS_LIMITS not found in {_AGENT_WRAPPER}")
 
 
-def _sensor_errors(sensors):
+def _engine():
+    """The module that builds the agent from the config: its checks are the agent's own."""
     spec = importlib.util.spec_from_file_location("_pipeline_engine", _MODULE_FILES["team_code.pipeline_engine"])
     engine = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(engine)
+    return engine
+
+
+def _sensor_errors(sensors, engine):
     limits, count, ids, errors = _leaderboard_limits(), Counter(), Counter(), []
     for i, entry in enumerate(sensors):
         try:
@@ -237,7 +242,8 @@ def validate_config(path, defined=None):
         return {"ok": False, "errors": ["top-level YAML is not a mapping"], "notes": [],
                 "steps": [], "sensors": 0}
 
-    errors, steps = [], []
+    engine = _engine()
+    errors, steps = engine.config_problems(cfg), []
     pipeline, sensors = cfg.get("pipeline"), cfg.get("sensors")
     original = cfg.get("agent") is not None or cfg.get("agent_config") is not None
     if original and pipeline is None:
@@ -251,7 +257,7 @@ def validate_config(path, defined=None):
     elif not (isinstance(sensors, list) and sensors):
         errors.append("'sensors' must be a non-empty list")
     else:
-        errors += _sensor_errors(sensors)
+        errors += _sensor_errors(sensors, engine)
 
     for i, step in enumerate(pipeline if isinstance(pipeline, list) else []):
         errors += _entry_errors(f"step[{i}]", step, defined)

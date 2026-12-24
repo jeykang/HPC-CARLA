@@ -150,8 +150,6 @@ class AgentWrapper(object):
                     if not sensor_spec['type'].startswith('sensor.lidar.ray_cast_semantic'):
                         attributes.update(atmosphere_attenuation_rate=0.004, dropoff_general_rate=0.45,
                                           dropoff_intensity_limit=0.8, dropoff_zero_intensity=0.4)
-                    if 'sensor_tick' in sensor_spec:
-                        attributes['sensor_tick'] = sensor_spec['sensor_tick']
                     for name, default in attributes.items():
                         bp.set_attribute(name, str(sensor_spec.get(name, default)))
                     sensor_location = carla.Location(x=sensor_spec['x'], y=sensor_spec['y'],

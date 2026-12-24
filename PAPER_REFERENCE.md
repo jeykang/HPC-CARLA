@@ -379,9 +379,12 @@ A Simple yet Strong Baseline"](https://arxiv.org/abs/2206.08129)
 | Sensor | Position (x,y,z) | Resolution | FOV | Notes |
 |--------|-----------------|------------|-----|-------|
 | `sensor.camera.rgb` (rgb) | (−1.5, 0, 2.0) | 900×256 | 100° | Looks ahead, from behind the car's centre |
-| `sensor.other.imu` (imu) | (0, 0, 0) | — | — | tick 0.05 s |
-| `sensor.other.gnss` (gps) | (0, 0, 0) | — | — | tick 0.01 s |
-| `sensor.speedometer` (speed) | — | — | — | 20 Hz |
+| `sensor.other.imu` (imu) | (0, 0, 0) | — | — | |
+| `sensor.other.gnss` (gps) | (0, 0, 0) | — | — | |
+| `sensor.speedometer` (speed) | — | — | — | |
+
+Every sensor of every agent measures once per simulation step, 20 times a second. The Leaderboard does not
+use the `sensor_tick` in the YAML files.
 
 #### Model architecture
 

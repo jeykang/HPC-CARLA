@@ -175,12 +175,31 @@ CAMERA = {"type": "sensor.camera.rgb", "id": "front", "x": 1.3, "y": 0.0, "z": 2
     ({"z": float("nan")}, "'front'.*z is nan"),
     ({"type": "sensor.radar"}, "no sensor of type 'sensor.radar'"),
     ({"type": "sensor.lidar.ray_cast_semantic", "dropoff_general_rate": 0}, "no such setting: dropoff_general_rate"),
+    ({"width": -5}, "'front'.*width is -5, not a positive whole number"),
+    ({"height": 300.5}, "'front'.*height is 300.5, not a positive whole number"),
+    ({"fov": 0}, "'front'.*fov is 0, not above 0"),
+    ({"fov": 180}, "'front'.*fov is 180, not below 180"),
     ({"id": None}, "needs a type and an id"),
 ])
 def test_sensor_that_cannot_be_built_is_refused(sensor_types, change, complaint):
     agent, _, _ = sensor_types
     with pytest.raises(ValueError, match=complaint):
         agent._build_sensors_from_config(None, [{**CAMERA, **change}])
+
+
+# The Leaderboard waits for every sensor on every step. For a LiDAR with a longer
+# sensor_tick it waited in vain, which counted as a crash of the simulator, three times
+# over. The other sensors kept no such setting: they were read on every step.
+@pytest.mark.parametrize("sensor, slow, fast", [
+    ({"type": "sensor.lidar.ray_cast", "id": "lidar", "x": 0.0, "y": 0.0, "z": 2.5}, {"sensor_tick": 0.1}, {"sensor_tick": 0.05}),
+    (CAMERA, {"sensor_tick": 0.2}, {"sensor_tick": 0.0}),
+    ({"type": "sensor.other.imu", "id": "imu"}, {"sensor_tick": 1}, {"sensor_tick": 0.01}),
+    ({"type": "sensor.speedometer", "id": "speed"}, {"reading_frequency": 5}, {"reading_frequency": 20}),
+])
+def test_sensor_slower_than_the_simulation_is_refused(sensor_types, sensor, slow, fast):
+    with pytest.raises(ValueError, match="on every step"):
+        sensor_types[0]._build_sensors_from_config(None, [{**sensor, **slow}])
+    assert "sensor_tick" not in simulated(sensor_types, [{**sensor, **fast}]), "one measurement per step is the default"
 
 
 def test_sensors_have_to_be_a_list(sensor_types):

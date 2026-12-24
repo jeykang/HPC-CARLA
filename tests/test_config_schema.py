@@ -99,6 +99,15 @@ def test_extensions_are_checked_like_steps():
         assert len(errors) == 1 and errors[0].startswith("extension[0]") and complaint in errors[0], errors
 
 
+def test_quoted_booleans_are_reported():
+    # Text counts as true, whatever it says: `collect_data: "false"` saved every frame.
+    assert _errors_after(collect_data=False) == _errors_after(collect_data=0) == []
+    for wrong in ("false", "no", None, 5):
+        assert _errors_after(collect_data=wrong) == [f"collect_data is {wrong!r}, not true or false"]
+    res = _validate_variant(lambda steps: _step(steps, "ExtractCameraRGB")["args"].update(bgr_to_rgb="False"))
+    assert len(res["errors"]) == 1 and "args.bgr_to_rgb is the text 'False'" in res["errors"][0], res["errors"]
+
+
 def test_empty_args_are_none():
     # `args:` with nothing behind it, which the agent accepts.
     res = _validate_variant(lambda steps: _step(steps, "ExtractSpeed").update(args=None))
@@ -201,6 +210,7 @@ def _run_all():
     print(f"\n{len(_CONFIGS)-failed}/{len(_CONFIGS)} configs valid")
     for fn in (test_misspelled_step_argument_is_reported, test_unchanged_copy_of_a_shipped_config_is_valid,
                test_sensors_are_checked_as_the_agent_and_the_leaderboard_do, test_extensions_are_checked_like_steps,
+               test_quoted_booleans_are_reported,
                test_empty_args_are_none, test_template_is_valid_and_has_only_keys_the_agent_reads,
                test_recipes_for_the_original_agents, test_constructor_signatures_are_read_from_source):
         try:

@@ -25,7 +25,7 @@ import importlib
 import inspect
 import math
 import numbers
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 PIPELINE_STOP_KEY = "__pipeline_stop__"
@@ -100,6 +100,28 @@ def instantiate(cls, args: Dict[str, Any], what: str = "pipeline step"):
     return obj
 
 
+def config_problems(config: Dict[str, Any]) -> List[str]:
+    """Values anywhere in a config that Python takes for something else than they say."""
+    if not isinstance(config, dict):
+        return ["the file has no settings, or is not a mapping of them"]
+    problems = []
+    if config.get("collect_data", True) not in (True, False):
+        problems.append("collect_data is %r, not true or false" % (config["collect_data"],))
+
+    def search(value: Any, where: str) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                search(item, "%s.%s" % (where, key) if where else str(key))
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                search(item, "%s[%d]" % (where, index))
+        elif isinstance(value, str) and value.lower() in ("true", "false") and where != "collect_data":
+            problems.append("%s is the text %r, and any text counts as true; leave out the quotes" % (where, value))
+
+    search(config, "")
+    return problems
+
+
 _POSE = ("x", "y", "z", "roll", "pitch", "yaw")
 _LIDAR = ("channels", "range", "points_per_second", "rotation_frequency", "upper_fov", "lower_fov")
 # The sensors of the Leaderboard (agent_wrapper.py) by the start of their type: the settings
@@ -116,6 +138,28 @@ _SENSORS = (
     ("sensor.speedometer", (), {}, ("reading_frequency",)),
     ("sensor.opendrive_map", ("reading_frequency",), {}, ()),
 )
+# The Leaderboard waits for every sensor (but the map) on every step of the simulation, so
+# none can be slower: a slower LiDAR ended the first route like a simulator crash, and the
+# other sensors were read on every step whatever their setting said.
+STEPS_PER_SECOND = 20       # frame_rate in leaderboard_evaluator.py
+
+
+def _value_problem(kind: str, key: str, value: Any) -> Optional[str]:
+    """What is wrong with the value of one sensor setting."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value):
+        return "%s is %r, not a number" % (key, value)
+    if key in ("width", "height", "channels", "points_per_second") and (value < 1 or value != int(value)):
+        return "%s is %r, not a positive whole number" % (key, value)
+    if key in ("fov", "range", "rotation_frequency", "reading_frequency") and value <= 0:
+        return "%s is %r, not above 0" % (key, value)
+    if key == "fov" and value >= 180 and kind.startswith("sensor.camera"):
+        return "fov is %r, not below 180" % (value,)
+    if key == "sensor_tick" and value > 1.0 / STEPS_PER_SECOND:
+        return "sensor_tick is %r, but every sensor is needed on every step of %s s" % (value, 1.0 / STEPS_PER_SECOND)
+    if key == "reading_frequency" and value < STEPS_PER_SECOND and kind.startswith("sensor.speedometer"):
+        return "reading_frequency is %r, but the speed is read on every step, %d times a second" % (
+            value, STEPS_PER_SECOND)
+    return None
 
 
 def build_sensor(spec: Any) -> Dict[str, Any]:
@@ -142,10 +186,7 @@ def build_sensor(spec: Any) -> Dict[str, Any]:
     missing = [k for k in required if k not in given]
     if missing:
         problems.append("%s missing" % ", ".join(missing))
-    for key in sorted(set(given) - set(unknown)):
-        value = given[key]
-        if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value):
-            problems.append("%s is %r, not a number" % (key, value))
+    problems += filter(None, (_value_problem(kind, key, given[key]) for key in sorted(set(given) - set(unknown))))
     if problems:
         raise ValueError("sensor %r (%s): %s" % (name, kind, "; ".join(problems)))
     return dict(dict.fromkeys(_POSE, 0.0), **dict(defaults, type=kind, id=name, **given))

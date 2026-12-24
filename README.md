@@ -662,9 +662,11 @@ agents. **None of them has run on a cluster yet.**
 
 - **Agent configuration.** A misspelled sensor setting was ignored. A missing one ended as a simulator crash:
   the server was replaced and the job driven again. Both now stop the agent with a message that names the
-  sensor and the setting, and the job fails as `agent`. A checkpoint that fits the network only in part is
-  reported, and one of which nothing fits is refused. A radar can be used. `continuous_cli.py
-  validate-config` finds these faults before a job is submitted.
+  sensor and the setting, and the job fails as `agent`. So do a sensor slower than the simulation
+  (`sensor_tick` above 0.05 s), which can never work, a camera without a size, and `"false"` in quotes, which
+  counted as true. A checkpoint that fits the network only in part is reported, and one of which nothing fits
+  is refused. A radar can be used. `continuous_cli.py validate-config` finds the faults of a configuration
+  before a job is submitted.
 - **Records of a run.** `metadata.json` and `run_summary.json` name the agent, the route and the job, which
   the scheduler did not hand on before. The summary counts all routes of the job, not only the last one.
   An error while an agent is taken down no longer costs the result of the route.

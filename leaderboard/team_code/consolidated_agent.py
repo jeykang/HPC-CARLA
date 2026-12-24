@@ -50,10 +50,10 @@ from leaderboard.autoagents.autonomous_agent import AutonomousAgent, Track
 
 try:
     # Preferred when imported as team_code.consolidated_agent
-    from .pipeline_engine import PipelineEngine, build_sensor, instantiate
+    from .pipeline_engine import PipelineEngine, build_sensor, config_problems, instantiate
 except ImportError:
     # The Leaderboard imports the agent by its file name, as a module without a package.
-    from team_code.pipeline_engine import PipelineEngine, build_sensor, instantiate
+    from team_code.pipeline_engine import PipelineEngine, build_sensor, config_problems, instantiate
 
 STORAGE_ERRORS_FILE = "storage_errors.json"
 storage_error_note = None  # type: ignore
@@ -1073,8 +1073,12 @@ class ConsolidatedAgent(AutonomousAgent):
                 "via Leaderboard --agent-config or AGENT_CONFIG env var."
             )
 
+        config = _load_yaml(cfg_path)
+        problems = config_problems(config)
+        if problems:
+            raise ValueError("%s: %s" % (cfg_path, "; ".join(problems)))
         self._config_path = cfg_path
-        self._config = _load_yaml(cfg_path)
+        self._config = config
 
         # Optional external config block (for advanced use).
         ext_cfg_spec = self._config.get("external_config")

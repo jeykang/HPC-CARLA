@@ -12,7 +12,8 @@
 # Every sensor needs a type and an id of its own; cameras, LiDAR and radar also need a
 # position. What else is left out: 0 for the rotation and for the position of GNSS and IMU,
 # 800x600 pixels and 90 degrees for a camera, the Leaderboard's values for the LiDAR.
-# A setting that the sensor does not have is an error.
+# A setting that the sensor does not have is an error, and so is a sensor_tick above 0.05
+# seconds: the Leaderboard needs every sensor on every step of the simulation.
 
 sensors:
   - type: sensor.camera.rgb    # at most 10
