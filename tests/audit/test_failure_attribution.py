@@ -371,13 +371,14 @@ def test_an_evaluator_that_cannot_start_shows_only_the_reason(monkeypatch, capsy
 
     module = the_evaluator(monkeypatch)
     module.carla.Client = connect
-    others = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda error: others.append(str(error.exc_value)))
+    others = []             # (Python 3.7 has no such hook and writes "Exception ignored in" to stderr)
+    monkeypatch.setattr(sys, "unraisablehook", lambda error: others.append(str(error.exc_value)), raising=False)
     with open("/dev/null", "w") as nowhere, pytest.raises(SystemExit) as ended:
         monkeypatch.setattr(sys, "stdout", nowhere)
         module.main()
     expect((ended.value.code, others), (1, []), "exit status and further errors")
-    assert "RuntimeError: no simulator" in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert "RuntimeError: no simulator" in said and "Exception ignored" not in said, said
 
 
 def the_evaluator(monkeypatch, *options):
