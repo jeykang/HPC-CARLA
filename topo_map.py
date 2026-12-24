@@ -2,28 +2,24 @@
 """
 Topology map (3D surface) of driving score vs. weather and route.
 
-- Scans: <DATASET_ROOT>/<agent>/weather_*/map_*/routes_*_*/metadata.json
-- Extracts: agent, weather id, town, route variant (long/short/tiny), composed/driving score
+- Scans: <DATASET_ROOT>/<agent>/weather_*/map_*/routes_*_*/results.json
+- Extracts: agent, weather id, town, route variant (long/short/tiny), mean composed driving score
 - Outputs:
     1) CSV of all found scores
     2) One or more 3D surface PNGs (per agent x town)
 Usage:
-    python make_topology_map.py \
+    python topo_map.py \
         --dataset-root /path/to/dataset \
         --outdir /path/to/out \
         --agent interfuser --town town01
-
-Notes:
-- Works for InterFuser/TCP-style dirs (rgb/rgb_left/...) and LAV-style dirs (RGB_0/TEL_RGB/...) — both keep metadata.json in the *route* dir.  # see fig. 5 dataset tree
 """
 
 import argparse
 import json
-import math
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -34,86 +30,13 @@ import matplotlib.pyplot as plt
 
 ROUTE_RE = re.compile(r"routes_(town(\d+))_(long|short|tiny)", re.IGNORECASE)
 
-def _first_number(x: Any) -> Optional[float]:
+def job_score(results_path: Path) -> Optional[float]:
+    """The mean composed driving score of the routes a job recorded, as in completed_jobs.json."""
     try:
-        # accept ints/floats or numeric strings
-        if isinstance(x, (int, float)):
-            return float(x)
-        if isinstance(x, str):
-            # handle "95.0", "95", etc.
-            return float(x)
-    except Exception:
+        records = json.loads(results_path.read_text(encoding="utf-8"))["_checkpoint"]["records"]
+        return float(np.mean([r["scores"]["score_composed"] for r in records])) if records else None
+    except (OSError, ValueError, KeyError, TypeError):
         return None
-    return None
-
-def _dfs_find_numeric_by_keys(obj: Any, key_substrings: List[str]) -> Optional[float]:
-    """
-    Depth-first search through nested dict/list and return the first numeric value
-    whose key contains any of key_substrings (case-insensitive).
-    Search order matters; provide most-specific keys first.
-    """
-    def _iter_items(node):
-        if isinstance(node, dict):
-            for k, v in node.items():
-                yield k, v
-        elif isinstance(node, list):
-            for idx, v in enumerate(node):
-                yield str(idx), v
-
-    stack = [obj]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, dict):
-            for k, v in cur.items():
-                lk = k.lower()
-                for sub in key_substrings:
-                    if sub in lk:
-                        num = _first_number(v)
-                        if num is not None:
-                            return num
-                stack.append(v)
-        elif isinstance(cur, list):
-            for v in cur:
-                stack.append(v)
-    return None
-
-def extract_score(meta: Dict[str, Any]) -> Optional[float]:
-    """
-    Try common Leaderboard/agent metadata layouts.
-    Priority order:
-      - 'score_composed' / 'composed_score' (Leaderboard composed score)
-      - 'driving_score'
-      - generic 'score' (fallback)
-    """
-    for keys in [
-        ["score_composed"],
-        ["composed_score"],
-        ["driving_score"],
-        # Nested patterns often used: result.scores.score_composed, scores.score_composed, etc.
-        ["result", "scores", "score_composed"],
-        ["scores", "score_composed"],
-        ["scores", "composed_score"],
-    ]:
-        # direct key-chain attempt
-        node = meta
-        ok = True
-        for k in keys:
-            if isinstance(node, dict) and k in node:
-                node = node[k]
-            else:
-                ok = False
-                break
-        if ok:
-            num = _first_number(node)
-            if num is not None:
-                return num
-
-    # Fuzzy fallback via DFS
-    fuzzy = _dfs_find_numeric_by_keys(
-        meta,
-        key_substrings=["score_composed", "composed_score", "driving_score", "score"]
-    )
-    return fuzzy
 
 def parse_weather_id(s: str) -> Optional[int]:
     m = re.search(r"weather_(\d+)", s, re.IGNORECASE)
@@ -130,21 +53,21 @@ def parse_route_bits(route_dirname: str) -> Tuple[Optional[str], Optional[int], 
     m = ROUTE_RE.search(route_dirname)
     if not m:
         return None, None, None
-    full_town, town_id_str, variant = m.group(1), m.group(2), m.group(3)
+    town_id_str, variant = m.group(2), m.group(3)
     town_name = f"town{int(town_id_str):02d}"
     return town_name, int(town_id_str), variant
 
-def walk_metadata(dataset_root: Path) -> pd.DataFrame:
+def walk_results(dataset_root: Path) -> pd.DataFrame:
     """
-    Find all metadata.json files and extract rows: agent, weather_id, map_id, town, variant, route_dir, score
+    Find all results.json files and extract rows: agent, weather_id, map_id, town, variant, route_dir, score
     Expected path pattern:
-        <root>/<agent>/weather_<id>/map_<id>/<routes_*_*>/metadata.json
+        <root>/<agent>/weather_<id>/map_<id>/<routes_*_*>/results.json
     """
     rows = []
     for dirpath, dirnames, filenames in os.walk(dataset_root):
         if ".previous_attempts" in dirnames:
             dirnames.remove(".previous_attempts")
-        if "metadata.json" not in filenames:
+        if "results.json" not in filenames:
             continue
         route_dir = Path(dirpath)
         try:
@@ -160,13 +83,8 @@ def walk_metadata(dataset_root: Path) -> pd.DataFrame:
         map_id = parse_map_id(map_str)
         town_name, town_id, variant = parse_route_bits(route_str)
 
-        meta_path = route_dir / "metadata.json"
-        try:
-            with open(meta_path, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-        except Exception:
-            continue
-        score = extract_score(meta)
+        results_path = route_dir / "results.json"
+        score = job_score(results_path)
 
         rows.append(
             dict(
@@ -178,7 +96,7 @@ def walk_metadata(dataset_root: Path) -> pd.DataFrame:
                 variant=variant,
                 route=route_str,
                 score=score,
-                meta_path=str(meta_path),
+                results_path=str(results_path),
             )
         )
     df = pd.DataFrame(rows)
@@ -235,9 +153,9 @@ def main():
 
     args.outdir.mkdir(parents=True, exist_ok=True)
 
-    df = walk_metadata(args.dataset_root)
+    df = walk_results(args.dataset_root)
     if df.empty:
-        raise SystemExit("No metadata.json files with usable scores were found.")
+        raise SystemExit("No results.json files with usable scores were found.")
 
     # Optional filters
     if args.agent:

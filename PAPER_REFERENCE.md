@@ -1740,8 +1740,19 @@ conflate:
 ```bash
 python3 genfig.py --state-root collection_state \
                   --dataset-root dataset \
+                  --scores paper_artifacts/per_route_results.csv \
                   --outdir paper_figures
 ```
+
+`--scores` takes the harvest (§6). A second call draws only what is missing; `--force` draws everything
+again. A figure without data is not drawn: the log names what is missing, and the exit status is 1.
+
+The images in `paper_figures/` were drawn on 2025-10-24, from an earlier campaign. Until 2026-12-24 the script
+looked for fields and folders that the scheduler and the agent do not write, so Fig. 6 showed one job of an
+hour for any number of GPUs, and Fig. 9 and the 3-D map were empty. Those three images have been removed.
+Fig. 7 (`fig07_persistence_savings.png`) assumes one minute for every server start. The script now
+takes the starts and their durations from `metrics/servers/`. The figures cannot be drawn again from this
+repository: that takes the campaign's `collection_state/` and `dataset/`.
 
 ---
 
