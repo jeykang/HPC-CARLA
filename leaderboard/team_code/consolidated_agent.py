@@ -300,7 +300,7 @@ class ConsolidatedAgent(AutonomousAgent):
             sensors = self._inner_agent.sensors()
         else:
             # Build sensors from YAML's generic list
-            sensors = self._build_sensors_from_config(sensor_specs or [])
+            sensors = self._build_sensors_from_config(sensor_specs)
 
         if not isinstance(sensors, list):
             raise TypeError(f"Agent sensors() must return a list, got {type(sensors)!r}")
@@ -348,8 +348,8 @@ class ConsolidatedAgent(AutonomousAgent):
         give are the Leaderboard's to set (agent_wrapper.py), so that the agents get the
         LiDAR of its benchmark.
         """
-        if not isinstance(sensor_specs, list):
-            raise ValueError("'sensors' must be a list, not %r" % (sensor_specs,))
+        if not isinstance(sensor_specs, list) or not sensor_specs:
+            raise ValueError("'sensors' must be a non-empty list, not %r" % (sensor_specs,))
         return [build_sensor(spec) for spec in sensor_specs]
 
     def _setup_sensor_directories(self, sensors: List[Dict[str, Any]]) -> None:

@@ -202,11 +202,6 @@ def test_sensor_slower_than_the_simulation_is_refused(sensor_types, sensor, slow
     assert "sensor_tick" not in simulated(sensor_types, [{**sensor, **fast}]), "one measurement per step is the default"
 
 
-def test_sensors_have_to_be_a_list(sensor_types):
-    with pytest.raises(ValueError, match="must be a list, not 'default'"):
-        sensor_types[0]._build_sensors_from_config(None, "default")
-
-
 # An agent class can bring its own list. What was missing in it came out only when the
 # simulator was asked for the sensors, and counted as a crash of the simulator: the job
 # was driven again, on a new server, with the same end.

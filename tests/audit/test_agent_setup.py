@@ -133,6 +133,28 @@ def test_agent_whose_constructor_takes_no_configuration_is_set_up(agent_type):
     expect(agent._inner_agent.path, __file__, "configuration given to setup()")
 
 
+# ------------------------------------------------------------- the configuration
+
+
+# Any text counts as true. The validator reports it too (test_config_schema.py), but nobody has to run that.
+@pytest.mark.parametrize("text, complaint", [
+    ('collect_data: "false"', "collect_data is 'false'"),
+    ('pipeline: [{args: {nan_as_zero: "False"}}]', "nan_as_zero is the text 'False'"),
+])
+def test_quoted_boolean_is_refused(agent_type, tmp_path, text, complaint):
+    (tmp_path / "agent.yaml").write_text(text)
+    with pytest.raises(ValueError, match=complaint):
+        bare_agent(agent_type, _config=None)._ensure_config_loaded(str(tmp_path / "agent.yaml"))
+
+
+# Without any, the pipeline drove blind.
+@pytest.mark.parametrize("config", [{}, {"sensors": []}, {"sensors": "default"}])
+def test_pipeline_has_to_have_sensors(agent_type, config):
+    agent = bare_agent(agent_type, _config=config, _pipeline=object(), _sensor_list=None, _extensions_loaded=True)
+    with pytest.raises(ValueError, match="'sensors' must be a non-empty list"):
+        agent.sensors()
+
+
 # ---------------------------------------------------------------- the extensions
 
 
