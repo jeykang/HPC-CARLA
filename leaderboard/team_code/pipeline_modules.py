@@ -1311,7 +1311,7 @@ class TCPModelRunner:
 class TCPStateAssemble:
     """Build the (1, 9) state tensor for TCP: [speed/12, target_x, target_y, cmd_one_hot(6)].
 
-    Command is 0-based (TCP convention); negative commands map to index 3 (follow-lane).
+    The command counts from 1 (RoadOption); a negative one counts as lane-follow (4).
     """
 
     def __init__(
@@ -1931,8 +1931,8 @@ class BEVHeatmapNMS:
     (kernel_size × kernel_size) neighbourhood and exceeds min_score.
 
     Returns context[out_key] as a list of lists:
-      [[(x, y, w, h, cos, sin), ...],   # class 0 (vehicles)
-       [(x, y, w, h, cos, sin), ...]]   # class 1 (pedestrians)
+      [[(x, y, w, h, cos, sin), ...],   # class 0 (pedestrians)
+       [(x, y, w, h, cos, sin), ...]]   # class 1 (vehicles)
 
     Mirrors lav_agent.py det_inference() / extract_peak().
     """
@@ -2016,7 +2016,8 @@ class WaypointTrackingPID:
     aim_point: list of waypoint indices per command (length = num_cmds).
     speed_ratio: per-command speed scaling applied to desired_speed before delta
                  computation (length = num_cmds).
-    pixels_per_meter: scale factor — UniPlanner waypoints are in pixel space.
+    pixels_per_meter: scale factor. The waypoints are in metres, LAV's controller
+                 works with pixels.
     """
 
     def __init__(
@@ -2317,10 +2318,10 @@ class LAVRGBSegmentationRunner:
 
 
 class LAVBrakePredictionRunner:
-    """Run LAV's cross-attention brake predictor.
+    """Run LAV's brake predictor.
 
     CAVEAT: wraps team_code.lav.models.rgb.RGBBrakePredictionModel — architecture
-    is LAV-specific (dual ResNet18 + 8-head cross-attention).
+    is LAV-specific (one ResNet18 for both pictures, 8-head attention for each).
 
     Concatenates in_keys images horizontally for the wide-view input; applies
     crop_tel_bottom row crop to the telephoto image. No per-pixel normalization
@@ -2564,7 +2565,7 @@ class LAVCollisionCheck:
     """Check if any high-confidence other-vehicle trajectory intersects the ego plan.
 
     CAVEAT: input format (other_cast_locs, other_cast_cmds) is specific to
-    LAVUniPlannerRunner's output — trajectories are in pixel space, cmd scores
+    LAVUniPlannerRunner's output — trajectories are in metres, cmd scores
     are confidences in [0, 1].
 
     Mirrors lav_agent.py plan_collide() with configurable thresholds.

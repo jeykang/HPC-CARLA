@@ -396,19 +396,21 @@ use the `sensor_tick` in the YAML files.
 - State vector: `[speed/12, target_x, target_y, cmd_one_hot(6)]`, shape (1, 9)
 
 **Trajectory path (waypoint prediction):**
-- `join_traj`: Linear(1128→512) → ReLU → Linear(512→512) → ReLU → Linear(512→256)
-- `GRUCell(4, 256)` — autoregressive over `pred_len` steps, initial hidden = join_traj output
-- Output: `pred_wp` — waypoint deltas, shape (pred_len, 2), metres
+- `join_traj`: Linear(1128→512) → ReLU → Linear(512→512) → ReLU → Linear(512→256) → ReLU
+- `GRUCell(4, 256)` — autoregressive over `pred_len` steps, initial hidden = join_traj output; its input is
+  the last waypoint and the target point
+- Output: `pred_wp` — waypoint positions (the network adds up its steps), shape (`pred_len`=4, 2), metres
 
 **Control path (Beta-distribution):**
-- `join_ctrl`: Linear(640→512) → ReLU → Linear(512→512) → ReLU → Linear(512→256)
+- `join_ctrl`: Linear(640→512) → ReLU → Linear(512→512) → ReLU → Linear(512→256) → ReLU
 - `policy_head`: Linear(256→256) → ReLU → Linear(256→256) → Dropout → ReLU
-- `GRUCell(260, 256)` — autoregressive
+- `GRUCell(260, 256)` — autoregressive, for the actions of the next `pred_len` steps, which the agent does
+  not use for driving
 - `dist_mu`: Linear(256→2) → **Softplus** → `mu_branches` (α parameters, range (0,∞))
 - `dist_sigma`: Linear(256→2) → **Softplus** → `sigma_branches` (β parameters, range (0,∞))
 
 **Auxiliary heads:**
-- `pred_speed`: Linear(1000→256) → ReLU → Dropout → ReLU → Linear(256→1)
+- `pred_speed`: Linear(1000→256) → ReLU → Linear(256→256) → Dropout → ReLU → Linear(256→1)
 - Attention-weighted sum over `cnn_feature` spatial positions (8×29 → 1)
 
 #### Dual-path control
@@ -438,17 +440,21 @@ Outputs: `steer = clip(action[1], −1, 1)`, and `acc = action[0]` as throttle (
 Reimplementation of `TCP.control_pid()` including the three-angle outlier-rejection:
 
 ```
-angle       = arctan2(wps[aim_idx][1], wps[aim_idx][0])
-angle_last  = arctan2(wps[aim_idx−1][1], wps[aim_idx−1][0])
-angle_target = arctan2(target[1], target[0])      # GPS-derived angle
+dir(p)       = degrees(π/2 − arctan2(p[1], p[0])) / 90       # 0 ahead, 1 = 90° to the right
+aim          = wps[i], for the i whose midpoint (wps[i] + wps[i+1]) / 2 lies nearest to aim_dist (4 m)
+angle        = dir(aim)
+angle_last   = dir(wps[−1] − wps[−2])             # direction of the last piece of the path
+angle_target = dir(target)                        # GPS-derived direction
 
 use_target = (|angle_target| < |angle|) OR
-             (|angle_target − angle_last| > angle_thresh AND target_dist < dist_thresh)
+             (|angle_target − angle_last| > angle_thresh AND target[1] < dist_thresh)
 final_angle = angle_target if use_target else angle
 ```
 
-Y-axis is flipped (`wps[:,1] *= −1` and `target[1] *= −1`) to match CARLA forward-negative
-convention. Speed delta: `clip(desired_speed − speed, 0, clip_delta)`.
+Before that, `wps[:,1]` and `target[1]` change their sign, because forward is negative in TCP's frame. So
+`target[1]` is how far ahead the target lies, not its distance. The desired speed is twice the mean distance
+between waypoints. The car brakes when it is below `brake_speed` (0.4 m/s) or when the car is faster than
+`brake_ratio` (1.1) times it. Speed delta: `clip(desired_speed − speed, 0, clip_delta)`.
 
 PID parameters: `turn_KP=0.75, turn_KI=0.75, turn_KD=0.3, turn_n=40`,
 `speed_KP=5.0, speed_KI=0.5, speed_KD=1.0, speed_n=40`.
@@ -520,7 +526,7 @@ The first tick of a route ends here with a zero control, after `LidarWithPreviou
 points. Route planners, networks and controllers start on the second tick.
 
 **Perception — RGB:**
-2. `MultiCameraToTorchBatch` — stacks RGB_0, RGB_1, RGB_2 → (3, 288, 256) float tensor batch
+2. `MultiCameraToTorchBatch` — stacks RGB_0, RGB_1, RGB_2 → (3, 3, 288, 256) float tensor batch
 3. `LAVRGBSegmentationRunner` — ERFNet, outputs seg maps for channels [4, 6, 7, 10]
 
 **Perception — LiDAR:**
@@ -549,14 +555,17 @@ After `PointPillarNet.decorate()` adds 5 features (3 cluster-offset + xp + yp): 
    `num_features=[64, 64]`.
 
 8. `BEVHeatmapNMS` — maxpool NMS (kernel=7) on center heatmap. Min score=0.1, max_det=15.
+   Class 0 is pedestrians, class 1 vehicles; only the vehicles go on to the planner.
    Ego filter: radius 2 px around pixel (160, 280).
-   Size filter: `(i==1 and w < 0.4) or h < 0.8` (in metres, ppm=4).
+   Size filter: `(i==1 and w < 0.4) or h < 0.8`, in pixels: 0.1 m and 0.2 m at 4 px per metre. `w` and `h`
+   are half the sides of the box on the ground.
    Output: `[(x, y, w, h, cos, sin), ...]` per class in BEV pixel coordinates.
 
 **Brake prediction:**
 9. `HorizontalCameraConcat` — concatenates RGB_0,RGB_1,RGB_2 horizontally
-10. `LAVBrakePredictionRunner` — dual ResNet18 + cross-attention on wide + telephoto crops.
-    TEL_RGB bottom-cropped by 96 px.
+10. `LAVBrakePredictionRunner` — one ResNet-18 for the wide and the telephoto picture; for each of them an
+    attention layer with a learned query (8 heads) makes 512 values, and a linear layer turns both into the
+    probability to brake. TEL_RGB bottom-cropped by 96 px.
 
 **Planning:**
 11. `LAVUniPlannerRunner` — GRU-based multi-command trajectory planner.
@@ -581,10 +590,10 @@ After `PointPillarNet.decorate()` adds 5 features (3 cluster-offset + xp + yp): 
     Aim points by command: `[4, 4, 4, 3, 6, 6]` (waypoint index into 20-step plan).
     Speed ratios: `[0.8, 0.8, 0.8, 0.6, 0.8, 0.8]`.
     `turn_KP=0.8, turn_KI=0.5, turn_KD=0.2`. `speed_KP=5.0, speed_KI=0.5, speed_KD=1.0`.
-    `brake_speed=0.2 m/s`, `max_throttle=0.8`.
+    Brakes when the waypoints are less than 0.2 m apart on average (`brake_speed`); `max_throttle=0.8`.
 
-14. `EmergencyBrakeOverride` — applies: brake if collision flag or brake_pred > 0.1,
-    caps speed to 35 km/h, anti-stuck after `stop_limit=600` frames (the first tick included).
+14. `EmergencyBrakeOverride` — applies: brake if collision flag or brake_pred > 0.1, no throttle above
+    35 km/h, and throttle 0.4 for 20 ticks after `stop_limit=600` ticks of standing (the first tick included).
 
 #### PointPillarNet architecture detail
 
@@ -599,21 +608,21 @@ PointPillarNet:
   pillar_generation(): unique pillar coords + inverse indices
   scatter_points(): scatter features to 320×320 canvas
 
-ConvBackbone:
-  conv1: Conv2d(64,64,3,stride=2) + 4× Conv2d(64,64,3,stride=1) + BN+ReLU
-  conv2: Conv2d(64,128,3,stride=2) + 6× Conv2d(128,128,3,stride=1) + BN+ReLU
-  conv3: Conv2d(128,128,3,stride=2) + 6× Conv2d(128,128,3,stride=1) + BN+ReLU
+ConvBackbone (ReLU → BN after every convolution):
+  conv1: Conv2d(64,64,3,stride=2) + 3× Conv2d(64,64,3,stride=1)
+  conv2: Conv2d(64,128,3,stride=2) + 5× Conv2d(128,128,3,stride=1)
+  conv3: Conv2d(128,128,3,stride=2) + 5× Conv2d(128,128,3,stride=1)
   upconv1: ConvTranspose2d(64,128,1,stride=1)
-  upconv2: ConvTranspose2d(128,128,4,stride=2)
+  upconv2: ConvTranspose2d(128,128,4,stride=2,padding=1)
   upconv3: ConvTranspose2d(128,128,4,stride=4,padding=1,out_padding=2)
   output: cat[u1, u2, u3] → 384 channels
 ```
 
 Detection heads (applied to 384-channel BEV feature map):
 ```
-Head(384→2→output_size): Conv2d(384,64,3) → BN → ReLU → ConvTranspose2d(64,2,3,stride=2)
-center_head: 2-channel heatmap (vehicle, pedestrian)
-box_head:    2-channel size map (width, height)
+Head(384 → channels): Conv2d(384,64,3) → ReLU → BN → ConvTranspose2d(64,channels,3,stride=2)
+center_head: 2-channel heatmap (pedestrian, vehicle)
+box_head:    2-channel size map (half the sides of the box on the ground, in pixels)
 ori_head:    2-channel orientation (cos, sin)
 seg_head:    3-channel segmentation + sigmoid
 ```
@@ -680,7 +689,7 @@ control of every second one, repeated on the tick after (`HoldControl`, as in th
 ```
 measurements = [cmd_one_hot(6), speed]  → float32 (1, 7)
 target_point  = [x, y]                  → float32 (1, 2)
-lidar_hist    = histogram               → float32 (1, C, 224, 224)
+lidar_hist    = histogram               → float32 (1, 3, 224, 224): points up to −2 m, points above, both
 ```
 
 `measurements` construction: `cmd_one_hot[command − 1] = 1` (1-based command → 0-based index),
@@ -690,25 +699,27 @@ then `append(speed_m_s)`.
 
 **InterFuser (transformer-based multi-modal fusion):**
 
-Backbone encoders (one per modality stream):
-- Front RGB: `HybridEmbed` (ResNet → patch embed), output tokens (56×56 → flattened)
-- Left/right RGB: separate `HybridEmbed` encoders
-- Center RGB: separate `HybridEmbed`
-- LiDAR: `HybridEmbed`
+Backbone encoders, as `interfuser_baseline` sets them up (`HybridEmbed`: ResNet, then a 1×1 convolution to
+`embed_dim`=256; one token per position plus their mean as a global token):
+- All four pictures: the same ResNet-50d, 7×7 tokens for the front view and 4×4 for the others
+- LiDAR histogram: a ResNet-18d of its own, 7×7 tokens
 
-Position encodings: sinusoidal, per-modality view embeddings.
+Position encodings: sinusoidal, plus a learned embedding for each of the five views.
 
-Transformer encoder: multi-layer cross-attention over concatenated multi-modal token sequence.
+Transformer encoder: 6 layers of self-attention over the tokens of all views together. Decoder: 6 layers, with
+cross-attention from the queries to these tokens.
 
-Decoder query embeddings (`query_embed`): `(num_queries, B, embed_dim)`.
-Outputs `hs` of shape `(B, N_tokens, embed_dim)`:
+Decoder query embeddings (`query_embed`): `(num_queries, B, embed_dim)`, 411 queries.
+Outputs `hs` of shape `(B, 411, embed_dim)`:
 - `hs[:, :400]` → `traffic_feature` (20×20 BEV agent grid)
 - `hs[:, 400]` → shared feature for junction/traffic_light/stop_sign heads
 - `hs[:, 401:411]` → waypoint prediction features (10 tokens)
 
 Output heads:
-- `traffic_pred_head`: BEV occupancy (400 × 7) — `[present, x, y, cos_h, sin_h, speed, extent]`
-- `waypoints_generator`: GRU or linear decoder → 10 future waypoints × 2
+- `traffic_pred_head`: a 20×20 grid of 1 m cells (400 × 7), from 2 m behind the car to 18 m ahead, each cell
+  with `[probability, x offset, y offset, heading, half length, half width, speed]`, scaled to 0–1
+  (`reweight_array` in `render.py` undoes that)
+- `waypoints_generator`: GRU that starts from the target point → 10 future waypoints × 2
 - `junction_pred_head`: Linear(embed_dim, 2) — class 0=not-junction, class 1=junction
 - `traffic_light_pred_head`: Linear(embed_dim, 2) — class 0=red/yellow, class 1=green
 - `stop_sign_head`: Linear(embed_dim, 2) — class 0=no-sign, class 1=stop-sign
@@ -742,16 +753,20 @@ Direct import of the reference `InterfuserController` class (unchanged). Key log
 |-----------|--------|---------------|
 | `d_0 < max(3, speed)` | `brake=True, desired_speed=0` | `stop_steps > 1200` → 12 forced frames |
 | `junction > 0 and traffic_light > 0.3` | `brake=True` | `red_light_steps > 1000` → 80 unblocked frames |
-| `stop_sign < 0.6` | `in_stop_sign_effect=True` (3 cycles of 2m each) | `stop_steps > 1200` |
+| `stop_sign < 0.6` | Full brake until the car stands, then up to 3 more stops, 2 m apart | Not needed: a stop ends at `speed < 0.06` |
 
+`d_0` is the free distance ahead less 2 m. `red_light_steps` counts ticks in a row with `traffic_light > 0.7`.
 Collision detection threshold: `detect_threshold=0.04`, `collision_buffer=[2.5, 1.2] m`.
 Max speed: `5.0 m/s`. `stop_limit=1200 frames`.
 
-**Known behaviour:** On CARLA routes with dense stop signs (virtually all town intersections),
-the 3-cycle brake sequence and slow `block_stop_sign_distance` clearance (decreases by
-`0.05 × speed`, so effectively zero during braking) causes repeated `stop_steps > 1200`
-anti-deadlock triggers (12 frames of forced movement every ~1200 stopped frames).
-This is model-inherent — the reference `InterfuserAgent` exhibits identical behaviour.
+**Known behaviour:** The car stands for a long time, moves briefly and stands again. After more than 1,200 ticks
+(60 s) of standing, the controller drives for 12 ticks whatever is ahead. Two things can hold the car that
+long: a free path that is too short (an object on it now or expected within 2 s, or a plan of less than 5 m),
+or a red light, which is ignored for 80 ticks after 1,000. These are rules of the original's controller, which
+the pipeline runs unchanged.
+
+> Until 2026-12-24 this section blamed the stop signs. With a stop sign reported on every tick, the controller
+> alone, driving a simple car model, stops every 2 m but never for more than a few ticks.
 
 ---
 
@@ -1475,12 +1490,13 @@ of type float at pos 3`.
 
 #### Bug 5: BEVHeatmapNMS height filter operator precedence
 
-**Symptom:** False-positive vehicle detections passed to UniPlanner (silent wrong output).
+**Symptom:** Detections of pedestrians that the reference drops. They did not change the driving: only class 1,
+the vehicles, goes to UniPlanner, and for that class both filters are the same.
 
 **Root cause:** Reference filter is `if i==1 and w < 0.1*ppm or h < 0.2*ppm:` which Python
-parses as `(i==1 and w<0.1*ppm) or (h<0.2*ppm)` — filtering ANY class with h < 0.8 m.
-The pipeline wrapped the `or` inside the `i==1` condition, restricting height filtering to
-pedestrians only.
+parses as `(i==1 and w<0.1*ppm) or (h<0.2*ppm)` — filtering ANY class with h < 0.8 pixels (0.2 m).
+The pipeline wrapped the `or` inside the `i==1` condition, restricting the filter to vehicles.
+*(This entry took class 1 for the pedestrians until 2026-12-24. In LAV's data, class 0 is.)*
 
 **Fix:** `(i == 1 and w < 0.1 × ppm) or h < 0.2 × ppm`.
 
@@ -1502,8 +1518,8 @@ a `(2,)` array and `if init_y > threshold` raised.
 
 #### No code bugs found
 
-The observed "stuck for thousands of frames then moves briefly" behaviour is model-inherent —
-identical to running the original `InterfuserAgent`. See §5.3 for the full controller analysis.
+The observed "stuck for thousands of frames then moves briefly" behaviour comes from the rules of the
+original's controller, which the pipeline runs unchanged. See *Known behaviour* in §5.3.
 
 *(This section called the reimplementation faithful to the reference. A comparison on synthetic drives found
 three differences, corrected on 2026-12-24: a new control on every tick instead of every second one, bilinear

@@ -295,6 +295,8 @@ def test_clamp_says_which_pedal_wins():
     expect(clamped(0.6, 0.2), (0.6, 0.0), "by default the larger throttle releases the brake")
     expect(clamped(0.6, 0.2, zero_brake_when_throttle_larger=False), (0.6, 0.2), "both kept")
     expect(clamped(0.2, 0.6), (0.0, 0.6), "a strong brake releases the throttle")
+    expect(clamped(0.9, 0.6), (0.9, 0.0), "but not a larger one")
+    expect(clamped(0.9, 0.6, zero_brake_when_throttle_larger=False), (0.0, 0.6), "unless that is switched off")
     with pytest.raises(ValueError, match="unknown argument 'brake_wins_over_throttle'.*zero_brake_when_throttle_larger"):
         instantiate(ClampControl, {"brake_wins_over_throttle": True})
 

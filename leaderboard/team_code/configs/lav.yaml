@@ -14,7 +14,7 @@
 # LAV-specific wrappers (see CAVEAT notes in pipeline_modules.py):
 #   LAVRoutePlanner          — LAV's own Waypointer (command) and RoutePlanner (target)
 #   LAVRGBSegmentationRunner — ERFNet seg, channels [4,6,7,10]
-#   LAVBrakePredictionRunner — dual-stream ResNet18 + cross-attention
+#   LAVBrakePredictionRunner — ResNet18 + attention on two views
 #   LAVLiDARModelRunner      — PointPillarNet + CNN detection heads
 #   LAVUniPlannerRunner      — GRU-based command-conditioned trajectory planner
 #   LAVCollisionCheck        — plan_collide() logic against forecast trajectories
@@ -337,7 +337,7 @@ pipeline:
 
   # ── RGB brake prediction ───────────────────────────────────────────────────
   # Concatenate wide cameras horizontally for the brake model's first input.
-  # CAVEAT: LAVBrakePredictionRunner is LAV-specific (dual ResNet18 + attention).
+  # CAVEAT: LAVBrakePredictionRunner is LAV-specific (ResNet18 + attention).
 
   - module: team_code.pipeline_modules
     class: HorizontalCameraConcat

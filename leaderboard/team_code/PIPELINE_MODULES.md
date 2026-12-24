@@ -218,13 +218,13 @@ retained frames into a single array.
 
 ### `BEVHeatmapNMS`
 Non-maximum suppression on Bird's-Eye-View heatmaps from `LAVLiDARModelRunner`. Returns detections
-as a list-of-lists `[[vehicles...], [pedestrians...]]` where each detection is `(x, y, w, h, cos, sin)`
-in BEV pixel coordinates.
+as a list-of-lists `[[pedestrians...], [vehicles...]]` where each detection is `(x, y, w, h, cos, sin)`
+in BEV pixel coordinates; `w` and `h` are half the sides of the box on the ground.
 
 Filters applied (replicating `lav_agent.det_inference` exactly):
 - Ego-proximity filter: removes peaks within `ego_filter_radius` pixels of `(ego_pixel_x, ego_pixel_y)`
-- Size filter: `(i==1 and w < 0.1*ppm) or h < 0.2*ppm` — removes tiny-footprint pedestrians AND
-  any detection with unrealistically small height regardless of class.
+- Size filter: `(i==1 and w < 0.1*ppm) or h < 0.2*ppm` — removes vehicles whose `w` is below 0.1 m and
+  detections of either class whose `h` is below 0.2 m.
 
 - **Args**: `heatmaps_key`, `sizemaps_key`, `orimaps_key`, `out_key='lav_detections'`,
   `kernel_size=7`, `min_score=0.1`, `max_det=15`, `pixels_per_meter=4.0`,
@@ -263,8 +263,9 @@ Clamp and sanitise a control dict in-place.
 
 - **Args**: `control_key='control'`, `steer_clip=1.0`, `throttle_clip=1.0`, `brake_clip=1.0`,
   `zero_throttle_when_braking_over=0.5`, `zero_brake_when_throttle_larger=True`
-- With a brake above `zero_throttle_when_braking_over` the throttle becomes 0. Otherwise, unless
-  `zero_brake_when_throttle_larger` is false, a throttle larger than the brake sets the brake to 0.
+- First, unless `zero_brake_when_throttle_larger` is false, a throttle larger than the brake sets the
+  brake to 0, however strong it is. Then a brake above `zero_throttle_when_braking_over` sets the
+  throttle to 0.
   (The second option was called `brake_wins_over_throttle` until 2026-12-24, which is the opposite of
   what it does. The old name is refused.)
 
@@ -371,8 +372,8 @@ Run LAV's ERFNet semantic segmentation model on a batch of camera images. Lazy-l
 - **Writes**: `context[out_key]` — `np.ndarray (N_cams, C_seg, H, W)` float32
 
 ### `LAVBrakePredictionRunner`
-Run LAV's cross-attention brake prediction model (dual ResNet18 + attention) on concatenated wide
-and telephoto RGB. Lazy-loads on first call.
+Run LAV's brake prediction model on the wide and the telephoto RGB picture: one ResNet-18 for both, and an
+attention layer with a learned query for each. Lazy-loads on first call.
 
 - **Args**: `checkpoint_path`, `wide_key='rgb_wide_raw'`, `tel_key='rgb_tel_raw'`,
   `out_key='brake_pred'`, `crop_tel_bottom=96`, `device='cuda'`
@@ -446,7 +447,8 @@ Unpack the 6-element tuple output of the `interfuser_baseline` forward pass into
 
 ### `TrafficMetaTracker`
 Apply InterFuser's agent Tracker to spatially-stabilise object detections, then apply exponential
-moving average smoothing. Updates every `update_every_n` steps (skips updates during warmup).
+moving average smoothing. Updates on every step during the first `warmup_always_update` steps, then on
+every `update_every_n`-th; in between it gives out the last result.
 
 - **Args**: `traffic_meta_key='traffic_meta_raw'`, `gps_key='pos'`, `compass_key='compass'`,
   `out_key='traffic_meta'`, `momentum=0.0`, `update_every_n=2`, `warmup_always_update=4`
@@ -459,7 +461,7 @@ for use in the modular pipeline.
   `traffic_meta_key`, `out_key='control'`, `turn_KP=1.25`, `turn_KI=0.75`, `turn_KD=0.3`,
   `turn_n=40`, `speed_KP=5.0`, `speed_KI=0.5`, `speed_KD=1.0`, `speed_n=40`,
   `max_throttle=0.75`, `brake_speed=0.1`, `brake_ratio=1.1`, `clip_delta=0.35`,
-  `max_speed=5.0`, `detect_threshold=0.04`
+  `max_speed=5.0`, `collision_buffer=(2.5, 1.2)`, `detect_threshold=0.04`
 
 ---
 
