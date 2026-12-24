@@ -61,6 +61,13 @@ def gone(pid):
         return True
 
 
+def heed_signals():
+    """Bash cannot trap a signal that was ignored when it started. `nohup pytest` and a script that runs
+    pytest in the background would hand such signals on."""
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 class Coordinator:
     def __init__(self, root, worker):
         self.root, self.state, self.process = root, root / "state", None
@@ -98,6 +105,7 @@ class Coordinator:
             return subprocess.Popen(
                 ["bash", str(self.root / "continuous_collection_persistent.sh")],
                 env=env, cwd=self.root, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                preexec_fn=heed_signals,
             )
 
     def started(self):
