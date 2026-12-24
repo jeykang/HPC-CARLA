@@ -96,7 +96,7 @@ cannot yet contrast camera-only vs LiDAR illumination sensitivity from the LAV s
 **Scope of a full collection cycle:**
 - 5 productive agents × 22 route files × 21 weather presets ≈ 2,300 jobs (LAV would add a 6th)
 - 8 CARLA towns (Town01–Town07, Town10HD)
-- Route types: **long** (16–75 real waypoints, ~0.8–2.5 km) vs **short**/**tiny** (stored as **2
+- Route types: **long** (11–75 real waypoints, 0.5–2.8 km) vs **short**/**tiny** (stored as **2
   waypoints — endpoints only**; the driven path is interpolated at runtime — see §3, §7)
 - 21 CARLA weather presets, ClearNoon (0) → HardRainNight (20)
 
@@ -246,7 +246,7 @@ in-place write could hand them a truncated file.
 
 | Type | Towns covered | Stored waypoints/route | Driven path |
 |------|--------------|------------------------|-------------|
-| Long | Town01–06 | **16–75** (real geometry) | ~0.8–2.5 km |
+| Long | Town01–06 | **11–75** (real geometry) | 0.5–2.8 km |
 | Short | Town01–07, Town10 | **2 (endpoints only)** | interpolated at runtime |
 | Tiny | Town01–07, Town10 | **2 (endpoints only)** | interpolated at runtime |
 
@@ -1237,7 +1237,7 @@ current sweep) store each route as **2 waypoints — endpoints only**; the drive
 interpolated at runtime by `GlobalRoutePlanner`. So `route_difficulty`/`scenario_difficulty`, which
 parse those XMLs, measure only endpoint displacement — near-noise. Two of the scalar's three inputs
 are thus uninformative for the routes being collected. (Only `_long` routes carry real geometry,
-16–75 waypoints.)
+11–75 waypoints.)
 
 **Map is a dominant, missed factor.** Fail rates split hard by town — Town02 (dense grid) 72–100%
 vs Town05 (open) 10–19% — yet the model scores all towns ~identically. The fix is a map-intrinsic
