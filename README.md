@@ -570,6 +570,18 @@ these two towns have their own scenarios (see *Headlights* and *Town07 and Town1
   both faults, so the L40S scores of LAV above very probably come from them. The run folder of the
   illumination routes fits: on Town05 route 0 the car drives straight on where the route turns left,
   in both weathers on record. Those runs would have to be repeated.
+- **LAV's LiDAR points, position filter and first tick (2026-12-24).** A tick holds half a turn of the
+  LiDAR, so LAV adds the points of the tick before and labels both halves with the current camera
+  images. The pipeline labelled each half with the images of its own tick, so half of the points got
+  their labels from images one tick old. The position filter, which lines up older points, got the
+  steering one tick late. The networks were asked on the first tick and the car set off, where the
+  original only reads its sensors. On synthetic drives, LAV now gets the original agent's network inputs
+  and gives its controls on every tick. The new step `LidarWithPreviousTick` replaces the argument
+  `concat_with_prev` of `TemporalLidarAccumulator`. A copy of `lav.yaml` that still names the argument
+  stops at the start with a message that says so; take over the new steps then, because without them LAV
+  gets only half of its points. LAV's LiDAR network should also run faster: PyTorch 1.10.1, which the
+  containers use, lacks an operation, and its replacement looped over thousands of cells per frame. The
+  new one gave the same result in 0.31 s instead of 5.5 s on a CPU; on a GPU it has not been timed.
 - **TCP's steering gain (2026-12-23).** The controller that follows TCP's planned path had
   InterFuser's gain (`turn_KP` 1.25) instead of TCP's own (0.75), which steers a third harder in a
   steady curve. The TCP scores above were driven with it.

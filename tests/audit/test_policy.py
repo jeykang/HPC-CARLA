@@ -70,15 +70,15 @@ def test_previous_steering_reaches_policy(policy):
         def run(self, context):
             context.update(speed=1.0, compass=0.0, gps_raw=np.zeros(2))
             consumer.run(context)
-            received.append(
-                context[consumer.out_key] if policy == "tcp" else consumer._ekf.step.call_args[0][1]
-            )
+            received.append(context[consumer.out_key] if policy == "tcp" else None)
             context["control"] = {"steer": 0.8, "throttle": 0.0, "brake": 0.0}
             return context
 
     agent = wrapped_agent(Tick())
     for tick in range(21):
         agent.run_step({}, float(tick))
+    if policy == "lav":
+        received = [update[0][1] for update in consumer._ekf.step.call_args_list]
     expect(received[-1], 1 if policy == "tcp" else 0.8, f"{policy} after sustained steer 0.8")
 
 

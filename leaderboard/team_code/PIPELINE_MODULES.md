@@ -148,15 +148,26 @@ Default bounds match LAV's `preprocess()` ego-body footprint.
 - **Writes**: `context[out_key]` — filtered point cloud `np.ndarray (N', num_cols)`
 
 ### `EKFEgoLocalizer`
-Kinematic bicycle model EKF fusing GPS, compass, and vehicle speed. Outputs the previous-step
-corrected pose (used for LiDAR ego-motion compensation) and updates internal state for the next
-tick.
+Kinematic bicycle model EKF fusing GPS, compass, and vehicle speed. Outputs the pose before the
+current tick's measurements (used for LiDAR ego-motion compensation), as in the reference agent. That
+agent updates its filter at the end of a tick, with the steering the tick has decided on. The step only
+learns that steering on the next tick, from `last_control`, and makes up for the update then. The first
+tick only sets the filter to the GPS position.
 
 - **Args**: `gps_key='gps_raw'`, `compass_key='compass'`, `speed_key='speed'`,
-  `last_control_key='control'`, `out_pos_key='ekf_pos'`, `out_compass_key='ekf_compass'`,
+  `last_control_key='last_control'`, `out_pos_key='ekf_pos'`, `out_compass_key='ekf_compass'`,
   `lf=1.477531`, `lr=1.3936`, `gnss_noise=5e-6`, `compass_noise=1e-7`,
   `max_steer_angle=70.0`, `freq=20.0`
 - **Writes**: `context[out_pos_key]` `(x, y)`, `context[out_compass_key]` float radians
+
+### `LidarWithPreviousTick`
+Append the previous tick's LiDAR points to the current ones. At 10 turns and 20 ticks a second, one tick
+holds half a turn. Put this step before the ones that filter and paint the points: LAV projects its
+current camera images on both halves.
+
+- **Args**: `lidar_key='lidar_raw'`, `out_key='lidar_two_ticks'`
+- **Writes**: `context[out_key]` — `np.ndarray (N + N_previous, num_cols)`; only the current points on
+  the first tick it runs
 
 ### `PointPaintingModule`
 Project LiDAR points onto semantic segmentation maps from multiple cameras and append the painted
@@ -173,7 +184,7 @@ temporal encoding of length `num_frame_stack + 1` to each frame's features, then
 retained frames into a single array.
 
 - **Args**: `lidar_key='lidar_fused'`, `pos_key='ekf_pos'`, `compass_key='ekf_compass'`,
-  `out_key='lidar_stacked'`, `num_frame_stack=2`, `gap=5`, `concat_with_prev=True`
+  `out_key='lidar_stacked'`, `num_frame_stack=2`, `gap=5`
 - **Writes**: `context[out_key]` — `np.ndarray (N_all, feat_dim)` float32
 
 ### `BEVHeatmapNMS`
@@ -377,7 +388,8 @@ within a distance threshold. Outputs a boolean collision flag used by `Emergency
 
 ### `EmergencyBrakeOverride`
 Apply safety overrides on top of a base control output: brake on collision flag, cap max speed,
-recover from prolonged stops.
+recover from prolonged stops. Ticks that the pipeline answered before this step first ran
+(`WarmupAndFrameSkip`) count as standing.
 
 - **Args**: `control_key='control_base'`, `brake_pred_key='brake_pred'`,
   `collision_key='lav_collision'`, `speed_key='speed'`, `out_key='control'`,

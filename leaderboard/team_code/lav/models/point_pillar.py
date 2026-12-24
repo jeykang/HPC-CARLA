@@ -20,17 +20,34 @@ def _scatter_mean(src, index, dim_size=None):
 
 
 def _scatter_max(src, index, dim_size=None):
-    """scatter_max replacement; prefers scatter_reduce_ (PyTorch ≥1.12), falls back to segmented loop."""
+    """scatter_max replacement: per column, the largest value among the rows with the same index.
+
+    From PyTorch 1.12 on that is scatter_reduce_. The containers pin 1.10.1, which
+    lacks it. There the rows are sorted by index, and neighbours with the same
+    index are merged in pairs until each index has one row left: a dozen rounds
+    for a LiDAR frame, where a loop over the pillars took thousands.
+    """
     if dim_size is None:
         dim_size = int(index.max().item()) + 1
     out = src.new_full((dim_size, src.shape[1]), float('-inf'))
     try:
-        out.scatter_reduce_(0, index.unsqueeze(1).expand_as(src), src, reduce='amax', include_self=True)
+        return out.scatter_reduce_(0, index.unsqueeze(1).expand_as(src), src, reduce='amax', include_self=True)
     except (TypeError, AttributeError):
-        for i in range(dim_size):
-            mask = index == i
-            if mask.any():
-                out[i] = src[mask].max(0).values
+        pass
+
+    index, order = torch.sort(index)
+    src = src[order]
+    counts = torch.unique_consecutive(index, return_counts=True)[1]
+    while counts.max() > 1:
+        first_row = torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+        place = torch.arange(len(index), device=index.device) - first_row
+        kept = torch.nonzero(place % 2 == 0).squeeze(1)
+        partner = torch.clamp(kept + 1, max=len(index) - 1)
+        partner = torch.where(index[partner] == index[kept], partner, kept)
+        src = torch.max(src[kept], src[partner])
+        index = index[kept]
+        counts = torch.div(counts + 1, 2, rounding_mode='floor')
+    out[index] = src
     return out
 
 

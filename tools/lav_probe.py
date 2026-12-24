@@ -100,7 +100,7 @@ names = [type(m).__name__ for m in eng._modules]
 def _idx(n):
     return names.index(n)
 ID_RGB = (256, 288)   # (width, height) for RGB_0/1/2  -> array (H, W, 3)
-chain = ["LidarVehicleBodyFilter", "MultiCameraToTorchBatch", "LAVRGBSegmentationRunner",
+chain = ["LidarWithPreviousTick", "LidarVehicleBodyFilter", "MultiCameraToTorchBatch", "LAVRGBSegmentationRunner",
          "PointPaintingModule", "TemporalLidarAccumulator", "LAVLiDARModelRunner",
          "BEVHeatmapNMS"]
 N2 = 30000

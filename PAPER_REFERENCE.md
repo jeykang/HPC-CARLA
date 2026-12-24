@@ -326,19 +326,22 @@ If a module has a `setup(agent, config)` method it is called once on first tick.
 
 ### pipeline_modules.py
 
-Single file (~2,500 lines) containing all 40+ pipeline stage classes organised into:
+Single file (~2,600 lines) with the 47 pipeline stage classes of TCP, InterFuser, LAV and CILRS:
 - Sensor extraction (5 classes)
 - Routing/planning (2 classes)
 - Image processing (3 classes)
 - LiDAR processing — InterFuser-style (1 class)
-- EKF localisation + LAV LiDAR pipeline (4 classes)
+- EKF localisation + LAV LiDAR pipeline (5 classes)
 - BEV detection (1 class)
 - Control modules (5 classes)
 - TCP-specific (6 classes)
-- LAV-specific (6 classes)
+- LAV-specific (7 classes)
 - InterFuser-specific (3 classes)
-- Torch utilities (3 classes)
+- Torch utilities (2 classes)
+- Scheduling (2 classes)
 - Glue / state (5 classes)
+
+Appendix C lists them. The steps that only NEAT, Roach or CILRS use are in the `modules.py` of each.
 
 ---
 
@@ -491,19 +494,28 @@ The YAML gives no LiDAR settings, so the Leaderboard's own apply (`agent_wrapper
    `lf=1.477531 m`, `lr=1.3936 m` (front/rear axle to CoG),
    `gnss_noise=5×10⁻⁶`, `compass_noise=1×10⁻⁷`, `max_steer=70°`, `freq=20 Hz`.
 
+The first tick of a route ends here with a zero control, after `LidarWithPreviousTick` has kept its
+points. Route planners, networks and controllers start on the second tick.
+
 **Perception — RGB:**
 2. `MultiCameraToTorchBatch` — stacks RGB_0, RGB_1, RGB_2 → (3, 288, 256) float tensor batch
 3. `LAVRGBSegmentationRunner` — ERFNet, outputs seg maps for channels [4, 6, 7, 10]
 
 **Perception — LiDAR:**
-4. `LidarVehicleBodyFilter` — removes points in ego footprint:
+4. `LidarWithPreviousTick` — adds the previous tick's points: a tick holds half a turn of the LiDAR.
+   `LidarVehicleBodyFilter` — removes points in ego footprint:
    x ∈ (−2.4, 0), y ∈ (−0.8, 0.8), z ∈ (−1.5, −1.0)
 5. `PointPaintingModule` — projects LiDAR into each segmentation map, appends 4 semantic
    channels. Camera geometry: `cam_yaws=(−60°, 0°, +60°)`, `lidar_xyz=(0,0,2.4)`,
    `cam_xyz=(1.5,0,2.4)`, `rgb_h=288`, `rgb_w=256`, `fov=64°`
 6. `TemporalLidarAccumulator` — ego-motion-compensated 3-frame stacking:
-   `num_frame_stack=2`, `gap=5` (every 5th frame), `concat_with_prev=True`.
+   `num_frame_stack=2`, `gap=5` (every 5th frame).
    Appends one-hot time encoding of length `num_frame_stack+1=3`.
+
+   > The published LAV scores were driven with the previous tick's points painted from that tick's
+   > images instead of the current ones, with a filter that never got any steering, and with networks and
+   > controllers already running on the first tick. See *Changes to how the agents drive* in
+   > [`README.md`](README.md#changes-since-the-paper).
 
 **Feature pipeline:**
 
@@ -549,7 +561,7 @@ After `PointPillarNet.decorate()` adds 5 features (3 cluster-offset + xp + yp): 
     `brake_speed=0.2 m/s`, `max_throttle=0.8`.
 
 14. `EmergencyBrakeOverride` — applies: brake if collision flag or brake_pred > 0.1,
-    caps speed to 35 km/h, anti-stuck after `stop_limit=600` frames.
+    caps speed to 35 km/h, anti-stuck after `stop_limit=600` frames (the first tick included).
 
 #### PointPillarNet architecture detail
 
@@ -1355,7 +1367,9 @@ which is not bundled in the CARLA container.
 
 **Fix:** Pure-PyTorch replacements:
 - `_scatter_mean`: `scatter_add_` + count normalisation (O(1) per call, any PyTorch version)
-- `_scatter_max`: `scatter_reduce_` with `reduce='amax'` (PyTorch ≥1.12) with loop fallback
+- `_scatter_max`: `scatter_reduce_` with `reduce='amax'` (PyTorch ≥1.12). The containers pin 1.10.1,
+  where the rows are sorted by pillar and merged in pairs, about a dozen tensor operations per frame.
+  Until 2026-12-24 that case was a loop over the pillars, thousands per frame
 
 #### Bug 2: Wrong `num_input` for PointPillarNet
 
@@ -1840,6 +1854,7 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `LidarHistogramFromXYZ` | LiDAR/IF | lidar_xyz_key, compass_key, pos_key, crop, reuse_every_n |
 | `LidarVehicleBodyFilter` | LiDAR/LAV | lidar_key, out_key, min/max_x/y/z |
 | `EKFEgoLocalizer` | LiDAR/LAV | gps_key, compass_key, speed_key, lf, lr, freq |
+| `LidarWithPreviousTick` | LiDAR/LAV | lidar_key, out_key |
 | `PointPaintingModule` | LiDAR/LAV | lidar_key, seg_key, cam_yaws, lidar_xyz, cam_xyz |
 | `TemporalLidarAccumulator` | LiDAR/LAV | lidar_key, pos_key, compass_key, num_frame_stack, gap |
 | `BEVHeatmapNMS` | Detection | heatmaps/sizemaps/orimaps_key, kernel_size, min_score, ego_pixel_x/y |

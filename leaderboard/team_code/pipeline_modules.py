@@ -1540,8 +1540,8 @@ class TCPBlendControl:
 #
 # Generic modules (reusable with other models):
 #   LidarVehicleBodyFilter, HorizontalCameraConcat, MultiCameraToTorchBatch,
-#   EKFEgoLocalizer, TemporalLidarAccumulator, PointPaintingModule,
-#   BEVHeatmapNMS, WaypointTrackingPID, EmergencyBrakeOverride
+#   EKFEgoLocalizer, LidarWithPreviousTick, TemporalLidarAccumulator,
+#   PointPaintingModule, BEVHeatmapNMS, WaypointTrackingPID, EmergencyBrakeOverride
 #
 # LAV-specific wrappers (architecture-tied; noted with CAVEAT in docstrings):
 #   LAVRoutePlanner, LAVRGBSegmentationRunner, LAVBrakePredictionRunner,
@@ -1630,11 +1630,13 @@ class EKFEgoLocalizer:
     """Kinematic bicycle model EKF fusing GPS, compass, and speed.
 
     Outputs a smoothed ego-position and heading for use in temporal LiDAR
-    accumulation. Reads the previous frame's steer from context[last_control_key].
+    accumulation: the state before the current tick's measurements, as in
+    lav_agent.py. LAV updates its filter at the end of a tick, with the steering
+    it has just decided on. That steering reaches this step one tick later, in
+    context[last_control_key], so the update is made up for then, with the
+    measurements of the tick it belongs to.
 
-    On the first call the EKF is initialised from the GPS fix; the first output
-    position is the raw GPS position (no dynamics applied yet). The EKF state is
-    updated at the end of each call so the NEXT call reflects the current motion.
+    The first tick only sets the filter to the GPS fix and is not an update.
 
     Note: wraps lav/ekf.py EKF implementation. The interface — GPS + compass +
     speed → filtered pose — is generic for any kinematic bicycle model EKF.
@@ -1645,7 +1647,7 @@ class EKFEgoLocalizer:
         gps_key: str = "gps_raw",
         compass_key: str = "compass",
         speed_key: str = "speed",
-        last_control_key: str = "control",
+        last_control_key: str = "last_control",
         out_pos_key: str = "ekf_pos",
         out_compass_key: str = "ekf_compass",
         cos0: float = 1.0,
@@ -1669,6 +1671,7 @@ class EKFEgoLocalizer:
         )
         self._ekf = None
         self._initialized = False
+        self._measured = None  # the previous tick's (speed, lat, lon, compass), still to be filtered
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         import math
@@ -1683,27 +1686,46 @@ class EKFEgoLocalizer:
             compass_raw = 0.0
         # LAV offsets compass by -π/2 to align with EKF convention
         compass = compass_raw - math.pi / 2.0
-        speed = float(context[self.speed_key])
+        now = (float(context[self.speed_key]), float(gps[0]), float(gps[1]), compass)
 
         if not self._initialized:
-            self._ekf.init(float(gps[0]), float(gps[1]), compass)
+            self._ekf.init(*now[1:])
             self._initialized = True
-
-        # Output current (previous-step-updated) state
-        pos = self._ekf.x[:2].copy()
-        ori = float(self._ekf.x[2])
-        context[self.out_pos_key] = pos
-        context[self.out_compass_key] = ori
-
-        # Get previous steer for motion model update
-        ctrl = context.get(self.last_control_key)
-        if ctrl is not None:
-            steer = float(ctrl.get("steer", 0.0) if isinstance(ctrl, dict) else getattr(ctrl, "steer", 0.0))
         else:
-            steer = 0.0
+            if self._measured is not None:
+                speed, lat, lon, heading = self._measured
+                ctrl = context.get(self.last_control_key)
+                if ctrl is None:
+                    steer = 0.0
+                else:
+                    steer = float(ctrl.get("steer", 0.0) if isinstance(ctrl, dict) else getattr(ctrl, "steer", 0.0))
+                self._ekf.step(speed, steer, lat, lon, heading)
+            self._measured = now
 
-        # Update EKF with current measurements (available for NEXT frame)
-        self._ekf.step(speed, steer, float(gps[0]), float(gps[1]), compass)
+        context[self.out_pos_key] = self._ekf.x[:2].copy()
+        context[self.out_compass_key] = float(self._ekf.x[2])
+        return context
+
+
+class LidarWithPreviousTick:
+    """Append the previous tick's LiDAR points to the current ones.
+
+    The LiDAR turns ten times a second and a tick lasts 0.05 s, so one tick holds
+    half a turn. The previous half is added as it was measured. Everything after
+    this step takes both halves as current, as lav_agent.py does: its camera
+    images are projected on both.
+    """
+
+    def __init__(self, lidar_key: str = "lidar_raw", out_key: str = "lidar_two_ticks"):
+        self.lidar_key = lidar_key
+        self.out_key = out_key
+        self._previous = None
+
+    def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        lidar = np.asarray(context[self.lidar_key])
+        both = lidar if self._previous is None else np.concatenate([lidar, self._previous], axis=0)
+        self._previous = lidar
+        context[self.out_key] = both
         return context
 
 
@@ -1715,9 +1737,6 @@ class TemporalLidarAccumulator:
     points are transformed to the current ego-frame via rotation+translation.
     A one-hot time channel (length = num_frame_stack + 1) is appended to each
     frame's feature columns, then all frames are concatenated into a single array.
-
-    When concat_with_prev=True, the current and previous raw lidar arrays are
-    concatenated before being stored, doubling density per step (LAV behaviour).
     """
 
     def __init__(
@@ -1728,7 +1747,6 @@ class TemporalLidarAccumulator:
         out_key: str = "lidar_stacked",
         num_frame_stack: int = 2,
         gap: int = 5,
-        concat_with_prev: bool = True,
     ):
         self.lidar_key = lidar_key
         self.pos_key = pos_key
@@ -1736,14 +1754,12 @@ class TemporalLidarAccumulator:
         self.out_key = out_key
         self.num_frame_stack = num_frame_stack
         self.gap = gap
-        self.concat_with_prev = concat_with_prev
 
         num_frame_keep = (num_frame_stack + 1) * gap
         self._fifo_lidar: "collections.deque" = None
         self._fifo_pos: "collections.deque" = None
         self._fifo_compass: "collections.deque" = None
         self._num_frame_keep = num_frame_keep
-        self._prev_lidar = None
 
     def _ensure_fifos(self):
         import collections
@@ -1777,12 +1793,6 @@ class TemporalLidarAccumulator:
         lidar = np.asarray(context[self.lidar_key])
         pos = np.asarray(context[self.pos_key])
         compass = float(context[self.compass_key])
-
-        # Double density: concatenate current with previous frame
-        if self.concat_with_prev:
-            if self._prev_lidar is not None:
-                lidar = np.concatenate([lidar, self._prev_lidar], axis=0)
-            self._prev_lidar = np.asarray(context[self.lidar_key])
 
         self._fifo_lidar.append(lidar)
         self._fifo_pos.append(pos.copy())
@@ -2077,6 +2087,8 @@ class EmergencyBrakeOverride:
 
     Handles: brake-prediction threshold, collision flag, max speed, and
     stuck-vehicle recovery (force-throttle after stop_counter exceeds a limit).
+    Ticks that the pipeline answered before this step ran count as standing: a
+    route begins with the car at rest.
     """
 
     def __init__(
@@ -2102,7 +2114,7 @@ class EmergencyBrakeOverride:
         self.stop_limit = stop_limit
         self.force_throttle = force_throttle
         self.force_frames = force_frames
-        self._stop_counter = 0
+        self._stop_counter = None
         self._force_move = 0
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -2123,6 +2135,8 @@ class EmergencyBrakeOverride:
         if speed * 3.6 > self.max_speed_kmh:
             throt = 0.0
 
+        if self._stop_counter is None:
+            self._stop_counter = int(context.get("global_step", 0))
         if speed < 0.1:
             self._stop_counter += 1
         else:
