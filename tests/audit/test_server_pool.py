@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from audit_support import ROOT, expect, spawn, wait_until
+from audit_support import ROOT, expect, goes_on, spawn, wait_until
 
 SLEEPER = "import time; time.sleep(120)"
 
@@ -195,6 +195,14 @@ def test_evaluator_sees_the_directories_it_writes_to(manager, tmp_path, monkeypa
     expect((dataset.is_dir(), stage.is_dir()), (True, True), "directories to bind exist")
     expect(env["SINGULARITYENV_HPC_CARLA_STAGE_ROOT"], str(stage), "stage root inside")
     expect(manage_continuous._dirs_outside(tmp_path, str(dataset), None), [], "directories to bind inside the project")
+
+
+# `stop --force` finds the campaign's evaluations by it, also those that run inside a container.
+def test_evaluator_carries_the_name_of_its_campaign(manager):
+    with patch("manage_continuous.find_gpucomp", return_value=None):
+        env = launch(manager)["env"]
+    names = [prefix + "HPC_CARLA_CAMPAIGN" for prefix in ("", "SINGULARITYENV_", "APPTAINERENV_")]
+    expect([env.get(name) for name in names], [str(manager.state_dir.resolve())] * 3, "campaign")
 
 
 # The default has the user's id in it, which can be another one in the container
@@ -474,7 +482,7 @@ def test_idle_only_stop_leaves_the_server_that_is_in_use(server, pool):
     try:
         server.stop_pool(idle_only=True)
         expect(pool.stopped, [0], "servers stopped while gpu 1 has a client")
-        expect(client.poll(), None, "the client's exit status")
+        expect(goes_on(client), True, "the client left alone")
     finally:
         reap([client])
     server.stop_pool(idle_only=True)
@@ -487,7 +495,7 @@ def test_forced_stop_ends_the_clients_first(server, pool):
         server.stop_pool(kill_clients=True)
         expect(client.wait(timeout=10), -9, "exit status of the client on a pool port")
         expect(sorted(pool.stopped), [0, 1], "servers stopped")
-        expect(bystander.poll(), None, "an evaluator on a port outside this pool")
+        expect(goes_on(bystander), True, "an evaluator on a port outside this pool left alone")
     finally:
         reap([client, bystander])
 
@@ -497,7 +505,7 @@ def test_plain_stop_is_what_it_was(server, pool):
     try:
         server.stop_pool()
         expect(sorted(pool.stopped), [0, 1], "servers stopped")
-        expect(client.poll(), None, "the client's exit status")
+        expect(goes_on(client), True, "the client left alone")
     finally:
         reap([client])
 
@@ -668,7 +676,7 @@ def test_a_record_does_not_make_a_later_server_ours(machine):
         assert "did not start" in machine.manage("first", "health")[1]
         for how in ([], ["--idle-only"], ["--kill-clients"]):
             expect(machine.manage("first", "stop", *how)[0], 0, f"exit status of `stop {how}`")
-        expect(by_hand.poll(), None, "the server that was started by hand")
+        expect(goes_on(by_hand), True, "the server that was started by hand left alone")
         expect(machine.manage("first", "ensure", "--gpu", "0", CARLA_ADOPT_SERVERS="1")[0], 0, "`ensure` when told to")
     finally:
         by_hand.kill()
@@ -685,7 +693,7 @@ def test_stop_leaves_an_adopted_server_up(machine):
             {"servers": {"0": {"gpu": 0, "rpc_port": machine.port, "tm_port": 1, "pid": 1}}}))
         for command in (["ensure", "--gpu", "0"], ["stop"], ["stop", "--kill-clients"]):
             expect(machine.manage("first", *command, CARLA_ADOPT_SERVERS="1")[0], 0, " ".join(command))
-            expect(by_hand.poll(), None, f"the server that was started by hand, after `{' '.join(command)}`")
+            expect(goes_on(by_hand), True, f"the server that was started by hand left alone by `{' '.join(command)}`")
         # A restart is asked for when it hangs. Going on takes a new one then.
         expect(machine.manage("first", "ensure", "--gpu", "0", "--force", CARLA_ADOPT_SERVERS="1")[0], 0, "restart")
         expect(by_hand.wait(timeout=10), -signal.SIGTERM, "exit status of the server that was started by hand")
@@ -697,12 +705,13 @@ def test_stop_leaves_an_adopted_server_up(machine):
 
 # The container can come without the environment of the program that starts it. All of a server's
 # processes are one process group, and one that says whose it is speaks for the others.
+@pytest.mark.parametrize("speaker", [10, 11])
 @pytest.mark.parametrize("says, expected", [("this", ([10, 11], {})), ("/other", ([], {10: "/other", 11: "/other"}))])
-def test_one_process_speaks_for_its_server(server, monkeypatch, says, expected):
+def test_one_process_speaks_for_its_server(server, monkeypatch, says, expected, speaker):
     says = server.THIS_CAMPAIGN if says == "this" else says
     monkeypatch.setattr(server, "_pids_on_port", lambda rpc: [10, 11])
     monkeypatch.setattr(server.os, "getpgid", lambda pid: 10)
-    monkeypatch.setattr(server, "campaign_of", lambda pid: says if pid == 10 else None)
+    monkeypatch.setattr(server, "campaign_of", lambda pid: says if pid == speaker else None)
     expect(server._servers_on_port(0, 2000), expected, "this campaign's processes and those of others")
 
 
@@ -725,8 +734,8 @@ def test_forced_stop_leaves_the_evaluations_of_others(server, pool, monkeypatch,
         if server_of is None:
             expect(unknown.wait(timeout=10), -9, "exit status of one that does not say whose it is")
         else:
-            expect(unknown.poll(), None, "exit status of one on the server of another program")
-        expect(marked["/another/campaign"].poll(), None, "exit status of another campaign's evaluation")
+            expect(goes_on(unknown), True, "one on the server of another program left alone")
+        expect(goes_on(marked["/another/campaign"]), True, "another campaign's evaluation left alone")
     finally:
         reap(marked.values())
         if server_of:
@@ -739,7 +748,7 @@ def test_a_server_that_somebody_is_starting_is_left_alone(machine):
     by_hand = spawn([sys.executable, str(machine.root / "slow.py"), f"-carla-rpc-port={machine.port}"])
     try:
         expect(machine.manage("first", "ensure", "--gpu", "0")[0], 3, "`ensure`")
-        expect(by_hand.poll(), None, "the server that is starting")
+        expect(goes_on(by_hand), True, "the server that is starting left alone")
     finally:
         by_hand.kill()
         by_hand.wait()
@@ -754,7 +763,7 @@ def test_a_server_without_a_mark_is_known_by_the_record_of_its_process_group(mac
         (machine.root / "first" / "carla_servers_node-A.json").write_text(json.dumps(
             {"servers": {"0": {"gpu": 0, "rpc_port": machine.port, "tm_port": 1, "pid": earlier.pid}}}))
         expect(machine.manage("first", "ensure", "--gpu", "0")[0], 0, "`ensure`")
-        expect(earlier.poll(), None, "the server")
+        expect(goes_on(earlier), True, "the server left alone")
         expect(machine.manage("first", "stop")[0], 0, "`stop`")
         expect(earlier.wait(timeout=10), -signal.SIGTERM, "exit status of the server")
     finally:

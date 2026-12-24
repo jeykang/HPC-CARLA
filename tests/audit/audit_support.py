@@ -31,6 +31,15 @@ def spawn(argv):
     return child
 
 
+def goes_on(process):
+    """Whether a process was left alone. A signal takes a moment to end one."""
+    try:
+        process.wait(timeout=0.2)
+        return False
+    except subprocess.TimeoutExpired:
+        return True
+
+
 def wait_until(ready, seconds=10):
     deadline = time.monotonic() + seconds
     while not ready():

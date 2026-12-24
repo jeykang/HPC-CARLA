@@ -7,11 +7,12 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
-from audit_support import ROOT, expect, spawn, wait_until
+from audit_support import ROOT, expect, goes_on, spawn, wait_until
 
 NODE = "node-A"
 SLEEPER = "import time; time.sleep(120)"
@@ -83,12 +84,21 @@ class Watched:
         process.wait()
 
     def has_been_left_alone(self, while_):
-        expect(self.evaluation.poll(), None, f"exit status of the evaluation {while_}")
+        expect(goes_on(self.evaluation), True, f"the evaluation left alone {while_}")
         expect(self.flag.exists(), False, "server restart requested")
 
     def is_ended(self):
-        wait_until(self.flag.exists, seconds=15)
-        self.evaluation.wait(timeout=10)
+        """The worker looks for the request for a new server as soon as the evaluation has
+        ended. If it came later, the next job would begin on the old one."""
+        def look():
+            self.evaluation.wait()
+            requested.append(self.flag.exists())
+
+        requested = []
+        looker = threading.Thread(target=look, daemon=True)
+        looker.start()
+        looker.join(timeout=25)
+        expect(requested, [True], "a new server requested by the time the evaluation had ended")
 
 
 @pytest.fixture
@@ -193,7 +203,7 @@ def test_a_stalled_job_is_still_recycled(watched, before):
     watched.start()
     watched.is_ended()
     assert watched.flag.read_text().startswith("watchdog: no new data for")
-    expect([process.poll() for process in elsewhere], [None] * 3, "exit status of what is not this job's")
+    expect([goes_on(process) for process in elsewhere], [True] * 3, "what is not this job's left alone")
     log = watched.root / "logs" / f"watchdog_{NODE}_gpu0.log"
     wait_until(lambda: "ended the evaluation, pid(s) [" in log.read_text())
 

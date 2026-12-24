@@ -74,8 +74,9 @@ class Coordinator:
         self.queue(pending=1)
 
     def queue(self, pending=0, running_here=0, since=0, node=NODE):
-        """`since`: for how many seconds the running ones have been running, with a limit of 600."""
-        started = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - since))
+        """`since`: for how many seconds the running ones have been running, with a limit of 600.
+        None if the record does not tell."""
+        started = since if since is None else time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() - since))
         jobs = [{"status": "pending"}] * pending + [
             {"status": "running", "node": node, "start_time": started, "timeout_sec": 600}] * running_here
         scratch = self.state / "job_queue.json.new"
@@ -352,6 +353,18 @@ def test_rows_still_running_here_are_reclaimed_before_giving_up(coordinator):
     expect(run.exit_status(), 1, "exit status once only pending jobs are left")
 
 
+# While jobs are pending, that is left to a worker that finds none to start. Without a
+# worker nobody would have done it, and the run does not end while the row is there.
+def test_rows_running_here_are_reclaimed_beside_pending_jobs_if_no_worker_is_left(coordinator):
+    run = coordinator(GIVES_UP)
+    run.queue(pending=1, running_here=1)
+    run.start()
+    wait_for(lambda: RECLAIM in run.calls("scheduler_calls"), "a reclaim call")
+    expect((run.running, run.markers("gave_up")), (True, []), "run while a row is still running here")
+    run.queue(pending=2)
+    expect(run.exit_status(), 1, "exit status once only pending jobs are left")
+
+
 def parked(run, gpu, seconds, reason="CARLA failed to boot 3x on rpc 2000"):
     (run.state / "parked").mkdir(exist_ok=True)
     (run.state / "parked" / f"{NODE}_gpu{gpu}.parked").write_text(
@@ -453,6 +466,13 @@ def test_an_evaluation_beyond_its_time_limit_is_looked_after(coordinator):
     time.sleep(0.5)
     expect(len(run.calls("scheduler_calls")), 1, "calls about an evaluation on another node")
     run.queue(pending=1, running_here=1, since=800)
+    wait_for(lambda: RECLAIM in run.calls("scheduler_calls"), "a reclaim call")
+
+
+# A row whose start time cannot be read would never be late.
+def test_an_evaluation_without_a_start_time_is_looked_after(coordinator):
+    run = coordinator().start().started()
+    run.queue(pending=1, running_here=1, since=None)
     wait_for(lambda: RECLAIM in run.calls("scheduler_calls"), "a reclaim call")
 
 

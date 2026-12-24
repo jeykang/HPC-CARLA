@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import pytest
-from audit_support import ROOT, ROUTE, checkpoint, expect, read_jobs, spawn, wait_until, write_jobs
+from audit_support import ROOT, ROUTE, checkpoint, expect, goes_on, read_jobs, spawn, wait_until, write_jobs
 
 EVALUATOR = """\
 import os, sys, time
@@ -221,7 +221,7 @@ def test_evaluations_of_other_campaigns_are_waited_for_but_never_ended(node, mon
     try:
         expect(node.manager.run_next_job(port=node.port), 3, "exit status while the server is in use")
         time.sleep(0.2)
-        expect(other.poll(), None, "the other campaign's evaluator")
+        expect(goes_on(other), True, "the other campaign's evaluator left alone")
         expect([job["status"] for job in node.jobs().values()], ["pending"] * 2, "this campaign's jobs")
     finally:
         other.kill()

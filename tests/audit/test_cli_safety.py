@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from audit_support import ROOT, ROUTE, expect, read_jobs, spawn, wait_until
+from audit_support import ROOT, ROUTE, expect, goes_on, read_jobs, spawn, wait_until
 
 SLEEPER = "import time; time.sleep(120)"
 
@@ -135,7 +135,7 @@ def test_stop_does_not_signal_a_stranger_with_the_recorded_pid(cli):
         with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
             assert cli.stop()
         time.sleep(0.2)
-        expect(stranger.poll(), None, "exit status of the unrelated process")
+        expect(goes_on(stranger), True, "the unrelated process left alone")
         expect(records(cli), [], "stale coordinator records")
     finally:
         reap(stranger)
@@ -161,7 +161,7 @@ def test_same_program_under_a_reused_pid_is_not_signalled(cli):
         with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
             assert cli.stop()
         time.sleep(0.2)
-        expect(process.poll(), None, "exit status of the later process")
+        expect(goes_on(process), True, "the later process left alone")
     finally:
         reap(process)
 
@@ -173,7 +173,7 @@ def test_coordinator_on_another_host_is_reported_not_signalled(cli, capsys):
         with patch("continuous_cli.subprocess.run", side_effect=no_scheduler):
             expect(cli.stop(), False, "result of a stop that could not reach the coordinator")
         time.sleep(0.2)
-        expect(process.poll(), None, "exit status of the local process with that number")
+        expect(goes_on(process), True, "the local process with that number left alone")
         assert "login-elsewhere" in capsys.readouterr().out
         expect(records(cli), ["coordinator.meta.json", "coordinator.pid"], "records kept for a stop on that host")
     finally:
@@ -428,7 +428,7 @@ def test_a_coordinator_ends_with_its_job(cli, three_jobs, capsys, reply):
             assert "It ran in SLURM job 303" in capsys.readouterr().out
             expect(records(cli), [], "records of the coordinator")
             expect(cli.stop(), True, "result of the second `stop`")
-        expect(process.poll(), None, "a process of this machine that has the same number")
+        expect(goes_on(process), True, "a process of this machine that has the same number left alone")
     finally:
         reap(process)
 
@@ -515,8 +515,7 @@ def test_forced_stop_on_the_login_node_touches_nothing(cli):
         (cli.state_dir / f"metrics_daemon_{os.environ['SLURMD_NODENAME']}.pid").write_text(str(stranger.pid))
         with patch("continuous_cli.subprocess.run", side_effect=AssertionError("nothing is recorded for this host")):
             cli._stop_local_processes()
-        time.sleep(0.2)
-        expect(stranger.poll(), None, "exit status of an unrelated process named by a stale pid file")
+        expect(goes_on(stranger), True, "an unrelated process named by a stale pid file left alone")
     finally:
         reap(stranger)
 
