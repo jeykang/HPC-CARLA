@@ -597,6 +597,9 @@ these two towns have their own scenarios (see *Headlights* and *Town07 and Town1
   agent from the second. On synthetic drives, TCP now gets the original agent's network inputs and
   gives its controls on every tick. `TCPBetaControl` lost four arguments with this; a copy of
   `tcp.yaml` that still names them stops at the start with a message that says so.
+- **CILRS's first tick (2026-12-24).** The route planner now also runs on the first tick, on which CILRS
+  gives a zero control, as in the original agent. This was checked by reading only, since this repository
+  does not contain that agent. It can matter only where two route points lie within 4 m of the start.
 - **InterFuser's held controls and pictures (2026-12-24).** The original decides on every tick, but from
   the sixth tick on it passes on only every second control and repeats it on the tick after. The pipeline
   gave the car a new one on each tick. The original also shrinks its pictures with a bicubic filter, where

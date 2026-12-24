@@ -739,7 +739,8 @@ This is model-inherent — the reference `InterfuserAgent` exhibits identical be
 + a `CILRSInterface` dict-in/dict-out adapter), `modules.py` (`CILRSControl`), `config.py`.
 **Checkpoint:** `best_model.pth` (48 MB, ResNet-18 encoder; bare `OrderedDict`, `strict=True`);
 `fetch_weights.sh` pulls it from the transfuser model-zoo S3 bundle.
-**Config:** `configs/cilrs.yaml` (8 steps).
+**Config:** `configs/cilrs.yaml` (8 steps). The first tick only advances the route planner and gives a zero
+control.
 
 **Sensors:** front RGB 400×300 fov100 at (x=1.3, z=2.3). *(The reference's 3 side/rear cameras are
 dropped — the model consumes only the front camera, so they add render/crash exposure for nothing.)*
