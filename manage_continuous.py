@@ -21,7 +21,7 @@ import re
 import shlex
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any
 
 from hpc_metrics import (append_event, evaluators_on_port, find_gpucomp, kill_evaluators,
                          setting as _setting, visible_gpu_device)
@@ -342,13 +342,13 @@ class ContinuousManager:
         # Generate combinations
         combinations = []
         
-        print(f"\nDiscovered routes by town:")
+        print("\nDiscovered routes by town:")
         for town, routes in sorted(town_routes.items()):
             print(f"  Town {town}: {len(routes)} routes")
             for route in routes:
                 print(f"    - {route}")
         
-        print(f"\nGenerating combinations:")
+        print("\nGenerating combinations:")
         print(f"  Agents: {agents_list}")
         print(f"  Weather conditions: {len(weather_list)} (indices: {min(weather_list)}-{max(weather_list)})")
         print(f"  Towns with routes: {sorted(town_routes.keys())}")
@@ -858,7 +858,8 @@ class ContinuousManager:
                     skipped += 1
                     continue
                 job['status'] = 'pending'
-                job.pop('launch_failures', None)   # an operator retry starts a fresh launch budget
+                for key in ('launch_failures', 'launch_failed_on'):    # an operator retry starts a fresh launch budget
+                    job.pop(key, None)
                 retry_count += 1
             _atomic_write_json(self.queue_file, queue_data)
             print(f"Reset {retry_count} failed jobs for retry")
@@ -958,15 +959,7 @@ class ContinuousManager:
         try:
             with open(self.queue_file, 'r') as f:
                 queue_data = json.load(f)
-            # Try to load gpu_status (may be empty by design)
-            if self.gpu_status_file.exists():
-                with open(self.gpu_status_file, 'r') as f:
-                    gpu_status = json.load(f)
-            else:
-                gpu_status = {"schema": 2, "nodes": {}}
-            with open(self.runtime_file, 'r') as f:
-                runtime_data = json.load(f)
-            
+
             # Derive ALL counts from job statuses. The stored 'completed'/'total'
             # fields are written once at reset and never updated, so trusting them
             # makes status/summary always report "completed: 0".
@@ -1339,8 +1332,21 @@ class ContinuousManager:
                 return (j['agent'], str(j.get('weather', 0)), str(j.get('town', '')).lstrip('0'),
                         Path(j['route']).stem, j.get('repeat'))
 
-            occupied = {output_key(j) for j in q['jobs'] if j.get('status') == 'running'}
-            pending = [j for j in q['jobs'] if j.get('status') == 'pending' and output_key(j) not in occupied]
+            running = [j for j in q['jobs'] if j.get('status') == 'running']
+            occupied = {output_key(j) for j in running}
+
+            # A job that did not start here may start elsewhere. It is left to the others while
+            # any of them is at work, so that one broken node does not use up all its starts.
+            here, at_work = (self.node_name, self._derive_gpu_id(port)), {(j.get('node'), j.get('gpu')) for j in running}
+
+            def left_to_others(j):
+                tried = {tuple(place) for place in j.get('launch_failed_on') or ()}
+                tried_nodes = {node for node, _ in tried}
+                return (here[0] in tried_nodes and any(node not in tried_nodes for node, _ in at_work)
+                        or here in tried and bool(at_work - tried))
+
+            pending = [j for j in q['jobs'] if j.get('status') == 'pending' and output_key(j) not in occupied
+                       and not left_to_others(j)]
             if not pending:
                 return None
 
@@ -1867,6 +1873,7 @@ class ContinuousManager:
                 # never start anywhere must still end, with its own failure kind.
                 failures = int(j.get('launch_failures') or 0) + 1
                 j['launch_failures'] = failures
+                j['launch_failed_on'] = (j.get('launch_failed_on') or []) + [[j.get('node'), j.get('gpu')]]
                 if failures < max_launch:
                     print(f"[run] job {job['id']}: evaluator exited rc={rc} after {duration}s without "
                           f"driving a route (launch failure {failures}/{max_launch}); requeued",
@@ -1883,7 +1890,8 @@ class ContinuousManager:
                 print(f"[run] job {job['id']}: launch failure {failures}/{max_launch}; giving up on it",
                       file=sys.stderr)
             else:
-                j.pop('launch_failures', None)      # it did start: a later failure to do so counts anew
+                for key in ('launch_failures', 'launch_failed_on'):    # it did start: a later failure to do so counts anew
+                    j.pop(key, None)
 
             j['status'] = 'completed' if rc == 0 else 'failed'
             j['end_time'] = now

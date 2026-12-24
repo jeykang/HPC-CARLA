@@ -156,6 +156,52 @@ def test_untried_jobs_go_before_one_that_failed_to_launch(tmp_path):
     expect(by_status["pending"].get("launch_failures"), 1, "the job still waiting is the relaunch")
 
 
+# A node that can start nothing used up the three starts of the last jobs in the queue
+# within minutes, while the healthy nodes were still driving theirs.
+@pytest.mark.parametrize("failed_on, at_work, taken", [
+    ([["node-A", 0]], ("node-B", 0), False),
+    ([["node-A", 1]], ("node-B", 0), False),
+    ([["node-A", 0]], ("node-A", 1), False),
+    ([["node-A", 1]], ("node-A", 1), True),
+    ([["node-A", 0]], None, True),
+    ([["node-A", 0], ["node-B", 0]], ("node-B", 0), True),
+], ids=["another-node", "its-other-gpu", "another-gpu", "not-tried-on-this-gpu", "nobody-else", "tried-there-too"])
+def test_a_job_that_did_not_start_here_is_left_to_the_others(tmp_path, monkeypatch, failed_on, at_work, taken):
+    from manage_continuous import ContinuousManager
+
+    monkeypatch.setenv("GPU_ID", "0")
+    manager = ContinuousManager(tmp_path / "state")
+    manager.node_name = "node-A"
+    assert manager.reset_queue(["tcp"], [0, 1], [ROUTE]) == 2
+    waiting, other = read_jobs(manager.queue_file)
+    waiting.update(launch_failures=len(failed_on), launch_failed_on=failed_on)
+    other.update(status="completed")
+    if at_work:
+        other.update(status="running", node=at_work[0], gpu=at_work[1], attempt_id="another", attempts=1,
+                     start_time=datetime.utcnow().isoformat() + "Z")
+    write_jobs(manager.queue_file, [waiting, other])
+    expect(evaluate(manager, checkpoint(1, 1)), 0 if taken else 2, "exit status of the worker on node-A")
+    (job,) = [job for job in read_jobs(manager.queue_file) if job["id"] == waiting["id"]]
+    expect(job["status"], "completed" if taken else "pending", "the job")
+
+
+def test_a_failed_start_is_remembered_with_its_place_until_the_job_starts(manager, monkeypatch):
+    monkeypatch.setenv("GPU_ID", "3")
+    manager.node_name = "node-A"
+    evaluate(manager, None, rc=1)
+    (job,) = read_jobs(manager.queue_file)
+    expect(job["launch_failed_on"], [["node-A", 3]], "places where the job did not start")
+    manager.node_name = "node-B"
+    evaluate(manager, routes(["Completed", SIM_CRASH], total=3), rc=255)
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job.get("launch_failed_on")), ("pending", None), "job after it did start")
+    for _ in range(3):
+        evaluate(manager, None, rc=1)
+    assert manager.retry_failed() == 1
+    (job,) = read_jobs(manager.queue_file)
+    expect((job["status"], job.get("launch_failed_on")), ("pending", None), "job after an operator's retry")
+
+
 # An agent whose setup fails on every route is, as far as one worker can tell,
 # the same event as a container that cannot start (a GPU that CUDA cannot
 # initialise looks exactly like this). It goes back unspent; if it fails the same
