@@ -389,7 +389,7 @@ def test_unconfirmed_home_flag_adds_no_launch(server, boots, monkeypatch):
 def listening(server, monkeypatch):
     """A server whose RPC port answers and whose process looks healthy."""
     actions = []
-    server._write_state({"servers": {"0": {"gpu": 0, "rpc_port": 2000, "tm_port": 7000, "pid": 1}}})
+    monkeypatch.setattr(server, "_servers_on_port", lambda gpu, rpc: ([1], {}))
     monkeypatch.setattr(server, "is_port_open", lambda host, port: port == 2000)
     monkeypatch.setattr(server, "_wedged_pid_on_port", lambda rpc: None)
     monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc: actions.append(("kill", gpu, rpc)))
@@ -444,8 +444,7 @@ def test_a_server_with_an_evaluator_is_kept_and_reported(server, monkeypatch, ca
     monkeypatch.setattr(server, "_wedged_pid_on_port", lambda rpc: None)
     monkeypatch.setattr(server, "ensure", lambda *_: pytest.fail("the server was started again"))
     monkeypatch.setattr(server, "_evaluator_pids_on_port", lambda rpc: [41] if rpc == 2000 else [])
-    server._write_state({"servers": {
-        str(gpu): {"gpu": gpu, "rpc_port": 2000 + 100 * gpu, "tm_port": 7000 + 100 * gpu, "pid": 1} for gpu in (0, 1)}})
+    monkeypatch.setattr(server, "_servers_on_port", lambda gpu, rpc: ([1 + gpu], {}))
     started = server.start_pool([0, 1], 2000, 100, 5000)
     expect([started[gpu].get("in_use_by") for gpu in "01"], [[41], None], "evaluators reported per GPU")
     assert "gpu0: evaluator pid(s) [41] of an earlier run" in capsys.readouterr().out
@@ -461,7 +460,8 @@ def pool(server, monkeypatch):
     ports, stopped = [unused.getsockname()[1] for unused in held], []
     server._write_state({"servers": {
         str(gpu): {"gpu": gpu, "rpc_port": ports[gpu], "tm_port": 1, "pid": 1 + gpu} for gpu in (0, 1)}})
-    monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc: stopped.append(gpu))
+    monkeypatch.setattr(server, "_servers_on_port", lambda gpu, rpc, adopted=True: ([1 + gpu], {}))
+    monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc, adopted=True: stopped.append(gpu) or True)
     yield SimpleNamespace(stopped=stopped, second=ports[1], outside=ports[2])
     for unused in held:
         unused.close()
@@ -511,8 +511,10 @@ def test_plain_stop_is_what_it_was(server, pool):
     (lambda gpu: gpu != 1, [], 0, "STOPPED\n"),
 ], ids=["stopped", "still-there", "error", "port-of-another-program"])
 def test_stop_says_whether_the_servers_are_gone(server, pool, monkeypatch, capsys, outcome, left, status, said):
-    monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc: outcome(gpu))
-    monkeypatch.setattr(server, "_pids_on_port", lambda rpc: left)
+    signalled = set()
+    monkeypatch.setattr(server, "_kill_gpu_server", lambda gpu, rpc, adopted: signalled.add(gpu) or outcome(gpu))
+    monkeypatch.setattr(server, "_servers_on_port",
+                        lambda gpu, rpc, adopted=True: (left if gpu in signalled else [1 + gpu], {}))
     monkeypatch.setattr(sys, "argv", ["carla_server_manager.py", "stop"])
     returned = server.main()
     out = capsys.readouterr()
@@ -648,6 +650,140 @@ def test_a_campaign_leaves_the_servers_of_another_alone(machine):
     expect(machine.servers(), [owner], "servers after everything the second campaign tried")
     expect(machine.manage("first", "stop")[0], 0, "`stop` of the first campaign")
     expect(machine.servers(), [], "servers after that")
+
+
+# The campaign had run on these ports before, so its record of the server that it had then
+# made any listener its own: it drove its agents there, and ended it afterwards.
+def test_a_record_does_not_make_a_later_server_ours(machine):
+    expect(machine.manage("first", "ensure", "--gpu", "0")[0], 0, "first campaign's server")
+    expect(machine.manage("first", "stop")[0], 0, "`stop`")
+    by_hand = spawn([str(machine.root / "bin" / "singularity"), f"-carla-rpc-port={machine.port}"])
+    try:
+        wait_until(lambda: is_listening(machine.port))
+        assert '"listening": false' in machine.manage("first", "start", "--gpus", "0")[1]
+        for command in (["ensure", "--gpu", "0"], ["ensure", "--gpu", "0", "--force"]):
+            status, out = machine.manage("first", *command)
+            expect(status, 3, f"`{' '.join(command)}` on a port that somebody else has")
+            assert "a program that this campaign did not start" in out, out
+        assert "did not start" in machine.manage("first", "health")[1]
+        for how in ([], ["--idle-only"], ["--kill-clients"]):
+            expect(machine.manage("first", "stop", *how)[0], 0, f"exit status of `stop {how}`")
+        expect(by_hand.poll(), None, "the server that was started by hand")
+        expect(machine.manage("first", "ensure", "--gpu", "0", CARLA_ADOPT_SERVERS="1")[0], 0, "`ensure` when told to")
+    finally:
+        by_hand.kill()
+        by_hand.wait()
+
+
+# An allowed server is not ours to end when the run is over, whatever the record says.
+def test_stop_leaves_an_adopted_server_up(machine):
+    by_hand = spawn([str(machine.root / "bin" / "singularity"), f"-carla-rpc-port={machine.port}"])
+    try:
+        wait_until(lambda: is_listening(machine.port))
+        (machine.root / "first").mkdir()
+        (machine.root / "first" / "carla_servers_node-A.json").write_text(json.dumps(       # an old record
+            {"servers": {"0": {"gpu": 0, "rpc_port": machine.port, "tm_port": 1, "pid": 1}}}))
+        for command in (["ensure", "--gpu", "0"], ["stop"], ["stop", "--kill-clients"]):
+            expect(machine.manage("first", *command, CARLA_ADOPT_SERVERS="1")[0], 0, " ".join(command))
+            expect(by_hand.poll(), None, f"the server that was started by hand, after `{' '.join(command)}`")
+        # A restart is asked for when it hangs. Going on takes a new one then.
+        expect(machine.manage("first", "ensure", "--gpu", "0", "--force", CARLA_ADOPT_SERVERS="1")[0], 0, "restart")
+        expect(by_hand.wait(timeout=10), -signal.SIGTERM, "exit status of the server that was started by hand")
+        expect(len(machine.servers()), 1, "servers")
+    finally:
+        by_hand.kill()
+        by_hand.wait()
+
+
+# The container can come without the environment of the program that starts it. All of a server's
+# processes are one process group, and one that says whose it is speaks for the others.
+@pytest.mark.parametrize("says, expected", [("this", ([10, 11], {})), ("/other", ([], {10: "/other", 11: "/other"}))])
+def test_one_process_speaks_for_its_server(server, monkeypatch, says, expected):
+    says = server.THIS_CAMPAIGN if says == "this" else says
+    monkeypatch.setattr(server, "_pids_on_port", lambda rpc: [10, 11])
+    monkeypatch.setattr(server.os, "getpgid", lambda pid: 10)
+    monkeypatch.setattr(server, "_campaign_of", lambda pid: says if pid == 10 else None)
+    expect(server._servers_on_port(0, 2000), expected, "this campaign's processes and those of others")
+
+
+# `stop --force` ended every evaluation on the ports of its record. The campaign next door has one
+# there when its server has just crashed: nothing on the port says whose it is then.
+@pytest.mark.parametrize("server_of", [None, "another program"])
+def test_forced_stop_leaves_the_evaluations_of_others(server, pool, monkeypatch, server_of):
+    marked = {}
+    for whose in (server.THIS_CAMPAIGN, "/another/campaign", None):
+        with monkeypatch.context() as environment:
+            if whose:
+                environment.setenv(server.CAMPAIGN_ENV, whose)
+            marked[whose] = evaluator(pool.second)
+    monkeypatch.setattr(server, "_servers_on_port", lambda gpu, rpc, adopted=True: ([], {1: None} if server_of else {}))
+    try:
+        server.stop_pool(kill_clients=True)
+        expect(marked.pop(server.THIS_CAMPAIGN).wait(timeout=10), -9, "exit status of this campaign's evaluation")
+        # One that does not say belongs to the server it drives on.
+        unknown = marked.pop(None)
+        if server_of is None:
+            expect(unknown.wait(timeout=10), -9, "exit status of one that does not say whose it is")
+        else:
+            expect(unknown.poll(), None, "exit status of one on the server of another program")
+        expect(marked["/another/campaign"].poll(), None, "exit status of another campaign's evaluation")
+    finally:
+        reap(marked.values())
+        if server_of:
+            reap([unknown])
+
+
+# It takes a server minutes to open its port. Until then it was taken for a dead one of ours.
+def test_a_server_that_somebody_is_starting_is_left_alone(machine):
+    (machine.root / "slow.py").write_text("import time\ntime.sleep(60)\n")
+    by_hand = spawn([sys.executable, str(machine.root / "slow.py"), f"-carla-rpc-port={machine.port}"])
+    try:
+        expect(machine.manage("first", "ensure", "--gpu", "0")[0], 3, "`ensure`")
+        expect(by_hand.poll(), None, "the server that is starting")
+    finally:
+        by_hand.kill()
+        by_hand.wait()
+
+
+# A server from before they carried the name of their campaign: the record tells its process group.
+def test_a_server_without_a_mark_is_known_by_the_record_of_its_process_group(machine):
+    earlier = spawn([str(machine.root / "bin" / "singularity"), f"-carla-rpc-port={machine.port}"])
+    try:
+        wait_until(lambda: is_listening(machine.port))
+        (machine.root / "first").mkdir()
+        (machine.root / "first" / "carla_servers_node-A.json").write_text(json.dumps(
+            {"servers": {"0": {"gpu": 0, "rpc_port": machine.port, "tm_port": 1, "pid": earlier.pid}}}))
+        expect(machine.manage("first", "ensure", "--gpu", "0")[0], 0, "`ensure`")
+        expect(earlier.poll(), None, "the server")
+        expect(machine.manage("first", "stop")[0], 0, "`stop`")
+        expect(earlier.wait(timeout=10), -signal.SIGTERM, "exit status of the server")
+    finally:
+        earlier.kill()
+        earlier.wait()
+
+
+# Ending takes a crashed simulator a moment, in which it has no command line any more, but still
+# its port. That is not a stranger, for whom the GPU would be left alone for five minutes.
+def test_a_server_that_is_just_ending_is_waited_for(machine):
+    ending = subprocess.Popen([sys.executable, "-c", f"""if True:
+        import socket, time
+        listener = socket.create_server(("127.0.0.1", {machine.port}))
+        time.sleep(2)"""])
+    try:
+        wait_until(lambda: is_listening(machine.port))
+        expect(machine.manage("first", "ensure", "--gpu", "0", "--force")[0], 0, "`ensure`")
+        expect(len(machine.servers()), 1, "servers")
+    finally:
+        ending.kill()
+        ending.wait()
+
+
+def is_listening(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return False
+    return True
 
 
 # KEEP_CARLA_SERVERS=1 leaves the servers up for the next run of the same campaign.

@@ -639,11 +639,15 @@ agents. **None of them has run on a cluster yet.**
 - **Finished results stay finished.** An evaluator that died or hung after its last route, while it let go
   of the simulator, turned a complete job into a failed one. And while the evaluator of an earlier attempt
   still held the lock of its job, no worker was given any job; that job is now passed over. An evaluation that
-  outlived its worker is ended at its time limit also if the next run has no worker on its GPU.
+  outlived its worker is ended at its time limit also if the next run has no worker on its GPU, or if it
+  hangs in the start of its container.
 - **Several campaigns on one computer.** Two campaigns with the same ports used and ended each other's
-  CARLA servers. Every server now carries the state directory of its campaign. If a port belongs to
-  another program, the GPU is parked and the message says to set `BASE_RPC_PORT`, which generated SLURM
-  jobs now follow. `CARLA_ADOPT_SERVERS=1` allows a server that was started by hand.
+  CARLA servers, and the stall watchdog ended every evaluation and every server on its port. Servers and
+  evaluations now carry the state directory of their campaign, and the watchdog ends only the evaluation
+  that it watches. If a port belongs to another program, the GPU is parked and the message says to set
+  `BASE_RPC_PORT`, which generated SLURM jobs now follow. That holds as well for a campaign that had a
+  server of its own on this port before. `CARLA_ADOPT_SERVERS=1` allows a server that was started by hand;
+  `stop` leaves it up.
 - **Start and stop.** A stop request during the start-up could get lost. `stop` cancelled a `salloc`
   session in which an earlier `start --local` had ended, and did not find a job that SLURM had put back in
   its queue. `start` now refuses settings that are not numbers, and hands on those that used to stay on the

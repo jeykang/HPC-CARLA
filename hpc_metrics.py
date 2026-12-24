@@ -110,6 +110,12 @@ def visible_gpu_device(ordinal, env=None):
     return str(ordinal)
 
 
+# In the environment of every CARLA server and evaluator: the state directory of the
+# campaign that started it. Two campaigns on one machine take the same ports unless
+# they are told otherwise, so a port does not say whose a process is.
+CAMPAIGN_ENV = "HPC_CARLA_CAMPAIGN"
+
+
 def running_evaluators():
     """{pid: argv} of the leaderboard evaluators on this node.
 
@@ -140,6 +146,14 @@ def evaluators_on_port(rpc):
     want = str(rpc)
     return {pid: argv for pid, argv in running_evaluators().items()
             if "--port=" + want in argv or ("--port", want) in zip(argv, argv[1:])}
+
+
+def evaluators_of(job_dir):
+    """Those of them that write to this job directory, with the shell wrappers around
+    the evaluator: they are all there is while its container starts."""
+    checkpoint = re.compile(r"--checkpoint[ =][\\'\"]*" + re.escape(os.path.join(job_dir, "results.json"))
+                            + r"($|[\\'\"\s])")
+    return {pid: argv for pid, argv in running_evaluators().items() if checkpoint.search(" ".join(argv))}
 
 
 def kill_evaluators(pids):

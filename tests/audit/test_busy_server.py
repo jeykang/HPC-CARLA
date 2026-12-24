@@ -184,17 +184,17 @@ def test_reclaim_does_not_end_the_next_attempt(node, monkeypatch):
 
     earlier = node.leave_one_running()
     node.started(earlier, 3800)
-    look = manage_continuous.running_evaluators
+    look = manage_continuous.evaluators_of
 
-    def restarted_meanwhile():
+    def restarted_meanwhile(job_dir):
         jobs = read_jobs(node.manager.queue_file)
         for job in jobs:
             if job["id"] == earlier["id"]:
                 job.update(attempt_id="the next one", start_time=datetime.utcnow().isoformat() + "Z")
         write_jobs(node.manager.queue_file, jobs)
-        return look()
+        return look(job_dir)
 
-    monkeypatch.setattr(manage_continuous, "running_evaluators", restarted_meanwhile)
+    monkeypatch.setattr(manage_continuous, "evaluators_of", restarted_meanwhile)
     node.manager.reclaim_stale(0)
     expect(node.manager._attempt_is_live(earlier), True, "evaluation of the next attempt")
 
@@ -231,14 +231,36 @@ def test_evaluations_of_other_campaigns_are_waited_for_but_never_ended(node, mon
     expect(node.manager.run_next_job(port=node.port), 0, "exit status once the server is free")
 
 
-# An evaluator is not visible in /proc while its container starts, but its job's
-# lock is held. A lock that is never released (a failed node) must not keep the
-# GPU idle for the rest of the run.
+# With a container that never starts there was no evaluator to be found and ended, only the
+# shells around it. They held the job's lock, so the job could not be run again.
+def test_an_evaluation_that_hangs_in_its_container_start_is_ended_too(node, monkeypatch):
+    import hpc_metrics
+
+    def starting():
+        return [job for job in read_jobs(node.manager.queue_file) if job["status"] == "running"
+                and hpc_metrics.evaluators_of(node.manager._output_dir(job))]
+
+    monkeypatch.setenv("EVAL_CMD_TEMPLATE", f"sleep 60; {os.environ['EVAL_CMD_TEMPLATE']}")
+    worker = node.run()
+    try:
+        wait_until(starting)
+    finally:
+        worker.kill()
+        worker.wait()
+    (job,) = starting()
+    expect(hpc_metrics.evaluators_on_port(node.port), {}, "evaluators that have started")
+    node.started(job, 3800)
+    expect(node.manager.reclaim_stale(0), (0, 1), "jobs reclaimed as completed and as pending")
+
+
+# An evaluator is not visible in /proc from another node, but its job's lock is
+# held. A lock that is never released (a failed node) must not keep the GPU idle
+# for the rest of the run.
 def test_a_held_job_lock_is_enough_until_the_time_limit(node, monkeypatch):
     import manage_continuous
 
     monkeypatch.setattr(manage_continuous, "evaluators_on_port", lambda port: {})
-    monkeypatch.setattr(manage_continuous, "running_evaluators", dict)
+    monkeypatch.setattr(manage_continuous, "evaluators_of", lambda job_dir: {})
     earlier = node.leave_one_running()
     expect(node.manager.run_next_job(port=node.port), 3, "exit status while the lock is held")
     expect(len(node.drives()), 1, "evaluations started on the server")

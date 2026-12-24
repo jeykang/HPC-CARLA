@@ -235,6 +235,7 @@ def test_no_boot_after_unkillable_server_loses_rpc(tmp_path, server, monkeypatch
     monkeypatch.setattr(server, "is_port_open", lambda *_: False)
     monkeypatch.setattr(server, "_pids_on_port", lambda *_: [999999])
     monkeypatch.setattr(server.os, "getpgid", lambda pid: pid)
+    server._write_state({"servers": {"0": {"gpu": 0, "rpc_port": 2000, "tm_port": 7000, "pid": 999999}}})
     sigs = []
     monkeypatch.setattr(server.os, "killpg", lambda _pid, sig: sigs.append(sig))
     monkeypatch.setattr(server, "_find_gpucomp", lambda: None)
@@ -300,6 +301,7 @@ def test_wedged_incumbent_is_isolated_on_startup(server, monkeypatch):
     ticks = itertools.count(0, 10)
     monkeypatch.setattr(server, "is_port_open", lambda *args: True)
     monkeypatch.setattr(server, "_pids_on_port", lambda rpc: [111])
+    server._write_state({"servers": {"0": {"gpu": 0, "rpc_port": 2000, "tm_port": 7000, "pid": 111}}})
     monkeypatch.setattr(server, "_proc_state", lambda pid: "D")
     monkeypatch.setattr(server.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(server.time, "time", lambda: next(ticks))
@@ -311,9 +313,7 @@ def test_wedged_incumbent_is_isolated_on_startup(server, monkeypatch):
     )
     assert server._wedged_pid_on_port(2000) == 111
     server.start_pool([0], 2000, 100, 5000)
-    expect(
-        server._park_path(0).exists(), True, "worker-visible isolation of the surviving D-state owner"
-    )
+    assert "unkillable CARLA" in server._park_path(0).read_text(), "worker-visible isolation of the D-state owner"
 
 
 # Audit #10: simultaneous starts must retain both registry entries and stop targets.
@@ -359,7 +359,7 @@ def test_concurrent_starts_retain_every_server(server):
                 child.kill()
             child.join()
     registered = set(server._read_state()["servers"])
-    with patch.object(server, "_kill_gpu_server") as stop:
+    with patch.object(server, "_kill_gpu_server") as stop, patch.object(server, "_servers_on_port", return_value=([1], {})):
         server.stop_pool()
     expect(
         (registered, {call.args[0] for call in stop.call_args_list}),

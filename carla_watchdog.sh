@@ -13,9 +13,9 @@
 #   currently running on THIS GPU, to its dataset directory or to its stage on
 #   this node (sensor_stager.py), or the agent notes that it could not write any
 #   (consolidated_agent.py). If neither happens for WATCHDOG_STALL
-#   seconds, it kills the stuck Leaderboard client and CARLA server for this
-#   GPU's port and writes the restart flag that persistent_carla_worker.sh
-#   already consumes, which brings up a fresh server and moves on.
+#   seconds, it writes the restart flag that persistent_carla_worker.sh
+#   already consumes and kills the stuck evaluation. The worker then brings
+#   up a fresh server and moves on.
 #
 # Why "data growth" instead of log timestamps:
 #   Long routes on big maps can be quiet in the logs for minutes while still
@@ -83,7 +83,7 @@ mine = [j for j in q.get('jobs', []) if j.get('status') == 'running'
 for j in sorted(mine, key=lambda j: str(j.get('start_time') or ''))[-1:]:
     agent = str(j.get('agent', ''))
     route = str(j.get('route', ''))
-    stem = route[:-4] if route.endswith('.xml') else route
+    stem = os.path.splitext(os.path.basename(route))[0]
     try:    wlabel = "weather_%d" % int(j.get('weather', 0))
     except Exception: wlabel = "weather_%s" % j.get('weather', 0)
     try:    mlabel = "map_%02d" % int(j.get('town'))
@@ -141,13 +141,20 @@ while true; do
   age=$(( now - last_change ))
   if (( age > WATCHDOG_STALL )); then
     echo "[watchdog] $(date -u +%FT%TZ) STALL: no new data for ${age}s on gpu${GPU_ID} (job dir: $sp) -> restarting CARLA" | tee -a "$log"
-    # Kill the stuck Leaderboard client and CARLA server for THIS GPU's port so
-    # the worker's `manage_continuous.py run` returns and re-ensures CARLA.
-    pkill -9 -f "leaderboard_evaluator.*--port[ =]${RPC_PORT}($|[^0-9])" 2>/dev/null || true
-    pkill -9 -f "carla-rpc-port=${RPC_PORT}($|[^0-9])" 2>/dev/null || true
-    # The flag makes the worker replace the server even if the kill above missed
-    # it and its port still answers (ensure --force); its text is the reason logged.
+    # The flag makes the worker replace the server even if its port still answers
+    # (ensure --force); its text is the reason logged. It has to be there when the
+    # worker's `manage_continuous.py run` returns.
     echo "watchdog: no new data for ${age}s" > "$STATE_DIR/restart/${NODE_NAME}_gpu${GPU_ID}.restart" || true
+    # Only the evaluation of this job is ended. The port does not say whose a process is:
+    # another campaign can have it by now.
+    python3 - "$PROJECT_ROOT" "$sp" <<'PY' 2>&1 | tee -a "$log"
+import sys
+sys.path.insert(0, sys.argv[1])
+from hpc_metrics import evaluators_of, kill_evaluators
+pids = sorted(evaluators_of(sys.argv[2]))
+kill_evaluators(pids)
+print("[watchdog] ended the evaluation, pid(s) %s" % pids if pids else "[watchdog] found no evaluation of this job")
+PY
     last_change=$(date +%s)
     sleep "$WATCHDOG_COOLDOWN"
   fi

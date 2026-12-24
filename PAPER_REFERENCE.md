@@ -1716,10 +1716,13 @@ either. The same time limits a run in which nothing moves although workers are l
 ended, and none within its own time limit is running. An evaluator in uninterruptible sleep, for example,
 cannot be ended; it keeps the lock of its job, and every worker passes that job over.
 
-**Servers of other campaigns (2026-12-24).** Every server carries the state directory of its campaign in its
-environment (`HPC_CARLA_CAMPAIGN`). A campaign neither uses nor ends a server of another one, nor a program
-that it did not start; the GPU is then parked, and the message asks for another `BASE_RPC_PORT`. Before, two
-campaigns on one node with the default ports drove in the same simulations.
+**Servers of other campaigns (2026-12-24).** Every server and every evaluation carries the state directory of
+its campaign in its environment (`HPC_CARLA_CAMPAIGN`). A campaign neither uses nor ends a server of another
+one, nor a program that it did not start, not even on a port where an earlier run of it had a server; the GPU
+is then parked, and the message asks for another `BASE_RPC_PORT`. The stall watchdog ends the evaluation of
+the job that it watches, found by the directory it writes to, and leaves the server to the worker. Before, two
+campaigns on one node with the default ports drove in the same simulations, and the watchdog killed whatever
+had its port.
 
 **Agent that cannot drive (2026-12-23).** The rule above let one broken agent end a run. Its jobs fail
 within seconds and do not count towards its coverage quota, so its next job always came first and

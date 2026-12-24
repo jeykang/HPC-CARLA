@@ -12,8 +12,8 @@ Commands:
 """
 
 import fcntl
-from hpc_metrics import (append_event, evaluators_on_port, find_gpucomp, iso_now, kill_evaluators, setting,
-                         visible_gpu_device)
+from hpc_metrics import (CAMPAIGN_ENV, append_event, evaluators_on_port, find_gpucomp, iso_now, kill_evaluators,
+                         setting, visible_gpu_device)
 import os, sys, json, time, socket, signal, subprocess, argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -23,6 +23,7 @@ STATE_DIR    = Path(os.environ.get("STATE_DIR", PROJECT_ROOT / "collection_state
 LOG_DIR      = Path(os.environ.get("LOG_DIR", PROJECT_ROOT / "logs"))
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+THIS_CAMPAIGN = str(STATE_DIR.resolve())
 
 DEFAULT_BASE      = setting("BASE_RPC_PORT", 2000)
 DEFAULT_SPACING   = setting("PORT_SPACING", 100)
@@ -92,44 +93,66 @@ def _pids_on_port(rpc: int) -> List[int]:
             pass
     return pids
 
-# In the environment of every server: the state directory of the campaign it belongs to.
-CAMPAIGN_ENV = "HPC_CARLA_CAMPAIGN"
+def _campaign_of(pid: int) -> Optional[str]:
+    """State directory of the campaign that started this server or evaluator. None if it
+    does not say: started by hand, or not readable."""
+    key = CAMPAIGN_ENV.encode() + b"="
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            return next((os.fsdecode(v[len(key):]) for v in f.read().split(b"\0") if v.startswith(key)), None)
+    except OSError:
+        return None
 
-def _campaigns_on_port(rpc: int) -> set:
-    """State directories of the campaigns that started the servers with this RPC port.
-    A server that does not say so (started by hand, or not readable) is left out."""
-    found, key = set(), CAMPAIGN_ENV.encode() + b"="
+def _servers_on_port(gpu_id: int, rpc: int, adopted: bool = True) -> Tuple[List[int], Dict[int, Optional[str]]]:
+    """The processes with this RPC port: the pids of this campaign's own server, and the
+    others with the campaign that they belong to (None: nobody knows).
+
+    A server is one process group. It is ours if one of its processes says so, or if it
+    does not say and is the group that we started last for this GPU. The port alone
+    proves nothing: the server on record may have ended long ago. With
+    CARLA_ADOPT_SERVERS=1 a server that was started by hand counts as ours, too, but
+    not where `adopted` is False.
+    """
+    groups: Dict[int, List[int]] = {}
     for pid in _pids_on_port(rpc):
         try:
-            with open(f"/proc/{pid}/environ", "rb") as f:
-                found.update(os.fsdecode(v[len(key):]) for v in f.read().split(b"\0") if v.startswith(key))
+            groups.setdefault(os.getpgid(pid), []).append(pid)
         except OSError:
-            pass
-    return found
-
-def _other_campaign(rpc: int) -> Optional[str]:
-    """State directory of another campaign whose server has this RPC port, else None.
-    Two campaigns on one machine use the same ports unless they are told otherwise."""
-    campaigns = _campaigns_on_port(rpc)
-    return None if str(STATE_DIR.resolve()) in campaigns else min(campaigns, default=None)
+            pass                    # it has just ended
+    record = (_read_state().get("servers") or {}).get(str(gpu_id)) or {}
+    adopt = adopted and os.environ.get("CARLA_ADOPT_SERVERS") == "1"
+    ours, others = [], {}
+    for group, pids in groups.items():
+        campaign = next(filter(None, map(_campaign_of, pids)), None)
+        if (campaign == THIS_CAMPAIGN if campaign
+                else adopt or (record.get("pid"), record.get("rpc_port")) == (group, rpc)):
+            ours += pids
+        else:
+            others.update(dict.fromkeys(pids, campaign))
+    return ours, others
 
 def _stranger_on_port(gpu_id: int, rpc: int) -> Optional[str]:
-    """Why the server that answers on this port must not be used, None if it may be.
+    """Why this campaign must leave the RPC port alone, None if it may use it: nothing is
+    there, or our own server.
 
     Two evaluations on one server drive in the same simulation and tick it both, which
-    spoils the results of both. So a listener is used only if it says that it belongs
-    to this campaign, or is on record here. CARLA_ADOPT_SERVERS=1 also uses one that
-    was started by hand.
+    spoils the results of both. Two campaigns on one machine take the same ports unless
+    they are told otherwise.
     """
-    campaigns = _campaigns_on_port(rpc)
-    if str(STATE_DIR.resolve()) in campaigns:
-        return None
-    if campaigns:
-        return f"rpc port {rpc} belongs to the campaign in {min(campaigns)}"
-    record = (_read_state().get("servers") or {}).get(str(gpu_id)) or {}
-    if record.get("rpc_port") == rpc or os.environ.get("CARLA_ADOPT_SERVERS") == "1":
-        return None
-    return f"rpc port {rpc} is used by a program that this campaign did not start"
+    patience = time.time() + 5
+    while True:
+        ours, others = _servers_on_port(gpu_id, rpc)
+        if others:
+            campaign = min(filter(None, others.values()), default=None)
+            if campaign:
+                return f"rpc port {rpc} belongs to the campaign in {campaign}"
+        elif ours or not is_port_open("127.0.0.1", rpc) or os.environ.get("CARLA_ADOPT_SERVERS") == "1":
+            return None
+        elif time.time() < patience:
+            # A server that is just ending has lost its command line, but still has its socket.
+            time.sleep(0.3)
+            continue
+        return f"rpc port {rpc} is used by a program that this campaign did not start"
 
 def _leave_to_stranger(gpu_id: int, why: str) -> int:
     _park_gpu(gpu_id, f"{why}; set BASE_RPC_PORT to a free range")
@@ -165,17 +188,17 @@ def _wedged_pid_on_port(rpc: int) -> Optional[int]:
             return None
     return suspects[0]
 
-def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0) -> bool:
-    """Kill any server bound to this GPU's RPC port and wait for the port to
-    free. A segfaulted CARLA can leave a child holding GPU memory or the socket;
-    relaunching over it makes the new server's GL init crash (the unrecoverable
-    crash-loop). Matches only this port, so sibling GPUs are untouched."""
-    if not _pids_on_port(rpc) and not is_port_open("127.0.0.1", rpc):
-        return True
-    if _other_campaign(rpc):
-        return False
+def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0, adopted: bool = True) -> bool:
+    """Kill our server on this GPU's RPC port and wait for the port to free. True if
+    nobody has the port then. A segfaulted CARLA can leave a child holding GPU memory or
+    the socket; relaunching over it makes the new server's GL init crash (the
+    unrecoverable crash-loop). Matches only this port, so sibling GPUs are untouched,
+    and only our own processes there (`adopted`: see _servers_on_port)."""
+    def our_pids():
+        return _servers_on_port(gpu_id, rpc, adopted)[0]
+
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        pids = _pids_on_port(rpc)
+        pids = our_pids()
         if not pids:
             break
         for pid in pids:
@@ -185,7 +208,7 @@ def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0) -> bool:
                 try: os.kill(pid, sig)
                 except Exception: pass
         deadline = time.time() + grace
-        while time.time() < deadline and _pids_on_port(rpc):
+        while time.time() < deadline and our_pids():
             time.sleep(0.3)
     t = time.time() + 5
     while time.time() < t and is_port_open("127.0.0.1", rpc):
@@ -194,13 +217,13 @@ def _kill_gpu_server(gpu_id: int, rpc: int, grace: float = 6.0) -> bool:
     # uninterruptible (D) state on the GPU driver — it will never die, and left
     # running it drags the whole node to a "Kill task failed" drain at teardown.
     # Park the GPU so the worker stops assigning jobs; a later clean boot clears it.
-    survivors = _pids_on_port(rpc)
+    survivors, others = _servers_on_port(gpu_id, rpc, adopted)
     if survivors:
         _park_gpu(gpu_id, f"unkillable CARLA on rpc {rpc}: pids {survivors} survived SIGKILL")
         print(f"[server_manager] gpu{gpu_id}: PARKED — pids {survivors} on rpc {rpc} survived "
               f"SIGKILL (wedged GPU driver); not assigning further jobs", file=sys.stderr, flush=True)
 
-    return not survivors and not is_port_open("127.0.0.1", rpc)
+    return not survivors and not others and not is_port_open("127.0.0.1", rpc)
 
 def _wait_healthy(rpc: int, pid: Optional[int], timeout: int) -> bool:
     """Healthy = the RPC port opens AND the process is still alive a few seconds
@@ -353,7 +376,7 @@ def _container_env_for_gpu(gpu_id: int) -> Dict[str, str]:
     # The worker's ordinal is not always the device index (see visible_gpu_device).
     device = visible_gpu_device(gpu_id)
     env.update({
-        CAMPAIGN_ENV: str(STATE_DIR.resolve()),
+        CAMPAIGN_ENV: THIS_CAMPAIGN,
         "SINGULARITYENV_CUDA_VISIBLE_DEVICES": device,
         "SINGULARITYENV_NVIDIA_VISIBLE_DEVICES": device,
         "SINGULARITYENV_SDL_VIDEODRIVER": "offscreen",
@@ -523,7 +546,10 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
 
     idle_only:    leave a server whose evaluator is still running (an in-flight
                   job may finish; the caller is told which servers stayed up).
-    kill_clients: end those evaluators first, then stop every server.
+    kill_clients: end this campaign's evaluators first, then stop every server.
+
+    Our record can be an old one, and somebody else have the port by now. Only what this
+    campaign has started is ended: not a server that it was allowed to use, either.
 
     Returns the GPUs whose server was left up for its evaluator, and those whose
     server could not be stopped.
@@ -537,20 +563,23 @@ def stop_pool(idle_only: bool = False, kill_clients: bool = False) -> Tuple[List
         gpu = rec.get("gpu")
         try:
             gpu, rpc = int(rec["gpu"]), int(rec["rpc_port"])
-            if _other_campaign(rpc):
-                continue        # our record is an old one; the port has been given to another campaign since
             clients = _evaluator_pids_on_port(rpc) if (idle_only or kill_clients) else []
-            if clients and kill_clients:
-                print(f"[server_manager] gpu{gpu}: ending evaluator pid(s) {clients} on rpc {rpc}", flush=True)
-                kill_evaluators(clients)
-                clients = []
-            if clients:
+            if kill_clients:
+                # One that does not say whose it is belongs to the server it drives on.
+                unsaid = None if clients and _stranger_on_port(gpu, rpc) else THIS_CAMPAIGN
+                clients = [pid for pid in clients if (_campaign_of(pid) or unsaid) == THIS_CAMPAIGN]
+                if clients:
+                    print(f"[server_manager] gpu{gpu}: ending evaluator pid(s) {clients} on rpc {rpc}", flush=True)
+                    kill_evaluators(clients)
+            if not _servers_on_port(gpu, rpc, adopted=False)[0]:
+                continue            # it has ended already
+            if clients and idle_only:
                 print(f"[server_manager] gpu{gpu}: evaluator pid(s) {clients} still running on rpc {rpc}; "
                       f"server left up", flush=True)
                 in_use.append(gpu)
                 continue
-            # A port that stays open without a process of ours belongs to another program.
-            if _kill_gpu_server(gpu, rpc) is False and _pids_on_port(rpc):
+            if (not _kill_gpu_server(gpu, rpc, adopted=False)
+                    and _servers_on_port(gpu, rpc, adopted=False)[0]):
                 failed.append(gpu)
         except Exception as exc:
             print(f"[server_manager] gpu{gpu}: could not stop its server: {exc}", file=sys.stderr, flush=True)
@@ -563,15 +592,15 @@ def health() -> int:
     servers = state.get("servers") or {}
     for k, rec in sorted(servers.items(), key=lambda kv: int(kv[0])):
         rpc = rec.get("rpc_port")
-        ok  = is_port_open("127.0.0.1", rpc)
-        print(f"gpu{k}: rpc={rpc} tm={rec.get('tm_port')} pid={rec.get('pid')} {'OK' if ok else 'DOWN'}")
+        how = _stranger_on_port(int(k), rpc) or ("OK" if is_port_open("127.0.0.1", rpc) else "DOWN")
+        print(f"gpu{k}: rpc={rpc} tm={rec.get('tm_port')} pid={rec.get('pid')} {how}")
     return 0
 
 def ensure(gpu_id: int, base: int, spacing: int, tm_off: int, force: bool = False) -> int:
     rpc, tm = _derive_ports(gpu_id, base, spacing, tm_off)
-    other = _other_campaign(rpc)
-    if other:
-        return _leave_to_stranger(gpu_id, f"rpc port {rpc} belongs to the campaign in {other}")
+    why = _stranger_on_port(gpu_id, rpc)
+    if why:                         # also if a restart is asked for: that is about our own server
+        return _leave_to_stranger(gpu_id, why)
     # Trust an existing listener -- UNLESS the process behind it is wedged
     # (uninterruptible D-state / zombie). An open socket does not mean the GPU is
     # alive: a wedged server keeps its port open while the next job hangs on it, and
@@ -585,9 +614,6 @@ def ensure(gpu_id: int, base: int, spacing: int, tm_off: int, force: bool = Fals
         print(f"[server_manager] gpu{gpu_id}: restart requested; replacing the server on rpc {rpc}",
               flush=True)
     elif is_port_open("127.0.0.1", rpc):
-        why = _stranger_on_port(gpu_id, rpc)
-        if why:
-            return _leave_to_stranger(gpu_id, why)
         wedged = _wedged_pid_on_port(rpc)
         if wedged is None:
             _clear_park(gpu_id)

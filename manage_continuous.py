@@ -23,8 +23,8 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Any
 
-from hpc_metrics import (append_event, evaluators_on_port, find_gpucomp, kill_evaluators, running_evaluators,
-                         setting as _setting, visible_gpu_device)
+from hpc_metrics import (CAMPAIGN_ENV, append_event, evaluators_of, evaluators_on_port, find_gpucomp,
+                         kill_evaluators, running_evaluators, setting as _setting, visible_gpu_device)
 from tools.attempt_history import attempt_key
 from tools.route_difficulty import DifficultyModel
 try:
@@ -746,12 +746,11 @@ class ContinuousManager:
         late = _late()
         if not late:
             return
-        evaluators = running_evaluators()
+        evaluators = {attempt: sorted(evaluators_of(self._output_dir(j))) for attempt, j in late.items()}
         still_late = _late()       # if so, none of the evaluators belongs to a newer attempt
         ended = []
         for attempt, j in late.items():
-            checkpoint = os.path.join(self._output_dir(j), 'results.json')
-            pids = sorted(pid for pid, argv in evaluators.items() if checkpoint in argv)
+            pids = evaluators[attempt]
             if pids and attempt in still_late:
                 print(f"Job {j['id']} has run beyond its time limit (since {j.get('start_time')}) and its worker "
                       f"is gone; ending evaluator pid(s) {pids}", file=sys.stderr)
@@ -1577,6 +1576,7 @@ class ContinuousManager:
             'ROUTES':               str(routes_file),
             'HPC_CARLA_AGENT_NAME': str(agent_name),
             'HPC_CARLA_JOB_ID':     str(job['id']),
+            CAMPAIGN_ENV:           str(self.state_dir.resolve()),
         })
 
         # --- Reproducibility: fixed, recorded seeds ---
@@ -1646,7 +1646,7 @@ class ContinuousManager:
             'WEATHER_INDEX','WEATHER_PRESET',
             'CARLA_HOST','CARLA_PORT','TM_PORT',
             'SAVE_PATH','CHECKPOINT_ENDPOINT',
-            'ROUTES','HPC_CARLA_AGENT_NAME','HPC_CARLA_JOB_ID',
+            'ROUTES','HPC_CARLA_AGENT_NAME','HPC_CARLA_JOB_ID',CAMPAIGN_ENV,
             'HPC_CARLA_STAGE_ROOT','CUDA_VISIBLE_DEVICES'
         ])
 
