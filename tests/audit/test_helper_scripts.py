@@ -12,11 +12,10 @@ import threading
 import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from audit_support import ROOT, expect, wait_until
+from audit_support import ROOT, expect, spawn, wait_until
 
 TEAM_CODE = ROOT / "leaderboard/team_code"
 
@@ -195,8 +194,39 @@ def test_srun_stand_in_takes_options(stand_ins, monkeypatch):
     script = 'echo "$SLURM_PROCID $CUDA_VISIBLE_DEVICES $1"'
     result = run("srun", "--nodes=2", "--ntasks-per-node=1", "bash", "-c", script, "_", "a b")
     expect((result.returncode, result.stdout), (0, "0 2,5 a b\n"), "one task")
+    for tasks in (["--ntasks=2", "--ntasks-per-node=1"], ["--ntasks-per-node", "1", "-n", "2"]):     # one on each node
+        result = run("srun", "--nodes=2", *tasks, "bash", "-c", script, "_", "a b")
+        expect((result.returncode, result.stdout), (0, "0 2,5 a b\n"), f"the task of this node with {tasks}")
     result = run("srun", "-N", "1", "-n3", "--label", "--", "bash", "-c", script + "; exit $SLURM_PROCID", "_", "x")
     expect((result.returncode, sorted(result.stdout.splitlines())), (2, ["0 2 x", "1 5 x", "2 2 x"]), "three tasks")
+
+
+# A type without a number ended sbatch with "a100: unbound variable", and of several types only
+# the last one counted. There is one machine, however many nodes are asked for.
+@pytest.mark.parametrize("asked, gpus", [
+    ("--gpus-per-node=4", 4), ("--gpus-per-node=a100", 1), ("--gpus-per-node=a100:2,3090:1", 3), ("--gpus-per-node=3090:08", 8),
+    ("--gres=gpu:a100", 1), ("--gres=nvme:1,gpu:a100:2,gpu:1", 3)])
+def test_sbatch_stand_in_counts_the_gpus(stand_ins, asked, gpus):
+    script, told = stand_ins / "job.sh", stand_ins / "told"
+    script.write_text(f"#!/bin/bash\n#SBATCH {asked}\n#SBATCH --nodes=2\n"
+                      f'echo "$SLURM_GPUS_ON_NODE $SLURM_GPU_LIST $SLURM_JOB_NUM_NODES $SLURM_NNODES" > {told}\n')
+    result = run("sbatch", script, cwd=stand_ins)
+    expect((result.returncode, result.stderr), (0, ""), "exit status and errors of sbatch")
+    wait_until(lambda: told.exists() and told.read_text())
+    expect(told.read_text().split(), [str(gpus), ",".join(map(str, range(gpus))), "1", "1"], "GPUs, their list, nodes")
+
+
+# sbatch looked at the process of a job that had ended by then, and printed an error for it.
+# Without --error, the errors of a job went to a file of their own.
+def test_stand_ins_with_a_job_that_ends_at_once(stand_ins, monkeypatch):
+    executable(stand_ins / "bin/awk", f'#!/bin/bash\nsleep 0.3\nexec {shutil.which("awk")} "$@"\n')
+    monkeypatch.setenv("PATH", f"{stand_ins}/bin:{os.environ['PATH']}")
+    (stand_ins / "job.sh").write_text("#!/bin/bash\necho text\necho error >&2\n")
+    result = run("sbatch", "job.sh", cwd=stand_ins)
+    expect((result.returncode, result.stderr), (0, ""), "exit status and errors of sbatch")
+    job = result.stdout.split()[-1]
+    expect((stand_ins / f"slurm-{job}.out").read_text(), "text\nerror\n", "output of the job")
+    expect((run("squeue", "-h").stdout, run("scancel", job).returncode), ("", 1), "running jobs, status of scancel")
 
 
 # ----------------------------------------------------------------- starting over
@@ -226,9 +256,9 @@ exit "$status"
     return tmp_path
 
 
-def start_over(checkout):
+def start_over(checkout, **exported):
     environment = {k: v for k, v in os.environ.items() if k not in ("PROJECT_ROOT", "STATE_DIR", "DATASET_DIR", "LOG_DIR")}
-    environment["PATH"] = f"{checkout}/bin:{os.environ['PATH']}"
+    environment.update(exported, PATH=f"{checkout}/bin:{os.environ['PATH']}")
     result = run("bash", checkout / "ref.sh", env=environment)
     calls = checkout / "calls"
     return result, calls.read_text().splitlines() if calls.exists() else []
@@ -249,8 +279,24 @@ def test_starting_over_waits_until_slurm_says_that_the_job_has_ended(checkout):
     assert not (checkout / "dataset").exists() or not list((checkout / "dataset").iterdir()), result.stdout
 
 
+# A plain `stop` would let it finish, and `reset` then refuses.
+def test_starting_over_ends_the_evaluations_of_this_checkout(checkout, monkeypatch):
+    monkeypatch.setenv("HPC_CARLA_CAMPAIGN", str((checkout / "collection_state").resolve()))
+    evaluation = spawn([sys.executable, "-c", "import time; time.sleep(60)", "leaderboard_evaluator.py", "--port", "1"])
+    monkeypatch.delenv("HPC_CARLA_CAMPAIGN")
+    try:
+        start_over(checkout)
+        expect(evaluation.wait(timeout=10), -signal.SIGKILL, "exit status of the evaluation")
+    finally:
+        evaluation.kill()
+        evaluation.wait()
+
+
 # `stop` lets running evaluations finish. Their folders were deleted, and then `reset` refused.
-def test_starting_over_deletes_nothing_under_a_running_evaluation(checkout):
+# With another campaign selected in the shell, that one was stopped and reset, and the folders
+# of this checkout were deleted under its own run.
+@pytest.mark.parametrize("another_one_selected", [False, True])
+def test_starting_over_deletes_nothing_under_a_running_evaluation(checkout, another_one_selected):
     from manage_continuous import ContinuousManager
 
     manager = ContinuousManager(checkout / "collection_state")
@@ -258,9 +304,12 @@ def test_starting_over_deletes_nothing_under_a_running_evaluation(checkout):
     queue = json.loads(manager.queue_file.read_text())
     queue["jobs"][0].update(status="running", node="node-B", gpu=0)
     manager.queue_file.write_text(json.dumps(queue))
+    other = checkout / "another campaign"
+    selected = {name: str(other / name.lower()) for name in ("PROJECT_ROOT", "STATE_DIR", "LOG_DIR", "DATASET_DIR")}
     with manager._attempt_lock(queue["jobs"][0]["id"]) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        result, calls = start_over(checkout)
+        result, calls = start_over(checkout, **(selected if another_one_selected else {}))
+    expect(other.exists(), False, "another campaign touched")
     assert result.returncode != 0 and "Cannot reset while workers own running jobs" in result.stderr, result.stderr
     expect(calls, [], "calls of SLURM")
     assert (checkout / "dataset/tcp/results.json").exists() and (checkout / "logs").exists(), "results of the running campaign"

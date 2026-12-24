@@ -3,6 +3,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+# The campaign of this checkout, not one that the shell has selected: its results would be deleted
+# under it, and the other one ended.
+unset PROJECT_ROOT STATE_DIR LOG_DIR DATASET_DIR
+
 #disable metrics
 export HPC_CARLA_SERVER_METRICS=0 HPC_CARLA_WRITE_RUN_META=0 HPC_CARLA_WRITE_STATIC_INFO=0 HPC_CARLA_DISABLE_METRICS_DAEMON=1
 

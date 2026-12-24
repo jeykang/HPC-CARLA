@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Stand-in for SLURM's srun on one machine. Starts --ntasks (or --ntasks-per-node) copies of
+# Stand-in for SLURM's srun on one machine. Starts --ntasks-per-node (or --ntasks) copies of
 # the command here, one if neither is given; other options have no meaning on one machine.
 set -uo pipefail
 tasks=1
+here=""
 while (( $# )); do
   case "$1" in
     --) shift; break ;;
-    -n|--ntasks|--ntasks-per-node) tasks="$2"; shift ;;
-    --ntasks=*|--ntasks-per-node=*) tasks="${1#*=}" ;;
+    -n|--ntasks) tasks="$2"; shift ;;
+    --ntasks=*) tasks="${1#*=}" ;;
+    --ntasks-per-node) here="$2"; shift ;;
+    --ntasks-per-node=*) here="${1#*=}" ;;
     -n[0-9]*) tasks="${1#-n}" ;;
     # options whose value is the next word; the rest are switches or have it attached
     -[ApqtJoeNcwxD]|--account|--partition|--qos|--time|--job-name|--output|--error|--nodes|--cpus-per-task|--nodelist|--exclude|--chdir|--gres|--gpus-per-node|--mem) shift ;;
@@ -17,6 +20,7 @@ while (( $# )); do
   shift
 done
 (( $# )) || { echo "srun: error: no command" >&2; exit 1; }
+tasks="${here:-$tasks}"
 
 IFS=',' read -ra devices <<< "${SLURM_GPU_LIST:-}"
 if (( tasks == 1 )); then
