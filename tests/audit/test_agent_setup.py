@@ -86,6 +86,14 @@ def test_checkpoint_that_fits_is_loaded_without_a_word(capsys):
     expect(capsys.readouterr().out, "", "output")
 
 
+# InterFuser's own agent builds the same network and loads the same file strictly.
+def test_interfusers_checkpoint_has_to_fit():
+    config = yaml.safe_load((ROOT / "leaderboard/team_code/configs/interfuser.yaml").read_text())
+    options = next(step["args"] for step in config["pipeline"] if step["class"] == "TorchModelRunner")
+    with pytest.raises(RuntimeError, match="Missing"):
+        load_checkpoint({"encoder": 1, "neck": 2}, strict=options["strict"])
+
+
 # ------------------------------------------------------------- the agent's class
 
 

@@ -289,7 +289,7 @@ pipeline:
       checkpoint_state_dict_key: state_dict
       device: cuda
       eval_mode: true
-      strict: false
+      strict: true        # as the original loads it
       no_grad: true
       inputs:
         rgb: rgb_t

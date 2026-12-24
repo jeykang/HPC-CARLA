@@ -612,7 +612,8 @@ seg_head:    3-channel segmentation + sigmoid
 
 **Original codebase:** `leaderboard/team_code/interfuser/`
 
-**Checkpoint:** `interfuser.pth.tar` (key: `state_dict`, loaded with `strict=False`)
+**Checkpoint:** `interfuser.pth.tar` (key: `state_dict`, loaded with `strict=True` as in the original
+agent; until 2026-12-24 with `strict=False`, which would have accepted a file that does not fit)
 
 #### Sensors
 
