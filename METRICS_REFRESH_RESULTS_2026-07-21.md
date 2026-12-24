@@ -9,6 +9,29 @@ All physical-ceiling checks pass (see §E).*
 bundle **plus the new `seed` column** on `per_route_results.csv`. Regenerate with
 `tools/harvest_results.py` → `tools/figure_data_export.py`.
 
+> **Town07 says nothing about the agents (2026-12-24).** All 2,865 route evaluations in Town07, 22% of the
+> sweep, score about 0 (mean 0.1), for every agent, although 1,115 of them are marked `Completed`. In 2,831
+> of them the car counts as driven outside the lanes of its route, nearly always all the way. **Very
+> probably the simulator had this town without the meshes of its roads.** The official image does not
+> contain them, the pipeline adds only a `Maps` folder (`carla_maps/`), and CARLA loads such a town without
+> a message. In a test with the real CARLA and a Town03 without its meshes, the cars fell below the road
+> network. The rule for the lanes measures the distance to the nearest lane in three dimensions, so a car
+> that drives metres below the road is always outside. On the road network of Town07 that rule finds
+> nothing wrong with a car that keeps to its route. And on the L40S cluster, in the same episodes, TCP scored
+> about 81 points more in the three towns Town06, Town07 and Town10HD, but no more in Towns 01 to 05
+> ([`README.md`](README.md#l40s-cross-hardware-run)).
+>
+> Either of these would settle it, and neither needs a GPU: the number of files in `RoadsTown07` of the
+> image that was used ([`README.md`](README.md#additional-towns); 11 means no roads), and the altitude in
+> the `gps` files saved in Town07 (the third value). On the road it is between −0.7 and 9.4 m.
+>
+> July's tables below include Town07. **The dated notes use Towns 01 to 05 only:** 9,669 evaluations, since
+> Town06 and Town10HD have nothing but simulator crashes. This leaves Town07 out of a harvest:
+>
+> ```bash
+> awk -F, 'NR == 1 || $3 != "07"' per_route_results.csv > per_route_results_no07.csv
+> ```
+
 ---
 
 ## ⚑ Claims that CHANGE with the balanced 13k data (prose gating)
@@ -17,13 +40,16 @@ bundle **plus the new `seed` column** on `per_route_results.csv`. Regenerate wit
    vs `score_composed` went **0.04 (n=1648) → +0.443 (n=13059)** — positive/wrong-signed,
    driven by the scenario term (+0.488). All 5 agents positive. TCP's positive sign persists
    *and is no longer special*. Stronger anti-evidence for the scalar than before.
-   **Corrected on 2026-12-24:** the positive sign can be chance (p = 0.13); see the correction under B1.
+   **Withdrawn on 2026-12-24:** the positive sign came from Town07's zeros. On Towns 01 to 05 the score has the
+   expected sign (ρ = −0.13, p = 0.29); see the correction under B1.
 2. **The per-agent λ table can finally enter §6.3 (EDITS #7).** `illum_dark` is now
    **identified AND significant for all 5 agents** (was 0/35 significant at n=1648).
    **Withdrawn on 2026-12-23:** the fit had no constant term; see the correction under B2.
 3. **"InterFuser has zero infractions" is no longer true.** On the balanced set InterFuser
    shows 3.3 red-light / 5.5 layout-collision / 11.4 vehicle-collision / 18.8 off-road per 100
    evals. Drop the zero-infraction claim (it was an easy-condition artifact).
+   **Corrected on 2026-12-24:** nearly all of the red lights and most of the off-road cases are from Town07. On
+   Towns 01 to 05 it is 0.2 / 5.2 / 11.7 / 5.7.
 4. **Per-agent ranking reshuffled** (see §C) — TCP top, InterFuser mid; the old
    InterFuser-top/all-clustered-86-89 was coverage-collapsed.
    **Corrected on 2026-12-24:** each agent drove other conditions. On the same ones InterFuser is not shown
@@ -34,6 +60,7 @@ bundle **plus the new `seed` column** on `per_route_results.csv`. Regenerate wit
 6. **§4.3 "sharded writer not yet validated" UPGRADES; EDITS #24 closes** — it ran clean
    under 4.5 days of sustained load (§D).
 7. **`n_distinct_junctions` holds** as the per-route axis: −0.254 (was −0.295).
+   **Confirmed on 2026-12-24:** −0.47 among the routes of the same town (p = 0.001), and for every agent; see B4.
 
 ---
 
@@ -54,6 +81,9 @@ bundle and in `tools/figure_data_export.py`:**
   **RuntimeError 528, AttributeError 1, all others 0** — i.e. the sweep's failures are
   CARLA/infra (timeouts, GL), **not agent-code** (0 new AgentErrors over 13k evals — a clean Fig 7a
   story). The CSV now carries `count_full_sweep`, `count_cumulative`, and a `note`. → **unscoped.**
+  *(2026-12-24: "timeouts, GL" was a guess. The harvest has 525 simulator crashes, all of them in Town06 and
+  Town10HD, so most of the 528 most likely say `map not found`; see §7 of
+  [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md). The worker logs would show it.)*
 
 *(The cleaner Fig 7a source remains the outcome taxonomy `figL5_outcome_taxonomy.csv`, which is
 built from the 13k harvest and was full-sweep all along.)*
@@ -95,6 +125,21 @@ built from the 13k harvest and was full-sweep all along.)*
 > what that did to their scores has not been measured. See *Changes to how the agents drive* in
 > [`README.md`](README.md#changes-since-the-paper).
 
+> **Without Town07 (2026-12-24).** The same table on Towns 01 to 05:
+>
+> | agent | n | mean driving score | mean route completion | Completed | timeout |
+> |---|---:|---:|---:|---:|---:|
+> | TCP | 2,021 | 83.2 | 86.9 | 62.9% | 33.4% |
+> | Roach | 2,600 | 78.6 | 93.7 | 84.7% | 9.6% |
+> | InterFuser | 954 | 73.4 | 78.7 | 60.4% | 38.8% |
+> | NEAT | 1,402 | 73.2 | 82.9 | 69.0% | 25.7% |
+> | CILRS | 2,692 | 37.8 | 49.2 | 17.1% | 35.5% |
+>
+> Most time-outs belong to routes with a traffic light. In the `_tiny` files, TCP ran out of time in 7% of the
+> evaluations without a light on the route and in 40% of those with one (InterFuser 18% and 39%, NEAT 0% and
+> 33%, Roach 0% and 11%, CILRS 13% and 43%). The Leaderboard allows 5 s and 0.8 s for every metre of the route,
+> which is 33 s for 35 m.
+
 *(The two completion metrics are deliberately distinct and DIVERGE — e.g. TCP drives 80.8% of
 the distance but only 53.4% of routes reach `Completed` status because it times out 38% of the
 time.)*
@@ -113,6 +158,16 @@ Signature reads: **Roach runs red lights** (24.9/100, up from 17.8); **CILRS lay
 off-road heavy** (44.4 / 54.8) with only 21% Completed; **TCP times out** (38% share, lowest
 infractions); **InterFuser is NOT infraction-free** anymore.
 
+> **Without Town07 (2026-12-24).** The infractions per 100 evaluations on Towns 01 to 05:
+>
+> | agent | red-light | layout-collision | off-road | vehicle-collision |
+> |---|---:|---:|---:|---:|
+> | Roach | 27.6 | 5.1 | 8.7 | 18.3 |
+> | CILRS | 21.1 | 57.8 | 35.1 | 7.8 |
+> | NEAT | 12.9 | 15.1 | 6.6 | 19.8 |
+> | InterFuser | 0.2 | 5.2 | 5.7 | 11.7 |
+> | TCP | 1.2 | 6.6 | 3.7 | 6.7 |
+
 > **⚠ Comparability caveat for Table 3:** per-agent n differs up to 3× (CILRS 4,142 vs
 > InterFuser 1,238) because faster agents finish more routes per timeout-capped job, so the
 > *conditions actually scored* aren't identically distributed. Coverage is 168/168 cells for
@@ -121,32 +176,33 @@ infractions); **InterFuser is NOT infraction-free** anymore.
 
 > **Repeated routes (2026-12-24).** The 27 route files hold 2,352 routes, but only 690 different ones,
 > counted within each file, and a job drives the repeats too. The 13,059 evaluations are therefore 8,195
-> different combinations of agent, file, weather and route. In 78 to 85% of the repeated combinations,
-> depending on the agent, every repeat has the same score. With each combination counted once:
+> different combinations of agent, file, weather and route, and the 9,669 of Towns 01 to 05 are 6,247. In 66 to
+> 85% of the repeated combinations there, depending on the agent, every repeat has the same score. With each
+> combination counted once, on Towns 01 to 05:
 >
 > | agent | combinations | mean driving score | mean route completion |
 > |---|---:|---:|---:|
-> | TCP | 1,575 | 64.2 | 78.2 |
-> | Roach | 2,013 | 59.4 | 85.0 |
-> | InterFuser | 978 | 53.3 | 71.9 |
-> | NEAT | 1,199 | 49.1 | 75.0 |
-> | CILRS | 2,430 | 25.1 | 44.9 |
+> | TCP | 1,242 | 81.4 | 86.6 |
+> | InterFuser | 701 | 74.4 | 81.4 |
+> | Roach | 1,622 | 73.8 | 93.0 |
+> | NEAT | 879 | 67.0 | 80.8 |
+> | CILRS | 1,803 | 33.7 | 44.0 |
 
 > **Agents compared under the same conditions (2026-12-24).** Differences in driving score on the
-> combinations of file, weather and route that both agents of a pair drove (repeats averaged, simulator
-> crashes left out, 95% intervals from a bootstrap over routes):
+> combinations of file, weather and route that both agents of a pair drove (Towns 01 to 05, repeats averaged,
+> 95% intervals from a bootstrap over routes):
 >
 > | | Roach | InterFuser | NEAT | CILRS |
 > |---|---:|---:|---:|---:|
-> | **TCP −** | +7.3 [+2.4, +12.5] | +2.9 [−2.3, +8.3] | +9.3 [+3.5, +15.7] | +36.8 [+30.0, +43.8] |
-> | **InterFuser −** | +4.4 [−4.0, +12.6] | | +7.7 [−0.4, +16.0] | +32.1 [+21.8, +42.1] |
-> | **Roach −** | | | +3.4 [−2.3, +9.5] | +30.2 [+24.3, +36.1] |
-> | **NEAT −** | | | | +23.6 [+15.4, +32.2] |
+> | **TCP −** | +8.8 [+2.8, +14.7] | +3.6 [−2.9, +10.5] | +11.7 [+4.5, +19.5] | +43.8 [+36.9, +50.7] |
+> | **InterFuser −** | +5.4 [−5.2, +15.5] | | +9.6 [−0.5, +19.9] | +40.0 [+28.3, +51.2] |
+> | **Roach −** | | | +4.3 [−3.0, +12.0] | +36.5 [+30.4, +42.6] |
+> | **NEAT −** | | | | +29.5 [+19.4, +39.6] |
 >
 > So CILRS is last, and TCP scores above Roach and NEAT. The other differences can be chance, and
-> InterFuser is not shown to be behind Roach, as Table 3 suggests: on the 857 combinations that all five
-> agents drove, the means are TCP 62.3, InterFuser 59.6, Roach 55.1, NEAT 51.9 and CILRS 27.5. By completed
-> routes the order is another one: there Roach finishes 74%, NEAT 63%, InterFuser 53%, TCP 50% and CILRS 16%.
+> InterFuser is not shown to be behind Roach, as Table 3 suggests: on the 685 combinations that all five
+> agents drove, the means are TCP 77.9, InterFuser 74.6, Roach 69.0, NEAT 65.0 and CILRS 34.4. By completed
+> routes the order is another one: there Roach finishes 80%, NEAT 62%, InterFuser 60%, TCP 58% and CILRS 15%.
 
 ---
 
@@ -168,40 +224,41 @@ Component (pooled): route +0.353, **scenario +0.488**, weather −0.075. → the
 positive sign is the degenerate geometry/scenario terms; only weather has the (weakly) correct
 sign. **Does not support the prune assumption.**
 
-> **Correction (2026-12-24): the p-values above are far too small.** They count every route as
-> independent. All routes of a file share one difficulty value, though, and files also differ in how
-> well they go for other reasons, such as the town. In simulated campaigns of this size in which
-> difficulty had no effect, 40 to 80% of such p-values were below 0.05. `tools/difficulty_validation.py`
+> **Correction (2026-12-24): the positive sign came from Town07, and the p-values above are far too small.**
+> The model rates Town07's route files as easy, and they all score 0 (see the top of this document). That alone
+> turned the sign around.
+>
+> The p-values count every route as independent. All routes of a file share one difficulty value, though, and
+> files also differ in how well they go for other reasons, such as the town. In simulated campaigns of this size
+> in which difficulty had no effect, 40 to 80% of such p-values were below 0.05. `tools/difficulty_validation.py`
 > now shuffles the difficulties among route files and weathers and counts how often chance gives as
 > strong a correlation (999 deals). In simulations without an effect 0 to 10% of these p-values are below
 > 0.05, and failure rates that rise clearly with difficulty were found in 90 to 98%. The weather part is
 > compared within each agent and route, because the sweep did not drive the same routes in every weather.
-> For this sweep, with 27 route files (22 without the crashes, which are all of the drives in Town06 and
-> Town10HD):
+> For Towns 01 to 05 the tool gives (n = 9,669, 20 route files):
 >
-> | population | ρ as above, p | ρ (p) with today's scenario files, crashes left out |
-> |---|---:|---:|
-> | pooled | +0.443, p = 0.13 | +0.225 (0.50) |
-> | cilrs | +0.531, p = 0.14 | +0.247 (0.53) |
-> | neat | +0.447, p = 0.14 | +0.255 (0.47) |
-> | roach | +0.396, p = 0.17 | +0.196 (0.55) |
-> | interfuser | +0.356, p = 0.17 | +0.176 (0.60) |
-> | tcp | +0.295, p = 0.25 | +0.101 (0.70) |
-> | route part, pooled | +0.345, p = 0.34 | +0.345 (0.37) |
-> | scenario part, pooled | +0.489, p = 0.10 | +0.394 (0.31) |
-> | weather part on the same routes, pooled | −0.104, **p = 0.002** | −0.106 (**0.002**) |
-> | … cilrs | −0.203, **p = 0.001** | −0.206 (**0.001**) |
-> | … roach | −0.145, **p = 0.001** | −0.147 (**0.001**) |
-> | … tcp | −0.038, p = 0.23 | −0.039 (0.23) |
-> | … neat | −0.034, p = 0.43 | −0.035 (0.42) |
-> | … interfuser | −0.029, p = 0.48 | −0.031 (0.48) |
+> | population | Spearman ρ | p | Pearson r | p |
+> |---|---:|---:|---:|---:|
+> | pooled | −0.126 | 0.29 | −0.290 | **0.008** |
+> | cilrs | −0.208 | 0.21 | −0.286 | 0.07 |
+> | neat | −0.060 | 0.76 | −0.252 | 0.23 |
+> | roach | −0.124 | 0.36 | −0.416 | **0.003** |
+> | interfuser | −0.144 | 0.55 | −0.282 | 0.20 |
+> | tcp | −0.227 | **0.04** | −0.297 | **0.01** |
+> | route part, pooled | −0.038 | 0.79 | −0.275 | **0.02** |
+> | scenario part, pooled | −0.144 | 0.26 | −0.291 | **0.01** |
+> | weather part on the same routes, pooled | −0.116 | **0.002** | −0.129 | **0.001** |
+> | … cilrs | −0.260 | **0.001** | −0.226 | **0.001** |
+> | … roach | −0.159 | **0.001** | −0.201 | **0.001** |
+> | … tcp | −0.042 | 0.23 | −0.055 | 0.10 |
+> | … neat | −0.041 | 0.40 | −0.017 | 0.70 |
+> | … interfuser | −0.031 | 0.51 | −0.037 | 0.44 |
 >
-> The route part was +0.353 above because files of the same difficulty were given different ranks.
-> The last column is what the tool gives now (n = 12,534): the scenario files of Town07 and Town10HD held
-> triggers of Town02 during the sweep and have been replaced since, and simulator crashes say nothing about
-> an agent's driving. **Only the small weather effect, with worse scores in harder weather, can be told
-> from chance, and only for CILRS and Roach.** Neither the positive sign for all agents nor one for a single
-> agent is established. The conclusion stays: this score gives no reason to leave out conditions.
+> **The score is not backwards.** It tells the five `_long` files (difficulty 38 to 73, mean scores 19 to 49)
+> from all others (2 to 8, mean scores 16 to 100). Among those others it says nothing, so the ranks show little.
+> Harder weather goes with lower scores, which is shown for CILRS and Roach. With Town07 in the data, the pooled
+> +0.443 has p = 0.13, not < 1e-4. The conclusion stays: this score gives no reason to leave out conditions.
+> The number of junctions on a route says much more (B4).
 
 **B2 · sensitivity_matrix** (§6.4 + the §6.3 λ table, EDITS #7): per-agent noisy-OR λ, 95% CIs.
 `illum_dark` **identified + significant for all 5 agents**; `road_water`, `cloud` also
@@ -226,22 +283,19 @@ Roach. Full table written to `paper_artifacts/sensitivity_matrix.md`.
 > so in 0 of 1,000. The significance and the order of the agents are therefore withdrawn.
 >
 > The July version of the tool, run on the harvest again, reproduces the table exactly. With a
-> constant λ₀ in the model, the same harvest gives (`python3 tools/sensitivity_matrix.py --csv <harvest>`;
+> constant λ₀ in the model, Towns 01 to 05 give (`python3 tools/sensitivity_matrix.py --csv <harvest>`;
 > weather axes only; simulator crashes left out):
 >
 > | agent | n | λ₀ | λ(illum_dark) [95% CI] | λ(fog) [95% CI] |
 > |---|---:|---:|---|---|
-> | CILRS | 4,037 | 1.40 | 0.00 [−0.89, 0.89] | 0.00 [−1.00, 1.00] |
-> | InterFuser | 1,133 | 0.60 | 0.00 [−0.34, 0.34] | 0.02 [−0.42, 0.46] |
-> | NEAT | 1,755 | 0.32 | 0.05 [−0.15, 0.25] | 0.00 [−0.26, 0.26] |
-> | TCP | 2,410 | 0.57 | 0.01 [−0.46, 0.48] | 0.06 [−0.44, 0.55] |
-> | Roach | 3,199 | 0.14 | 0.09 [−0.11, 0.30] | 0.16 [−0.12, 0.44] |
+> | CILRS | 2,692 | 1.66 | 0.00 [−0.55, 0.55] | 0.33 [−0.50, 1.17] |
+> | InterFuser | 954 | 0.49 | 0.00 [−0.33, 0.33] | 0.10 [−0.32, 0.52] |
+> | NEAT | 1,402 | 0.33 | 0.04 [−0.18, 0.27] | 0.00 [−0.31, 0.31] |
+> | TCP | 2,021 | 0.46 | 0.00 [−0.45, 0.45] | 0.00 [−0.45, 0.45] |
+> | Roach | 2,600 | 0.09 | 0.11 [−0.09, 0.30] | 0.03 [−0.23, 0.29] |
 >
-> No weight is significant for any agent, `precip`, `road_water` and `cloud` included. The intervals allow
-> for routes and weathers that are hard for other reasons than these axes (since 2026-12-24). Before, every
-> drive counted as independent, and Roach's `fog` came out as significant ([0.02, 0.30]). It is above 0 only
-> in the night presets, so this sample cannot tell fog from darkness anyway. Counting simulator crashes as
-> failures and adding July's geometry and scenario axes, as in the table above, gives the same picture.
+> No weather axis is significant for any agent, `precip`, `road_water` and `cloud` included, and none is with
+> Town07 either. The intervals allow for routes and weathers that are hard for other reasons than these axes.
 > The cloudiness of three sunset weathers was wrong in `tools/weather_axes.py` until 2026-12-24. The table
 > here has the right one, which moved no number by more than 0.05; the July table above has the wrong one.
 >
@@ -252,28 +306,25 @@ Roach. Full table written to `paper_artifacts/sensitivity_matrix.md`.
 > no constant, counted simulator crashes as failures and had axes for the routes as well. Leaving out only
 > the constant gives 0.23 [−0.12, 0.57].
 >
-> The failure shares show the same without a model (driving outcomes of the same harvest; intervals
-> from a bootstrap over routes):
+> The failure shares show the same without a model (Towns 01 to 05; intervals from a bootstrap over routes):
 >
 > | agent | noon | sunset | night | night − noon on the same routes [95% CI] | first route of each file: noon → night |
 > |---|---:|---:|---:|---:|---:|
-> | CILRS | 84.5% | 78.7% | 73.2% | −6.4 points [−11.2, −1.9] | 90.9% → 95.5% |
-> | InterFuser | 45.0% | 45.2% | 45.1% | +1.8 [−9.1, +12.6] | 50.6% → 43.1% |
-> | NEAT | 26.8% | 32.6% | 30.8% | +4.6 [+0.5, +8.9] | 34.4% → 33.8% |
-> | TCP | 44.2% | 42.2% | 46.4% | +7.6 [+1.6, +13.5] | 53.9% → 57.8% |
-> | Roach | 15.0% | 18.1% | 30.3% | +13.1 [+7.5, +18.9] | 14.9% → 35.1% |
+> | CILRS | 83.0% | 80.3% | 85.6% | +1.2 points [−2.1, +4.6] | 90.0% → 95.0% |
+> | InterFuser | 37.7% | 39.7% | 41.7% | +6.0 [−5.3, +17.1] | 46.4% → 37.9% |
+> | NEAT | 27.6% | 34.5% | 31.4% | +3.9 [−0.6, +8.9] | 32.1% → 30.0% |
+> | TCP | 37.8% | 37.3% | 36.2% | +3.4 [−2.2, +9.0] | 50.0% → 53.6% |
+> | Roach | 10.2% | 14.8% | 21.7% | +12.5 [+7.3, +18.2] | 7.1% → 28.6% |
 >
-> Only Roach clearly fails more often at night. NEAT and TCP show small differences on the same
-> routes. On the first route of each file NEAT's is gone (−0.6 points [−6.5, +5.2]), while for TCP
-> these routes are too few to tell (+3.9 [−8.4, +15.6]; n = 153–154 per cell). That column matters
-> because many July jobs were ended before their file was finished ([`README.md`](README.md), *Changes
-> since the paper*), which can make the later routes on record a selection; a first route cannot be
-> lost that way.
+> Only Roach is shown to fail more often at night, also on the first route of each file (+21.4 points
+> [+9.3, +35.7]; 20 routes, n = 139–140 per cell). That column matters because many July jobs were ended before
+> their file was finished ([`README.md`](README.md), *Changes since the paper*), which can make the later routes
+> on record a selection; a first route cannot be lost that way.
 >
-> The driving score does fall at night on the same routes, by a few points: Roach −7.9
-> [−10.7, −5.2], CILRS −5.0 [−7.1, −2.9], TCP −3.1 [−5.5, −1.0]; for InterFuser (−4.6
-> [−10.2, +0.6]) and NEAT (−1.6 [−5.2, +1.9]) the sample does not settle it. On first routes alone,
-> the drop holds for Roach (−8.2 [−18.4, −0.7]) and CILRS (−6.5 [−14.2, −1.5]).
+> The driving score does fall at night on the same routes, by a few points: Roach −9.8
+> [−13.1, −6.8], CILRS −7.1 [−10.0, −4.2], TCP −4.0 [−6.9, −1.3]; for InterFuser (−5.4
+> [−11.9, +0.7]) and NEAT (−2.0 [−6.6, +2.6]) the sample does not settle it. On first routes alone,
+> the drop holds for Roach (−9.0 [−20.1, −0.8]) and CILRS (−7.2 [−15.9, −1.8]).
 >
 > NEAT's L40S campaign, evaluated in the same way, shows no more failures at night: 26.2% at noon, 30.7%
 > at sunset, 27.3% at night, and −0.1 points [−3.6, +3.6] from noon to night on the same 145 routes. The
@@ -285,16 +336,16 @@ Roach. Full table written to `paper_artifacts/sensitivity_matrix.md`.
 >
 > | agent | routes | failures, points | driving score |
 > |---|---:|---:|---:|
-> | CILRS | 116 | −2.2 [−7.4, +2.9] | −5.7 [−8.5, −3.2] |
-> | InterFuser | 42 | −4.6 [−17.4, +7.8] | −3.8 [−9.4, +1.6] |
-> | NEAT | 55 | +4.1 [−1.5, +10.5] | −0.1 [−4.6, +4.6] |
-> | TCP | 75 | +4.3 [−2.9, +11.5] | −2.7 [−5.9, +0.0] |
-> | Roach | 103 | +14.4 [+8.2, +21.0] | −9.1 [−12.9, −5.7] |
+> | CILRS | 93 | +1.8 [−2.4, +6.1] | −7.0 [−10.3, −3.8] |
+> | InterFuser | 34 | −0.2 [−13.4, +13.1] | −4.5 [−11.5, +2.3] |
+> | NEAT | 44 | +2.1 [−4.1, +8.3] | −0.1 [−5.9, +6.2] |
+> | TCP | 61 | +1.0 [−6.4, +8.2] | −3.4 [−7.3, −0.1] |
+> | Roach | 88 | +13.9 [+7.5, +20.6] | −10.6 [−14.9, −6.6] |
 > | NEAT on L40S | 88 | −0.7 [−5.8, +4.1] | +1.4 [−2.8, +5.8] |
 >
 > Roach's extra failures at night stand, and so do the lower scores of Roach and CILRS. They are not due to
 > single weathers either: of all 3,432 ways to divide the 14 weathers of noon and night into two halves, none
-> gives a larger difference. Whether the failures of NEAT, TCP and CILRS change at night is open.
+> gives a larger difference. Whether the failures of the other four change at night is open.
 >
 > **All night runs of this sweep were driven with the headlights off.** The evaluator looked for the
 > sun in the route file, which names no weather, and so always assumed day (*Headlights* in
@@ -317,19 +368,32 @@ are seed-noise — so **the ceiling holds and the achievable AUC is lower on the
 strengthening the irreducible-stochasticity reading. The full-n numbers confirm the subsample (Δ ≤
 0.01), so **the §6.3 subsample caveat can be dropped**.
 
-> **Correction (2026-12-23).** Both models were fitted without a constant term (see B2), and both
+> **Correction (2026-12-24).** Both models were fitted without a constant term (see B2), and both
 > predicted held-out failures worse than the plain mean failure rate, in all six groups (all agents,
 > log-loss: mean rate 0.693, scalar 0.859, multi-axis 0.734; lower is better). "Beats scalar on
-> log-loss 6/6" therefore compares two models that fit badly. With a constant, on the same folds and
-> inputs, the three are nearly equal (0.693, 0.691, 0.689), and the AUC hardly changes (scalar 0.457,
-> multi-axis 0.516). **Neither model predicts failures noticeably better than the mean rate.** The
-> multi-axis model gains most for CILRS (log-loss 0.514 → 0.495, AUC 0.61) and Roach (0.545 → 0.532,
-> AUC 0.59).
+> log-loss 6/6" therefore compares two models that fit badly. The folds also split the runs of one route
+> between training and test data, and the geometry axis was one value for a whole route file.
 >
-> These folds split the runs of one route between training and test data. Since 2026-11-30 the tool
-> holds out whole routes. Run that way, with a constant and the weather axes only, it finds no gain
-> over the mean rate for all agents together (0.697 against 0.696), and a small one for Roach (0.515
-> against 0.521).
+> Today the tool fits a constant and holds out whole routes. Given the table of
+> `tools/route_map_density.py` (`--route-features`), it uses the junctions and scenario sites of each route
+> as it is driven. On Towns 01 to 05 this gives, as log-loss and, in brackets, AUC:
+>
+> | | mean rate | scalar | weather only | weather, junctions and scenario sites |
+> |---|---:|---:|---:|---:|
+> | all agents | 0.690 | 0.686 (0.54) | 0.690 (0.53) | **0.675** (0.61) |
+> | CILRS | 0.474 | 0.463 (0.55) | 0.473 (0.54) | **0.407** (0.73) |
+> | Roach | 0.434 | 0.431 (0.55) | 0.434 (0.60) | **0.421** (0.65) |
+> | NEAT | 0.658 | 0.657 (0.59) | 0.660 (0.50) | **0.625** (0.55) |
+> | InterFuser | 0.700 | 0.714 (0.59) | 0.705 (0.49) | 0.687 (0.64) |
+> | TCP | 0.682 | 0.696 (0.58) | 0.682 (0.47) | 0.716 (0.46) |
+>
+> **The weather alone predicts failures no better than the mean rate. What lies on the route does, for CILRS,
+> Roach and NEAT.** With nine other divisions of the routes into folds, the last column was again better than the
+> mean rate every time for all agents together, Roach and NEAT, and eight times for CILRS. For InterFuser it was
+> once, for TCP never. The gain is moderate, and the AUC of all agents stayed between 0.59 and 0.62.
+>
+> So reading (b) falls. July's AUC of 0.52 came from the geometry axis: with one value for a whole route file it is
+> 0.53 on Towns 01 to 05 as well, and with the junctions of each route it is 0.61 even with Town07.
 
 **B4 · per-route density vs score** (Spearman, n=12,343 matched):
 
@@ -343,9 +407,27 @@ strengthening the irreducible-stochasticity reading. The full-n numbers confirm 
 `n_distinct_junctions` remains the real per-route difficulty axis; curvature collapsed to ~0 on
 the balanced set.
 
-> **Note (2026-12-24).** These correlations also count repeated routes several times (§C), and no p-values
-> were computed for them. Whether −0.254 can be told from the differences among the eight towns is
-> therefore not known. The reconstructed routes it needs (`route_map_density.csv`) are not in the repository.
+> **Confirmed on 2026-12-24, more clearly than above.** The routes were reconstructed again with the road networks
+> in CARLA's official image. On Towns 01 to 05, each different route now counts once per agent and weather (5,781
+> combinations of 140 routes), and the p-values come from dealing out the feature anew among the routes of
+> the same town (999 times, so the smallest possible is 0.001). They cannot be due to differences among the towns:
+>
+> | agent | ρ of the junctions with the score | p | ρ beyond the length of the route | p |
+> |---|---:|---:|---:|---:|
+> | all agents | −0.47 | **0.001** | −0.24 | **0.001** |
+> | CILRS | −0.75 | **0.001** | −0.41 | **0.001** |
+> | Roach | −0.61 | **0.001** | −0.41 | **0.001** |
+> | InterFuser | −0.41 | **0.008** | −0.17 | 0.22 |
+> | NEAT | −0.34 | **0.014** | −0.14 | 0.35 |
+> | TCP | −0.33 | **0.001** | −0.28 | **0.011** |
+> | NEAT on L40S | −0.24 | **0.014** | −0.08 | 0.43 |
+>
+> **So the number of junctions on a route is a difficulty axis for every agent.** Longer routes pass more
+> junctions (ρ = 0.86), but once the junctions are known, the length adds nothing (+0.01, p = 0.86). The number of
+> scenario sites on the route does as well as the junctions (−0.45, p = 0.001). `junctions_per_km` now has the
+> opposite sign (+0.35, p = 0.001), because the shortest routes have the highest rate. Curvature shows no effect
+> (p = 0.57). In the failure model (B2), junctions and scenario sites go together so closely that their weights
+> cannot be told apart, and only CILRS's weight of the junctions is significant (29.7 [0.6, 58.7]).
 
 **B5 · P1b triad**: not re-grown as a dedicated experiment (the sweep re-ran the `_illum` routes
 at all 21 weathers/seed 2000; the weather-0/1/14 subset could be recomputed but the dedicated

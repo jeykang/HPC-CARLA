@@ -37,7 +37,8 @@ shard recovery, effective seeds, geometry grouping and launcher errors. It also 
 process while its stand-in evaluator is active and checks recovery on either side of completion.
 
 `test_unpack_shards.py` checks that `tools/unpack_shards.py` gives back every frame, or refuses: it
-overwrites no file, and deletes no shard that it could not unpack whole.
+overwrites no file, deletes no shard that it could not unpack whole, and leaves out a speed that was read
+before the first tick of its route.
 
 `test_figures.py` draws every figure of `genfig.py` and `topo_map.py` from a small made-up campaign and
 checks the numbers in it. It needs matplotlib, pandas and Pillow, like the scripts, and is skipped where
@@ -46,7 +47,8 @@ they are missing.
 `test_original_agents.py` gives the original TCP, InterFuser and LAV agents and their pipelines the
 same synthetic drive and compares, tick by tick, every network input and every control. The networks
 are stand-ins, so it needs neither weights nor a GPU nor CARLA, but it needs torch, torchvision and
-OpenCV and is skipped where they are missing. Run it in the container after every change to
+OpenCV and is skipped where they are missing. It also builds the real networks of all six agents and
+checks that none of them asks the internet for weights. Run it in the container after every change to
 `tcp.yaml`, `interfuser.yaml`, `lav.yaml` or `pipeline_modules.py` (about half a minute): take the
 command of tier 2 below with `tests/test_original_agents.py` in place of `-m heavy tests/`.
 
@@ -63,31 +65,31 @@ pytest 9.1 loses the fixtures of `tests/audit/conftest.py` when the two are name
 
 | File | What it runs | What it checks |
 |---|---|---|
-| `test_failure_handling.py` | the scheduler with a stand-in evaluator | how an attempt's exit and route records map to a `failure_kind`, which kinds are retried, attempts handed back unspent, a job that did not start on one GPU is left to the others while they are at work, restart requests after a simulator failure, an agent that cannot drive does not get turn after turn while other agents have jobs, jobs of dead workers are taken back also while all others are held, a route file that is gone does not stop the rest of an older queue, `retry` after an outage |
+| `test_failure_handling.py` | the scheduler with a stand-in evaluator | how an attempt's exit and route records map to a `failure_kind`, which kinds are retried, attempts handed back unspent, a job that did not start on one GPU is left to the others while they are at work, restart requests after a simulator failure, but not for a map that is missing, an agent that cannot drive does not get turn after turn while other agents have jobs, jobs of dead workers are taken back also while all others are held, a route file that is gone does not stop the rest of an older queue, `retry` after an outage |
 | `test_run_faults.py` | `manage_continuous.py run` when something around the evaluation fails | a job that is still held elsewhere, an evaluator that dies after its last route, one that cannot be launched, the order of the log, a full dataset or log disk, a queue that cannot be read for a moment, a setting that is not a number |
-| `test_busy_server.py` | the scheduler with real worker and evaluator processes | an evaluation that outlived its worker: no second one is started on its CARLA server, its job is settled before the next starts, the time limit it was started with still ends it, also if it hangs in its container start, other campaigns' evaluations are waited for and never ended; an evaluator that ignores the first signal ends with its job |
-| `test_worker_loop.py` | `persistent_carla_worker.sh` with a scripted scheduler | pausing and stopping after jobs that failed fast or never drove, or if the server is gone each time, forced server replacement on a restart flag but not under an earlier run's drive, what a parked GPU reports, going on when the worker cannot write its log, the halt on a recorded lock overlap |
-| `test_coordinator.py` | `continuous_collection_persistent.sh` and `launch_metrics_daemon.sh` with stand-in workers | cleanup on exit and on signals, what it tells `start` when it is ready and when it is ending, job markers, ending the run when no worker is left, no GPU gets a server, nothing moves any more or the queue stays unreadable, but not after a standstill of the node; a run that was started by hand inside a job, a second run that leaves the first alone |
+| `test_busy_server.py` | the scheduler with real worker and evaluator processes | an evaluation that outlived its worker: no second one is started on its CARLA server, its job is settled before the next starts, the time limit it was started with still ends it, also if it hangs in its container start, other campaigns' evaluations are waited for and never ended, also while they are only starting; an evaluator that ignores the first signal ends with its job, and so does one whose CARLA server has crashed; of two workers at one server one takes a job |
+| `test_worker_loop.py` | `persistent_carla_worker.sh` with a scripted scheduler | pausing and stopping after jobs that failed fast or never drove, but not after those whose map is missing, trying now and then if the server is gone each time, forced server replacement on a restart flag but not under an earlier run's drive, what a parked GPU reports, going on when the worker cannot write its log, the halt on a recorded lock overlap |
+| `test_coordinator.py` | `continuous_collection_persistent.sh` and `launch_metrics_daemon.sh` with stand-in workers | cleanup on exit and on signals, what it tells `start` when it is ready and when it is ending, job markers, ending the run when no worker is left, no GPU gets a server, nothing moves any more or the queue stays unreadable, but not after a standstill of the node or for a single GPU whose servers die; everything that a run starts carries its name; a run that was started by hand inside a job, a second run that leaves the first alone |
 | `test_watchdog.py` | `carla_watchdog.sh` with stand-in evaluations | a healthy retry is left alone, so is a job whose later routes are shorter than its first (with the real `sensor_stager.py`), and one whose frames wait on the node because the dataset disk is full; a stalled attempt is still recycled, with the new server requested before the evaluation is ended, and nothing else on its port is ended; of two jobs marked as running the one that started last is watched, in the directory that the scheduler uses |
-| `test_server_pool.py` | `carla_server_manager.py` with a stand-in container runtime | device selection and device lists that do not cover the node's workers, the driver-library bind, the per-GPU `HOME` check, a failed `--home` boot repeated with the previous launch, forced restarts, stopping servers that have clients, reporting a server that an earlier run still uses, stopping those of an earlier run with other ports, leaving the servers and evaluations of other campaigns and unknown programs alone, also where this campaign had a server before, the directories the evaluator writes to are bound into its container |
-| `test_cli_safety.py` | `continuous_cli.py` with real child processes and a stand-in `scancel`/`sbatch` | which campaign the tools address, what `stop` signals and cancels and that it spares the session in which a local run was started, `start` with filters on an existing queue, on damaged records or beside a coordinator that runs or is shutting down, `stop` while `start` waits, settings and scheduler options that `start` refuses, passes on or keeps from the new job, the ports of a job, which queue the example job script uses, `retry` with and without a limit |
+| `test_server_pool.py` | `carla_server_manager.py` with a stand-in container runtime | device selection and device lists that do not cover the node's workers, the driver-library bind, the per-GPU `HOME` check, a failed `--home` boot repeated with the previous launch, forced restarts, stopping servers that have clients, reporting a server that an earlier run still uses, stopping those of an earlier run with other ports, leaving the servers and evaluations of other campaigns, other nodes and unknown programs alone, also where this campaign had a server before, ending the workers of a coordinator that is gone, looking at a port without connecting to it, the directories the evaluator writes to are bound into its container |
+| `test_cli_safety.py` | `continuous_cli.py` with real child processes and a stand-in `scancel`/`sbatch` | which campaign the tools address, what `stop` signals and cancels, that it spares the session in which a local run was started and leaves what still records a job, that another `stop` ends what is idle by then, and that it does not claim to have cancelled a job that was over, `start` with filters on an existing queue, on damaged records or beside a coordinator that runs or is shutting down, `stop` while `start` waits, settings and scheduler options that `start` refuses, passes on or keeps from the new job, the ports of a job, which queue the example job script uses, the number of GPUs of a local run, `retry` with and without a limit, names that do not exist, commands without a queue or with a damaged file, the log of a job in the logs of all workers |
 | `test_campaign_scope.py` | the scheduler, the harvest and the report tools | results of an earlier campaign in the same dataset directory are left out after a `reset`; for a queue without a campaign id, by the time they were written, in both directory layouts; a result file from before attempts had ids is compared with the attempt of its time, also after its job has been run again or taken again without starting; `reset` keeps the queue and the archive it replaces, and a kept queue's results can still be checked after the next queue's jobs moved its directories aside |
 | `test_episode_accounting.py` | the scheduler, the harvest and the report tools | saved routes survive retries, worker deaths and failed writes; the harvest and the outcome tables count each route of a job once over all its attempts: the first attempt that drove it, or the last one where none did |
-| `test_failure_attribution.py` | the evaluator's own loop and the scheduler | a world that stalls and an agent that raises an error are told apart, and a full log disk is blamed on neither; the log shows each line at once |
+| `test_failure_attribution.py` | the evaluator's own loop and the scheduler | a world that stalls and an agent that raises an error are told apart, a missing map, a town without its roads, a full disk and a crash as well, and a full log disk is blamed on neither; the world left by a killed evaluation is set free first; an evaluator that cannot start shows only the reason; the log shows each line at once |
 | `test_recovery_boundaries.py`, `test_operations.py` | the scheduler, the launcher scripts and the report tools where more than one file or process is involved | a write that is lost between two files, weight downloads from a local mirror, node ranges, servers started at the same time, a server that cannot be ended |
-| `test_storage_errors.py` | the agent wrapper and the scheduler | a failed sensor write does not end the drive and is recorded as a `storage` failure, also when the worker was gone by the time the evaluation finished, or when the drive was killed while no shard could be written; it is charged to the attempt and the node it belongs to and does not hide a dead server; frames cut short by a full disk are noticed, and those kept on the node make room when it is needed |
+| `test_storage_errors.py` | the agent wrapper and the scheduler | a failed sensor write does not end the drive and is recorded as a `storage` failure, also when the worker was gone by the time the evaluation finished, or when the drive was killed while no shard could be written; it is charged to the attempt and the node it belongs to, does not hide a dead server and does not replace a sound one; frames cut short by a full disk are noticed, and those kept on the node make room when it is needed |
 | `test_model_release.py` | the agent wrapper and the evaluator's per-route loop with stand-ins for CARLA | a finished route's agent and model are no longer referenced |
 | `test_lock_overlap.py` | the scheduler lock with real processes, `tools/fs_lock_selftest.py` | two holders inside the lock are recorded and stop the run, contention on a working lock is not taken for an overlap, state writes on a filesystem without `fsync`, the optional pause after taking the lock, the self-test reports missing updates, stale reads and whether the lock passed between hosts |
 | `test_fs_preflight.py` | `tools/fs_preflight.py` with a stand-in `srun` that starts every node's tasks on this host, the scheduler, a generated job script | the check a multi-node job makes of the shared filesystem before it starts: what it concludes from a measurement (clean, stale reads, a lock that does not exclude, nothing), the pause it stores for stale reads and tries in a second run, that only one exit status of a strict check stops a job and no fault of the check does, that the scheduler takes the stored pause and `status` reports it |
 | `test_health_status.py` | `carla_health_manager.py` | workers that paused or stopped stay visible in the health table, and the ones that are back or belong to another job do not |
 | `test_policy.py` | the agent wrapper and the pipelines' planning and control steps with stand-ins for the networks and for torch | each agent uses its own controller settings and its own rule for throttle and brake; TCP recognises turns; LAV's network gets the route target in front of the car and the command of a turn until the turn ends; what TCP, CILRS and LAV do on the first tick; InterFuser's held controls and its pictures; the points and the pose LAV works with; a control that is not a number brakes |
 | `test_agent_setup.py` | the agent wrapper with made-up agents, extensions and checkpoints | a checkpoint that does not fit is reported or refused, mistakes in an agent's class or in an extension are reported as what they are, the summary beside the data counts every route of a job |
-| `test_collection.py` | the agent wrapper, the Leaderboard's sensor setup and `sensor_stager.py` | which LiDAR reaches the simulator, with and without settings in the YAML; frames survive a failed shard write; only frames that were saved are counted; sensors that cannot be built are refused before the drive |
+| `test_collection.py` | the agent wrapper, the Leaderboard's sensor setup and `sensor_stager.py` | which LiDAR reaches the simulator, with and without settings in the YAML; every tick has its own speed, also from the second route of a file on; frames survive a failed shard write; only frames that were saved are counted; sensors that cannot be built are refused before the drive |
 | `test_analysis.py` | the analysis tools on made-up campaigns | the failure model tells an effect of darkness from the general failure rate, and its comparison predicts that rate; p-values of the difficulty score count route files, not routes; infraction rates, boot counts and route geometry; the weather table against CARLA's own presets (where CARLA's Python module is installed) |
-| `test_tool_inputs.py` | every analysis tool over the files of a finished campaign | with any one path mistyped, a tool ends with an error and leaves the files of an earlier run as they were; the statistics do not depend on the directory in which a tool is started |
+| `test_tool_inputs.py` | every analysis tool over the files of a finished campaign | with any one path mistyped, a tool ends with an error and leaves the files of an earlier run as they were; the statistics do not depend on the directory in which a tool is started; the route table can use the road networks in CARLA's image |
 | `test_metrics_files.py` | the metrics daemon's writer and the tools that read its files | files that are continued in a new one lose no sample and none is read twice |
 | `test_portable_bundle.py` | `examples/run_cluster.sh` | `setup` fetches missing weights, options reach `start`, a bundle is called ready only if every part of it could be made |
-| `test_helper_scripts.py` | the weight downloads, the SLURM stand-ins, `ref.sh`, `list_limited.sh`, `make_timelapses.sh`, `tools/generate_scenarios.py` | a download that breaks off is not installed, the stand-ins take the launcher's options, `ref.sh` deletes nothing under a run and touches no other campaign, the three tools do what they say |
+| `test_helper_scripts.py` | the weight downloads, the SLURM stand-ins, `ref.sh`, `list_limited.sh`, `make_timelapses.sh`, `tools/generate_scenarios.py` and the tools that take routes from a simulator | a download that breaks off is not installed, the stand-ins take the launcher's options, `ref.sh` deletes nothing under a run, touches no other campaign and does not wait for the job it is typed in, the three tools do what they say |
 
 Of the 355 tests added on 2026-12-22 (here and in `test_pipeline_engine.py` and
 `test_config_schema.py`), 307 fail on the code as it was before the fixes, 7 cannot be collected
@@ -109,17 +111,39 @@ exercise it (`test_pipeline_engine.py`, `test_sensor_stager.py`, `test_config_sc
 `tests/audit/`, `test_model_release.py`, `test_policy.py`, `test_collection.py`, `test_agent_setup.py`,
 `test_failure_attribution.py` and `test_storage_errors.py`) pass on Python 3.7.12.
 
+### Tried with the real programs
+
+The stand-ins behave the way the code expects the real programs to behave. On 2026-12-24 the pipeline also
+ran with the real ones: CARLA 0.9.10.1 from its official image, SLURM 23.11.4 and Apptainer 1.6.1, on one
+computer that played a cluster of two nodes with two GPUs each. It has no GPU, so CARLA ran without graphics
+(`CARLA_RENDER_FLAG=-nullrhi`), and a small agent without cameras drove, by GPS, compass, speed and LiDAR.
+
+- **Whole campaigns**, on one node (12 jobs, 20 routes) and on two, with the check of the shared filesystem
+  at the start. Every job completed in one attempt, and each run ended by itself. The result tools agreed with
+  each other and with the records of the simulator.
+- **Ways to start and to stop:** `start --slurm` from the login node and from inside an interactive job,
+  `start --local`, `stop` and `stop --force` in mid-drive, both scripts in `examples/`, and a batch job that
+  SLURM put back in its queue. Interrupted jobs were driven again and completed.
+- **Failures:** agents that crash, stand still, stall or are too slow, an evaluation that was killed, a
+  coordinator that was killed, a CARLA server that was killed in mid-drive, towns without a map, and a
+  dataset disk of 1 MB. Each was recorded as the README says, and the next jobs ran.
+
+Several faults showed only here: speeds that reached the agent one tick late, a server that took up more and
+more memory after a killed evaluation, servers that crashed when their port was looked at, evaluations that
+waited 10 minutes for a dead server, and missing maps and full disks that were taken for crashes. All are
+fixed and have tests with stand-ins now.
+
 ### What the tests cannot show
 
-The stand-ins behave the way the code expects the real programs to behave. Whether the real
-ones do is only settled on a cluster:
+What needs a GPU, a real cluster or its filesystem is still open:
 
+- **Graphics and cameras.** The crashes at the creation of the graphics context, and all that the six agents
+  see, have no counterpart in a simulator without graphics.
 - **Per-GPU `HOME`.** Whether the site's container runtime permits `--home <dir>:/carla_home`.
-  The launcher checks this itself before launching a server and falls back if not, so a refusal
-  costs nothing new, but the servers then still share the host home. Check without a GPU:
-  `singularity exec --home /tmp:/carla_home "$CARLA_SIF" sh -c 'echo $HOME'` should print
-  `/carla_home`. Whether CARLA boots with `--home` needs a GPU. No server has been started
-  that way, which is why a boot that fails with it is repeated with the previous launch.
+  Apptainer 1.6.1 does, and CARLA starts with it. The launcher checks this itself before launching a server
+  and falls back if not, so a refusal costs nothing new, but the servers then still share the host home.
+  Check without a GPU: `singularity exec --home /tmp:/carla_home "$CARLA_SIF" sh -c 'echo $HOME'` should
+  print `/carla_home`.
 - **Model memory.** That GPU memory really stops growing from route to route. The tests show
   that the Python objects are released; what the CUDA allocator and the driver then return is
   only visible in a GPU memory trace of a multi-route job.
@@ -128,32 +152,27 @@ ones do is only settled on a cluster:
   `tools/fs_lock_selftest.py` on two nodes (see `examples/CLUSTER_SETUP.md`). The same holds
   for `STATE_FS_SETTLE_SEC`: the tests show that the pause is taken, not that it is long enough
   for a given filesystem, which the self-test measures with `FS_SELFTEST_SETTLE_SEC`.
-- **The check at the start of a multi-node job.** `tools/fs_preflight.py` has only run against
-  a stand-in for `srun` that starts every node's tasks on one host, where the lock works and
-  no read is stale; the other verdicts are tested on prepared measurements. What it reports
-  from real nodes, whether the tasks' reports come back intact through the real `srun`, and
-  how `srun` ends a step that is stopped after a time-out are only seen in the first
-  multi-node job: read the `[fs-check]` lines at the top of its output file.
+- **The check at the start of a multi-node job.** With the real `srun` it ran on two simulated nodes that
+  share one disk, where the lock works and no read is stale; the other verdicts are tested on prepared
+  measurements. What it reports from your filesystem, and how `srun` ends a step that is stopped after a
+  time-out, are only seen in the first multi-node job: read the `[fs-check]` lines at the top of its
+  output file.
 - **Replacing a hung server.** `ensure --force` is tested against a stand-in. Whether a server
   that is really hung can be killed is a separate matter: a process in uninterruptible I/O wait
   cannot, and that case still ends with the GPU parked.
-- **Ending an allocation.** That SLURM ends a multi-node job step the way the coordinator
-  expects when every node's coordinator exits after its workers stopped.
-- **`scancel` output.** `stop` treats a job as already over when `scancel` reports an invalid or
-  completed job id. The wording was not checked against the cluster's Slurm version; with a
-  different wording `stop` reports an error for such a job and still cancels the others.
+- **Other versions of SLURM.** `stop` asks `squeue` whether a job still runs, and treats it as over when
+  `scancel` reports an invalid or completed job id. Version 23.11.4 answers as expected. Where the wording is
+  different, `stop` reports an error for such a job and still cancels the others.
 - **How the agents drive.** The changes to TCP, InterFuser and LAV were checked against the original
   agents' code on synthetic drives with made-up network output (`test_original_agents.py`), those to CILRS
   and the LiDAR's settings by reading it. What they do to the scores only new runs show. InterFuser's
   strict loading was tried with a checkpoint made from its network, not with the released file.
 - **A full dataset disk.** Tried on a small RAM disk, not with a project quota or on a shared
   filesystem.
-- **Waiting for an earlier evaluation.** The scheduler finds it in the host's process list. The tests
-  use a stand-in process there, not an evaluator inside a real container.
-- **Node-local storage note.** The agent writes a second copy of its storage-error note to the
-  sensor staging root (`/dev/shm` by default) in case the copy next to the data cannot be
-  written either. The scheduler reads it on the host, which only works if the container and the
-  host see the same directory there.
+- **Containers that hide things.** The scheduler finds an earlier evaluation in the host's process list, and
+  reads the agent's second storage-error note from the sensor staging root (`/dev/shm` by default) on the
+  host. Both work with Apptainer 1.6.1. They would not if a site ran its containers with a process list or a
+  `/dev/shm` of their own.
 
 ## Tier 2 — heavy, in-container (`heavy` marker, excluded by default)
 
