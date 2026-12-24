@@ -20,8 +20,9 @@ real axis and the ~0.65 AUC ceiling shown partly **irreducible closed-loop noise
 whole-node-crash root cause; an admin reboot + **sensor-sharding** cleared it, validated
 by the 4.5-day sweep completing with **no fencing** (§9). Sections **4–5** (agent
 internals), **10**, and the **appendices** are stable reference; **§1–3, 6–9, 11** carry
-the current-state narrative. NB: §7 correlations still cite the n=1648 harvest —
-re-running them on the 13k balanced set is a pending follow-up.*
+the current-state narrative. NB: §7 correlations still cite the n=1648 harvest; those of the
+13k balanced set are in `METRICS_REFRESH_RESULTS_2026-07-21.md` (§B, with corrections). The
+p-values of the difficulty score were withdrawn on 2026-12-24 (§7).*
 
 ---
 
@@ -205,8 +206,9 @@ self-test.
 | `collection_state/health/<gpu>.json` | Per-GPU live status |
 | `collection_state/metrics/` | Node-level GPU/system utilisation time-series |
 | `collection_state/restart/<node>_gpu<N>.restart` | Request to replace that GPU's CARLA server; the text is the reason (operator, watchdog, or the job that failed) |
-| `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits; `stop` cancels each job listed |
-| `collection_state/gave_up/<allocation>.<node>` | The node has no worker left and jobs are still pending (§9, "Failure handling") |
+| `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits, except after a SIGTERM, which SLURM also sends to a job that it will start again; `stop` cancels each job listed |
+| `collection_state/gave_up/<allocation>.<node>` | No worker of the node can take a job although jobs are pending: all have stopped, or their GPUs have had no CARLA server for `PARK_GIVE_UP_SEC`. Also written when the node's coordinator ends with an error (§9, "Failure handling") |
+| `collection_state/parked/<node>_gpu<N>.parked` | That GPU has no usable CARLA server: why, and since when |
 | `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling |
 | `collection_state/coordinator_<node>.ending` | That node's coordinator is shutting down (its PID); `start --local` waits for it instead of refusing. The next coordinator removes it |
 | `collection_state/lock_violation.json` | Written when the scheduler lock was found held twice; halts the run until removed |
@@ -244,7 +246,7 @@ in-place write could hand them a truncated file.
 
 | Type | Towns covered | Stored waypoints/route | Driven path |
 |------|--------------|------------------------|-------------|
-| Long | Town01–07 | **16–75** (real geometry) | ~0.8–2.5 km |
+| Long | Town01–06 | **16–75** (real geometry) | ~0.8–2.5 km |
 | Short | Town01–07, Town10 | **2 (endpoints only)** | interpolated at runtime |
 | Tiny | Town01–07, Town10 | **2 (endpoints only)** | interpolated at runtime |
 
@@ -258,6 +260,13 @@ in-place write could hand them a truncated file.
 > the earlier route-geometry correlations did not survive at scale. Only the `_long` files carry
 > real, parseable geometry.
 
+**Files repeat routes.** The 27 route files of the July sweep hold 2,352 routes, but only 690 different
+ones, counted within each file (same town, same waypoints): `routes_town01_tiny.xml`, for example, has 46
+different routes among its 292. A job drives the repeats too. The 13,059 evaluations of the sweep cover
+8,195 different combinations of agent, file, weather and route, so they hold less independent evidence than
+their number suggests. `tools/route_geometry.py` gives each route the id by which repeats can be found
+(`route_geometry_id` in the harvest).
+
 **Difficulty score range** (see §7): `_long` files score high (`routes_town04_long` = 73.26);
 `_short`/`_tiny` files collapse to a narrow, mostly weather-driven band because their geometry and
 scenario terms are degenerate per the note above.
@@ -267,7 +276,8 @@ scenario terms are degenerate per the note above.
 Scenario triggers are defined in `leaderboard/data/scenarios/town*_all_scenarios.json`. All
 scenario types share **identical spawn locations** within a town — confirmed by comparing position
 sets across all 7 types: zero differing positions (486 unique positions in Town01, 119 unique
-20 m-grid cells).
+20 m-grid cells). *(Not for Town07 and Town10HD since 2026-11-30: their files held triggers of Town02
+until then, and now hold their own, with other positions for each type.)*
 
 | Scenario ID | Description | Difficulty weight |
 |-------------|-------------|-------------------|
@@ -880,7 +890,10 @@ from what is already in the directory. *(Until 2026-11-22 each route restarted a
 `shard_00000.tar`, so the routes of a multi-route job overwrote one another's shards. Sensor data
 sharded before that date is affected. The recorded scores are not, but the stall watchdog ended many
 jobs early because of it, see §9.)* When a job's evaluator exits, the worker
-removes any staging directory it left behind in `/dev/shm`.
+removes any staging directory it left behind in `/dev/shm`. Frames whose shard could not be written, or
+was being written when the evaluator was killed, are kept there under another name (§9, *Storage
+failures*). `tools/unpack_shards.py` unpacks nothing and exits with 1 when two frames of a job have the
+same name, also with `--purge`, because one would replace the other.
 
 ### run_summary.json
 
@@ -969,9 +982,12 @@ directory. `tools/harvest_results.py` labels each job with the status of its lat
 **Several attempts, one result per route (2026-12-23).** The harvest and the outcome tables
 (`classify_outcomes.py`, `verification_report.py`, `paper_artifacts.py`) read the job directory and
 the attempts archived under `.previous_attempts/`, and keep one record per route
-(`classify_outcomes.record_rank`): first a record of the route being driven (completed, or failed by
-driving) over a setup error, an agent crash or a simulator crash, then the record from the attempt
-that got through the most routes. Neither choice looks at the score.
+(`classify_outcomes.record_rank`): the one of the first attempt that drove the route (completed, or failed
+by driving). If every attempt ended there with a setup error, an agent crash or a simulator crash, the last
+one counts. Neither choice looks at the score. *(Until 2026-12-24 the attempt that got through the most
+routes counted. Under a time limit that is the one that lost the least time: in a simulation with 36 to 37%
+timed-out routes over all attempts, the chosen ones had 25 to 27%; with the first attempt they have 34 to
+36%. Jobs of the July and August 2026 campaigns have one directory each, so their numbers do not change.)*
 
 **Output from before the queue.** `reset` restarts job ids at 0 and keeps the dataset tree, so
 a job's path can hold what an earlier queue wrote. A queue now carries a campaign id that every
@@ -1066,7 +1082,8 @@ difficulty = geo_score + scen_score + weather_diff
 
 **Observed score ranges** (from offline computation on all route files):
 - Highest: `routes_town04_long.xml` = 73.26 (geo=29.69, scen=43.57)
-- Lowest: `routes_town07_short.xml` = 0.14 (geo=0.14, scen=0.00)
+- Lowest: `routes_town10_short.xml` = 1.97 (geo=0.20, scen=1.76). *(In the July sweep, whose files for
+  Town07 and Town10HD held triggers of Town02: `routes_town07_short.xml` = 0.14, scen=0.00.)*
 
 ### Redundant pruning
 
@@ -1097,6 +1114,26 @@ number swap:** the honest conclusion is that a single route+scenario+weather sca
 model, for two independently diagnosed reasons (next subsection). It is reported this way
 deliberately — the old n≈204 figures should not be cited.
 
+> **Correction (2026-12-24): no sign of these correlations is established, TCP's included.** The "sig"
+> marks above rest on p-values that count every route as independent. All routes of a file share one
+> difficulty value, though, and files also differ in how well they go for other reasons, such as the town.
+> In simulated campaigns in which difficulty had no effect, 40 to 80% of such p-values were below 0.05, and
+> a correlation as large as TCP's at n=269 came up in 20 to 31% of them. The p-values of
+> `tools/difficulty_validation.py` now come from shuffling the difficulties among route files and weathers;
+> in the same simulations no more than 5% are below 0.05, and strong effects are still found. On the full
+> sweep, with its 27 route files:
+>
+> | | n | Spearman ρ | p |
+> |---|---:|---:|---:|
+> | all agents | 13,059 | +0.44 | 0.13 |
+> | CILRS / NEAT / Roach / InterFuser / TCP | | +0.53 / +0.45 / +0.40 / +0.36 / +0.30 | 0.14 / 0.14 / 0.17 / 0.17 / 0.25 |
+> | route part / scenario part / weather part | 13,059 | +0.35 / +0.49 / −0.08 | 0.34 / 0.09 / **0.002** |
+>
+> So TCP is not shown to be *anti*-correlated, here or under *Per-agent nuance* below, and the positive sign
+> for all agents may come from the 27 files. The practical conclusion stands: the score does not predict
+> performance well enough to leave out conditions by it. More in B1 of
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
+
 Note the methodological point that still holds: **per-route granularity is what makes any
 validation possible at all** — per-*file* aggregation (n = 13) is far too coarse. The harvester's
 per-route recovery is the enabling instrument; the negative result is a property of the *scalar
@@ -1118,9 +1155,12 @@ model*, not of the measurement.
 > (§11), is withdrawn.** Refitted with a constant on the full sweep of 2026-07-21, `illum_dark` is
 > significant for no agent, and in the plain failure shares only Roach clearly fails more often at
 > night (30.3% against 15.0% at noon). Driving scores do fall at night on the same routes, by 8
-> points for Roach, 5 for CILRS and 3 for TCP. The AUC values quoted below come from fits of the same
-> kind; on the full sweep a constant hardly changes them, but no model predicts failures noticeably
-> better than the plain mean failure rate. Numbers and limits: B2 and B3 in
+> points for Roach, 5 for CILRS and 3 for TCP. NEAT's L40S campaign shows no effect of darkness either.
+> The statements about the other weather axes do not hold for the same reason: the text below calls them
+> noise, B2 called `road_water` and `cloud` significant, and with a constant the sample shows nothing for
+> them. The AUC values quoted below come from fits of the same kind; on the full sweep a constant hardly
+> changes them, but no model predicts failures noticeably better than the plain mean failure rate.
+> Numbers and limits: B2 and B3 in
 > [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md). The illumination
 > triads below are a separate experiment and stand as reported; the full sweep does not repeat their
 > order of the agents (there Roach, not NEAT, is affected most). **In both, all nights were driven with
@@ -1274,6 +1314,14 @@ are not identically distributed across agents. The means are informative and the
 unambiguous, but a fully rigorous cross-agent comparison should be condition-matched (per weather×town
 cell) — worth a paragraph if the ranking is load-bearing in the paper.
 
+> **Condition-matched comparison and repeated routes (2026-12-24).** On the routes and weathers that both
+> agents of a pair drove, TCP scores above Roach (+7.3 points [+2.4, +12.5]) and NEAT (+9.3 [+3.5, +15.7]),
+> and all four score 24 to 37 points above CILRS. **InterFuser's fall below Roach is not confirmed**: there it
+> is 4.4 points above Roach [−4.0, +12.6] and 2.9 below TCP [−2.3, +8.3]. The ranking is thus not "settled"
+> as the text above says. The 13,059 evaluations also contain repeats of the same route in the same job;
+> with each counted once (8,195), the means are TCP 64.2, Roach 59.4, InterFuser 53.3, NEAT 49.1 and CILRS
+> 25.1. Tables: §C of [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
+
 **Validation smokes (post-resilience):** interfuser 8/8 and tcp 8/8 routes; CILRS/NEAT/Roach 4/4
 each — zero agent-code errors, zero GPUs parked. LAV 0/4 (server crash at `load_world`). These
 confirm the five productive agents are integration-clean; residual failures are host/server, not
@@ -1302,7 +1350,7 @@ outages, which is itself the reliability evidence (§9).
 ### InterFuser detailed frame statistics
 
 Observed frames per run (`global_steps`): 11,150–11,342 (mean ~11,220).
-Each run covers all routes in the route XML file (routes_town04_long has 5 sub-routes).
+Each run covers all routes in the route XML file (routes_town04_long has 20).
 
 ### Sensors saved per InterFuser run
 
@@ -1449,9 +1497,12 @@ a `(2,)` array and `if init_y > threshold` raised.
 
 #### No code bugs found
 
-The reimplementation is faithful to the reference. The observed "stuck for thousands of frames
-then moves briefly" behaviour is model-inherent — identical to running the original
-`InterfuserAgent`. See §5.3 for the full controller analysis.
+The observed "stuck for thousands of frames then moves briefly" behaviour is model-inherent —
+identical to running the original `InterfuserAgent`. See §5.3 for the full controller analysis.
+
+*(This section called the reimplementation faithful to the reference. A comparison on synthetic drives found
+three differences, corrected on 2026-12-24: a new control on every tick instead of every second one, bilinear
+instead of bicubic resizing, and the side views cut out one pixel further left. See §5.3.)*
 
 ### Cluster reliability — intermittent CARLA GL segfault (host issue) + resilience
 
@@ -1574,8 +1625,17 @@ unit tests and local reproductions only; none has run on the cluster.
 only timeouts were, so a simulator crash ended the job after the routes it had finished. A retry
 still starts the route file from its first route and archives the previous attempt's directory,
 so a retried job costs its full runtime again. An attempt that ended within `LAUNCH_FAIL_SEC`
-without driving a route is handed back without using an attempt, at most
-`JOB_MAX_LAUNCH_FAILURES` times.
+without a route record, or in which the agent failed before it drove any route, is handed back
+without using an attempt, at most `JOB_MAX_LAUNCH_FAILURES` times.
+
+*Since 2026-12-24* the second case counts however long the attempt took: a file of twenty routes loads
+twenty worlds before it has failed on every one. TCP, NEAT and LAV load their network in the first tick, so
+on a broken GPU their routes are recorded as `Agent crashed`; a crash in the first second of driving is
+taken for a failure to start as well. A job also remembers on which GPUs it did not start (`launch_failed_on`
+in the queue), and is left to other nodes, or to other GPUs of the node, while any of them is at work.
+In simulated campaigns with one broken node of two, that node used up the starts of up to two healthy
+jobs at the end of the queue; with this rule all healthy jobs completed. An evaluator that dies or hangs
+after its last route no longer spoils complete results: they decide.
 
 **Server after a simulator failure.** The check before each job only asks whether the server's
 port accepts a connection. A server that hangs without exiting can pass it, and each following job
@@ -1588,7 +1648,9 @@ answered. This case was found by reading the code; it has not been observed in t
 highest count seen for that directory. A retry reuses the directory and starts it empty. When the
 same GPU ran the job again without the watchdog seeing the GPU idle in between, the retry's count
 stayed below the previous attempt's, and the retry was killed as stalled once `WATCHDOG_STALL` had
-passed without it catching up. The watchdog now resets when the attempt id changes.
+passed without it catching up. The watchdog now resets when the attempt id changes. Progress is a change
+in the number of the job's files, those waiting on the node included, or a new note of the agent about a
+failed write (2026-12-24), so that a drive with nowhere to write its data is not taken for a stalled one.
 
 *Final campaign.* From 2026-07-15 to 2026-11-22 every route of a job numbered its shards from 0 (§6),
 so only a route longer than all earlier ones of its job added files, and the watchdog killed jobs that
@@ -1621,6 +1683,17 @@ one broken worker took a job every few seconds and marked the queue failed while
 were still on their first jobs. When no worker is left on any node of an allocation and jobs are
 pending, the coordinator ends the run instead of idling to the time limit.
 
+*Since 2026-12-24* a worker whose GPU has had no CARLA server for `PARK_GIVE_UP_SEC` (2,700 s; 0 = never)
+counts as gone until a server starts. Without this, an allocation on which no server could start, for
+example because of a broken image, idled to its limit, since a parked GPU is tried again without end. A node
+whose coordinator ends with an error, and a queue file that stays unreadable, do not keep the others waiting
+either.
+
+**Servers of other campaigns (2026-12-24).** Every server carries the state directory of its campaign in its
+environment (`HPC_CARLA_CAMPAIGN`). A campaign neither uses nor ends a server of another one, nor a program
+that it did not start; the GPU is then parked, and the message asks for another `BASE_RPC_PORT`. Before, two
+campaigns on one node with the default ports drove in the same simulations.
+
 **Agent that cannot drive (2026-12-23).** The rule above let one broken agent end a run. Its jobs fail
 within seconds and do not count towards its coverage quota, so its next job always came first and
 every worker met its limit. In a simulation with the scheduler's own code (five agents, one that
@@ -1646,8 +1719,21 @@ the watchdog killed the drive after `WATCHDOG_STALL`, and nothing recorded the r
 driven three times and ended as `killed` or `no_result`. After two failed shards in a row the stager
 now writes the error into its `.unpublished` marker, which the scheduler reads when the evaluator
 was killed, and the watchdog counts the frames waiting on the node as progress. These frames take up
-node-local memory (`/dev/shm`) until the route ends, and those that could not be written stay there
-afterwards, as before (`*.recovery-*` and `final-*` under `HPC_CARLA_STAGE_ROOT`).
+node-local memory (`/dev/shm`) until the route ends.
+
+*Full disks (2026-12-24).* `cv2.imwrite` and `numpy.save` can leave a file cut short by a full disk without
+an error, so the agent now writes the encoded frame itself and notices. A stage that has run full is
+emptied by the next shard; before, no job on that node got as far as writing one. With a full log disk,
+`print()` raised in the evaluator, and the leaderboard recorded every route as a crash of the agent
+(`leaderboard/utils/log_stream.py` now drops what cannot be logged).
+
+*Frames kept on a node.* The marker `.unpublished` lies in the stage while a shard is being written and stays
+if that fails. A stage with the marker is not deleted when the evaluator has ended, but renamed to
+`<name>.recovery-<id>` under `HPC_CARLA_STAGE_ROOT`, and the worker log names it; since 2026-12-24 this
+includes the last shard of a route, whose frames used to stay behind as `final-*` without a message when the
+evaluator was killed in it. Whenever a route starts or a shard fails, the oldest kept stages are deleted
+until the rest leave as much room free as they take up. A stage without new files for a day belongs to a job
+that was cut off, and is treated the same way.
 
 **Agent memory.** The route indexer keeps every route's configuration for the whole route file,
 and each configuration kept its route's agent, so the models of all finished routes stayed
@@ -1773,6 +1859,8 @@ n = 1,648 it washes out (pooled Spearman ≈ 0). The earlier encouraging correla
 InterFuser −0.642, TCP −0.311) were small-sample artifacts — at scale InterFuser collapses to
 noise and **TCP's sign flips positive** (its cautious control times out in dense grid towns the
 geometry proxy scores "easy"). Difficulty is **agent-relative**, not a scene property. (§7)
+**Corrected on 2026-12-24: the positive sign can be chance, for TCP and for all agents together (note in
+§7). What stands is that the score does not predict performance.**
 
 **F3 — Two of the scalar's three inputs are structurally degenerate for the routes collected.** The
 `_short`/`_tiny` route files — the entire current sweep — store only endpoints; the driven path is

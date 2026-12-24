@@ -30,6 +30,15 @@ inadequate (pooled ≈0; per-agent inconsistent, even sign-flipping) — which m
 rework and the "difficulty is agent-relative" finding (see the map-density and 2-waypoint results in
 `PAPER_REFERENCE.md §7`).
 
+> **Correction (2026-12-24): do not cite the p-values of this section.** They count every route as
+> independent, although all routes of a file share one difficulty value. In simulated campaigns in which
+> difficulty had no effect, a correlation as large as TCP's here (0.138 at n=269) came up in 20 to 31% of the
+> cases, and one as large as the route part's (0.088) in 18 to 29%. **So neither TCP's positive sign nor the
+> route part's negative one is established**; "washes out" and "small-sample artifacts" stand.
+> `tools/difficulty_validation.py` now computes p-values that allow for this. The 1,648-row harvest was not at
+> hand to run it again; for the full sweep see B1 in
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
+
 ---
 
 ## Item #4 — Table 2, harvest-based (§7.3)

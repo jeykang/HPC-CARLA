@@ -219,23 +219,30 @@ Finished jobs stay finished, and jobs that were cut off mid-run are put back in 
 queue. Do **not** use `run` for this: `run` builds a fresh queue, so every job would be
 scheduled again.
 
-**If a run ends early.** A worker whose jobs fail within seconds (a container that does
-not start, a GPU that cannot be used) pauses and, after about 45 minutes of that, stops.
-Once no worker is left on any node while jobs are still pending, the coordinator ends the
-allocation and leaves the queue as it is. The reason is in `logs/worker_<node>_gpu<N>.log`,
-and `python3 continuous_cli.py status` shows those GPUs as `degraded` or `failed`. Fix the
-cause, then `resume`.
+**If a run ends early.** A worker whose jobs fail within seconds or drive no route (a
+container that does not start, a GPU that cannot be used) pauses and, after about 45
+minutes of that, stops. A GPU on which no CARLA server starts is parked: its worker tries
+again every five minutes, and after 45 minutes (`PARK_GIVE_UP_SEC=2700`) it counts as gone
+too. Once no worker of any node can take a job while jobs are still pending, the
+coordinator ends the allocation and leaves the queue as it is. The reason is in
+`logs/worker_<node>_gpu<N>.log`, and `python3 continuous_cli.py status` shows those GPUs as
+`degraded`, `parked` or `failed`. Fix the cause, then `resume`.
+
+**If other people's jobs run on your nodes.** Servers use the ports from
+`BASE_RPC_PORT=2000` upwards. A GPU whose port belongs to another campaign or program is
+parked, and the worker log says so; nothing of theirs is stopped. Export another
+`BASE_RPC_PORT` (3000, for instance) before `run` or `resume`.
 
 ---
 
 ## 4. Export & compare
 
 **What you're actually collecting.** Each route *file* is a **suite** of many short
-routes (a `_tiny` file can hold 300–450), run in sequence and **checkpointed per
-route**. On unstable hardware a server may crash after a handful of routes, so whole
-*files* rarely finish — but every route completed before that is saved. **The metric
-is per-route, not per-file.** `tools/harvest_results.py` pulls those per-route scores
-out of every job's `results.json` (including crashed/timed-out files), so your real
+routes (a `_tiny` file holds 117 to 442, many of them repeats of each other), run in
+sequence and **checkpointed per route**. A job can end before its file is finished, at its
+time limit or because its server crashed, but every route completed before that is saved.
+**The metric is per-route, not per-file.** `tools/harvest_results.py` pulls those per-route
+scores out of every job's `results.json` (including crashed/timed-out files), so your real
 yield is the **route-eval count** — far higher than the queue's "completed jobs"
 number. Track that, not file-completions.
 
@@ -255,11 +262,14 @@ A100-vs-your-cluster comparison.
 
 ## 5. What to expect on L40S vs A100 (the interesting part)
 
+*(Written before the L40S campaigns; what they showed is in
+[`README.md`](../README.md#l40s-cross-hardware-run).)*
+
 | Dimension | A100 (baseline) | L40S (expected) |
 |---|---|---|
 | **CARLA server stability** | intermittent `Signal 11` at GL init; the resilience layer (kill/health-check/park) fires often | RTX rasteriser → should boot & render cleanly; parks/restarts rarely if ever |
 | **Throughput** | sim ~8–12× slower than real-time; low route-evals/GPU-hr | should be markedly faster |
-| **Routes completed per file** | a few before a server crash → whole files rarely finish; the harvester recovers the per-route data | a stable server can run whole suites → many more route-evals, and actual full-file completions |
+| **Routes completed per file** | whole files rarely finished, mostly because the stall watchdog ended jobs that were still working (corrected on 2026-11-22), partly because of server crashes; the harvester recovers the per-route data | a stable server can run whole suites → many more route-evals, and actual full-file completions |
 | **`LAV`** | crashes the server on `load_world` → excluded | may run — add `lav` to `AGENTS` to test (a real comparison finding) |
 | **Agent driving scores** | the baseline `score_composed` per agent/route/weather | should be *similar* (agent skill is hardware-independent); large divergence would flag a rendering-timing artifact worth investigating |
 

@@ -56,7 +56,7 @@ demand by each agent's `fetch_weights.sh`.
 ├── persistent_carla_worker.sh        # per-GPU worker (server + agent)
 ├── leaderboard/team_code/
 │   ├── consolidated_agent.py         # universal agent: runs a YAML pipeline each tick
-│   ├── pipeline_modules.py           # reusable pipeline stage classes (~2500 lines)
+│   ├── pipeline_modules.py           # reusable pipeline stage classes (~2600 lines)
 │   ├── configs/{tcp,interfuser,cilrs,neat,roach,lav}.yaml
 │   └── {tcp,interfuser,cilrs,neat,roach,lav}/   # per-agent model code + fetch_weights.sh
 ├── tools/                            # analysis (see below): harvest_results, difficulty_validation,
@@ -95,8 +95,8 @@ because of a time limit or an error, the records already written can still be ha
 `per_route_results.csv`, one row per saved route evaluation. A row can describe a completed drive,
 a driving failure, or a simulator crash. The queue records the outcome of the enclosing job
 separately; for a job that ran more than once, its rows carry the status of the latest attempt.
-Such a job still has one row per route: of the attempts that drove the route, the one that got
-through the most routes is used, and a setup error or simulator crash only where no attempt drove it.
+Such a job still has one row per route: the first attempt that drove the route counts. A setup error
+or simulator crash is used only where no attempt drove it, and then the latest.
 
 If an allocation ends while jobs are running, the next `start` puts those jobs back in the queue.
 The exception is a job whose `results.json` shows that its whole route file had already been
@@ -115,9 +115,9 @@ A failed attempt records why it failed in the job's `failure_kind`:
 | `simulator` | a route is recorded as `Simulation crashed`, or the evaluator took its crash exit | requeued as above; the GPU's CARLA server is replaced first |
 | `no_result` | the evaluator ran but recorded no route (for example a client timeout on a hung server) | requeued as above; the server is replaced first |
 | `killed` | the evaluator died from a signal after recording routes | requeued as above |
-| `launch` | the evaluator exited within `LAUNCH_FAIL_SEC` (default 120 s) without recording a route | handed back without using an attempt, up to `JOB_MAX_LAUNCH_FAILURES` (default 3) times |
-| `agent` | the agent's code or configuration failed | final. If it failed within `LAUNCH_FAIL_SEC` and no route was driven, it is handed back like `launch` |
-| `storage` | sensor writes failed with an I/O error; the route records are intact, the saved sensor data is not. Frames that could not be written to a full dataset disk are kept on the node, and the worker log names the directory | final; fix the storage, then `retry` |
+| `launch` | the evaluator could not be started, or exited within `LAUNCH_FAIL_SEC` (default 120 s) without recording a route | handed back without using an attempt, up to `JOB_MAX_LAUNCH_FAILURES` (default 3) times, and left to other GPUs and nodes while any of them is at work. A missing route or scenario file is final at once |
+| `agent` | the agent's code or configuration failed, wrong sensor settings included | final. If no route was driven, it is handed back like `launch`, however long the attempt took |
+| `storage` | sensor writes failed with an I/O error; the route records are intact, the saved sensor data is not. Frames that could not be written to a full dataset disk are kept on the node until later jobs need the space there, and the worker log names the directory | final; fix the storage, then `retry` |
 | `incomplete`, `evaluator`, `interrupted` | anything else | final |
 
 A requeued job starts its route file from the first route. Set `RESTART_SERVER_ON_SIM_FAILURE=0`
@@ -125,12 +125,15 @@ to keep the server after a `simulator` or `no_result` failure.
 
 A worker whose jobs keep failing within seconds (a broken container, checkout or GPU) pauses
 instead of taking the next job: after `FAST_FAIL_LIMIT` (3) failures in a row that each ended
-within `FAST_FAIL_SEC` (120 s) it waits `FAST_FAIL_BACKOFF_SEC` (60 s, doubling up to
-`FAST_FAIL_BACKOFF_MAX_SEC`, 900 s) and then tries one job. After `FAST_FAIL_MAX_BACKOFFS` (6)
-pauses in a row it stops, about 45 minutes with the defaults. When every node of an allocation
-has no worker left and jobs are still pending, the coordinator ends the run with the queue
-intact. The health table shows such a worker as `degraded` while it pauses and `failed` once it
-has stopped.
+within `FAST_FAIL_SEC` (120 s), or drove no route, it waits `FAST_FAIL_BACKOFF_SEC` (60 s,
+doubling up to `FAST_FAIL_BACKOFF_MAX_SEC`, 900 s) and then tries one job. After
+`FAST_FAIL_MAX_BACKOFFS` (6) pauses in a row it stops, about 45 minutes with the defaults. The
+health table shows such a worker as `degraded` while it pauses and `failed` once it has stopped.
+
+A GPU whose CARLA server does not start is `parked`, and its worker tries again every
+`PARK_RETRY_SEC` (300 s). After `PARK_GIVE_UP_SEC` (2,700 s) without a server it counts as a GPU
+without a worker until a server does start. When no GPU of an allocation has a worker left and jobs
+are still pending, the coordinators end the run with the queue intact.
 
 An agent that cannot drive (its weights are missing, or it crashes in its first tick) fails as
 quickly, on every worker. After such a job the agent's next one waits `AGENT_REST_SEC` (600 s)
@@ -175,10 +178,12 @@ fail on different axes. So difficulty is also analysed as a **vector**:
   model `P(fail)=1−exp(−λ₀ − Σ λⱼ·xⱼ)`, reporting each axis's hazard weight per agent with CIs — and
   flagging axes the current sample can't identify. λ₀ holds the failures that no axis explains.
   Validated on synthetic agents ([`tools/noisy_or_sanity.py`](tools/noisy_or_sanity.py)): the fit
-  tells those made sensitive to illumination from those that were not, and does not blame failures
-  that have nothing to do with the axes on illumination.
+  tells those made sensitive to illumination from those that were not, and it does not count other
+  failures as an effect of illumination.
 - [`tools/difficulty_validation.py`](tools/difficulty_validation.py) correlates difficulty against
-  per-route driving score.
+  per-route driving score. Its p-values come from shuffling the difficulties among route files and
+  weathers, because all routes of a file share one value (see *P-values of the difficulty score*
+  under [Changes since the paper](#changes-since-the-paper)).
 
 ---
 
@@ -215,10 +220,11 @@ still accepted and has no effect.
   signals the coordinator only if the recorded PID still is that process on this host. A local
   run stops its idle CARLA servers and its metrics daemon when it ends; a server whose evaluation
   is still running is left up, and `stop --force` ends those too. `KEEP_CARLA_SERVERS=1` keeps
-  the servers for the next local run. If a new run starts while such an evaluation is still going
-  on, that GPU takes no job and its server is not restarted until it has ended; the
-  `JOB_TIMEOUT_SEC` it was started with still applies. `start` waits up to a minute for an earlier
-  coordinator that is shutting down, and `stop` also ends a `start` that is still waiting.
+  the servers for the next local run with the same state directory; a server belongs to the campaign
+  that started it, and no other campaign uses or ends it. If a new run starts while such an
+  evaluation is still going on, that GPU takes no job and its server is not restarted until it has
+  ended; the `JOB_TIMEOUT_SEC` it was started with still applies. `start` waits up to a minute for
+  an earlier coordinator that is shutting down, and `stop` also ends a `start` that is still waiting.
 - **Retrying.** `continuous_cli.py retry` puts every failed job back in the queue, for example after
   an outage that used up the automatic attempts. `--max-attempts N` leaves out jobs that have had N
   or more. A job beyond `JOB_MAX_ATTEMPTS` runs once per `retry`.
@@ -232,13 +238,16 @@ python3 tools/sensitivity_matrix.py     # per-axis × per-agent difficulty sensi
 ```
 
 The outcome and failure-model tools treat a simulator crash as an infrastructure failure, not as
-the agent failing to drive (see [Changes since the paper](#changes-since-the-paper)).
+the agent failing to drive (see [Changes since the paper](#changes-since-the-paper)). During a run
+they leave out the routes that running and pending jobs have yet to drive, and say how many.
 
 The dataset directory outlives a queue `reset`. `harvest_results.py`, `classify_outcomes.py`,
 `verification_report.py` and `paper_artifacts.py` report the current campaign, the one
 `job_queue.json` describes, and say how much they left out. `--all-campaigns` makes each of them
-include everything. A queue from before `reset` wrote campaign ids is scoped by time instead:
-see [Results after a queue reset](#changes-since-the-paper).
+include everything. For another campaign, for example one that `reset` has put into
+`collection_state/previous_queues/`, name its directory with `--state-root` (with
+`harvest_results.py`: its queue file with `--queue`). A queue from before `reset` wrote campaign ids
+is scoped by time instead: see [Results after a queue reset](#changes-since-the-paper).
 
 **Running on a different cluster (L40S)?** See [`examples/CLUSTER_SETUP.md`](examples/CLUSTER_SETUP.md)
 and the one-file launcher [`examples/run_cluster.sh`](examples/run_cluster.sh) — edit one config
@@ -270,6 +279,19 @@ Each agent had a saved record in all 168 town × weather combinations and a non-
 Both means include the 105 Town06 and Town10 crash records per agent. Each of those records
 contributes zero to both columns. Every agent was assigned the same 567 jobs, but the jobs
 produced different sets of episode records, so the means cover different episodes.
+
+**The route files repeat routes.** Counted within each file, their 2,352 routes are 690 different ones.
+The 13,059 evaluations therefore cover 8,195 combinations of agent, route file, weather, and route; the
+others drive one of these again in the same job, with the same score in 78 to 85% of the repeated
+combinations, depending on the agent. If each combination counts once, the mean driving scores are
+TCP 64.2, Roach 59.4, InterFuser 53.3, NEAT 49.1, and CILRS 25.1.
+
+**The order of these means is not a ranking of the agents**, since each agent drove other conditions. On the
+routes and weathers that two agents both drove, TCP scores 7.3 points [2.4, 12.5] above Roach and 9.3
+[3.5, 15.7] above NEAT, and all four others score 24 to 37 points above CILRS. InterFuser is 2.9 points
+[−2.3, 8.3] below TCP and 4.4 [−4.0, 12.6] above Roach, so its place is open. Roach completes the most routes
+(74% of the shared ones, TCP 50%). Details: section C of
+[`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
 
 CILRS had the lowest mean driving score. We checked channel order, normalization, command mapping,
 brake gating, and checkpoint loading and found no integration error that explained its low score.
@@ -321,10 +343,14 @@ probably driven with faulty route inputs** and say little about LAV (see *LAV's 
 [Changes since the paper](#changes-since-the-paper)). At night the headlights were off, on both
 systems (see *Headlights* there).
 
+Those are four routes. Over its whole L40S campaign NEAT did as well at night as at noon: on the same
+145 routes, its driving score was 0.6 points higher at night (95% interval −2.6 to +4.0) and its share of
+failures 0.1 points lower (−3.6 to +3.6).
+
 A separate model of episode failure fitted to the full campaigns gave NEAT a darkness weight of 0.58
-on A100 and 0.50 on L40S. That model had no constant term, and **its darkness weights do not show an
-effect of darkness** (see *Darkness weights* under
-[Changes since the paper](#changes-since-the-paper)).
+on A100 and 0.50 on L40S. That model had no constant term. With one, the weights are 0.05 [−0.15, 0.25]
+and 0.00 [−0.15, 0.15]: **neither campaign shows an effect of darkness on NEAT's failures** (see
+*Darkness weights* under [Changes since the paper](#changes-since-the-paper)).
 
 Watchdog stall restarts on L40S: LAV 388, TCP 1, NEAT 0.
 
@@ -547,13 +573,99 @@ reproductions only; **none of them has run on a cluster yet**.
   darkness significant for every agent, even in simulated campaigns in which weather had no effect
   (200 of 200 fits; 0 of 1,000 with a constant). **The claim that darkness raises the failures of
   all five agents, and the order of the agents by it, do not hold.** Refitted with a constant, the
-  final campaign shows no significant darkness weight for any agent. In the plain failure shares,
+  final campaign shows no significant darkness weight for any agent, nor does NEAT's L40S campaign
+  (0.00 [−0.15, 0.15], where the old fit gave 0.50). In the plain failure shares,
   only Roach clearly fails more at night (30% against 15% at noon); driving scores do fall at night
-  on the same routes, by 8 points for Roach, 5 for CILRS and 3 for TCP. The headlights were off in
+  on the same routes, by 8 points for Roach, 5 for CILRS and 3 for TCP. (With each repeated route
+  counted once these are 9, 6 and 3, and TCP's could be chance.) The headlights were off in
   all of these nights (see *Headlights* above). Numbers and limits:
   [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md), B2 and B3.
   `tools/difficulty_model_comparison.py` had the same fault, and its AUC now ranks only routes of
   the same held-out fold against each other.
+
+Fixes made on 2026-12-24: the smaller faults that the same review had found. They are covered by tests
+and by simulated campaigns on one computer, with stand-ins for CARLA, the container, SLURM and the
+agents. **None of them has run on a cluster yet.**
+
+*Results and analysis*
+
+- **P-values of the difficulty score.** `tools/difficulty_validation.py` counted every route as
+  independent. All routes of a file share one difficulty value, though, and files also differ in how well
+  they go for other reasons. In simulated campaigns in which difficulty had no effect, 40 to 80% of the
+  correlations came out significant at the 5% level. The p-values now come from shuffling the
+  difficulties among route files and weathers, and no more than 5% do. **The p-values published for the
+  final campaign (below 10⁻⁴) do not hold.** Its correlation of difficulty with driving score (+0.44) has
+  p = 0.13, and that of no single agent is significant; only the small one of the weather part is
+  (−0.08, p = 0.002). That the score does not justify dropping conditions still holds. Numbers:
+  [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md), B1.
+- **Which attempt counts.** Where several attempts had driven a route, the result tools took the one that
+  had got through the most routes. Under a time limit that is the attempt that lost the least time, so
+  its routes timed out less often: 25 to 27% in a simulation, against 36 to 37% over all attempts. The
+  first attempt that drove a route counts now. The campaigns of July and August 2026 are not affected,
+  because each of their jobs has one directory.
+- **Reports on one campaign, also during a run.** Routes that a job had yet to drive counted as
+  infrastructure failures. `paper_artifacts.py` took GPU load and simulation speed from every campaign
+  on the disk, and `--state-root` did not choose the campaign. Both are corrected, and the tools end with
+  an error when they find no results.
+- **Figures.** `genfig.py` looked for durations, images and scores under names that nothing writes. Its
+  throughput figure showed one job of an hour for any number of GPUs, and the sensor mosaic and the
+  topology map were empty. These three images are removed from `paper_figures/`. A figure without data is
+  not drawn any more. See *Figure generation* in [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md) (§10).
+
+*Running jobs*
+
+- **Jobs that do not start.** An attempt in which the agent failed before it drove any route is handed back
+  however long it took. A crash in the first second counts as well, because TCP, NEAT and LAV load their
+  network in the first tick; on a broken GPU their jobs used to fail for good. A job that did not start on
+  one GPU is left to the others while any of them is at work: near the end of a queue, a broken node could
+  use up all three starts of a job. An allocation in which no GPU gets a CARLA server ends after
+  `PARK_GIVE_UP_SEC` instead of idling until its time limit.
+- **Finished results stay finished.** An evaluator that died or hung after its last route, while it let go
+  of the simulator, turned a complete job into a failed one. And while the evaluator of an earlier attempt
+  still held the lock of its job, no worker was given any job; that job is now passed over.
+- **Several campaigns on one computer.** Two campaigns with the same ports used and ended each other's
+  CARLA servers. Every server now carries the state directory of its campaign. If a port belongs to
+  another program, the GPU is parked and the message says to set `BASE_RPC_PORT`, which generated SLURM
+  jobs now follow. `CARLA_ADOPT_SERVERS=1` allows a server that was started by hand.
+- **Start and stop.** A stop request during the start-up could get lost. `stop` cancelled a `salloc`
+  session in which an earlier `start --local` had ended, and did not find a job that SLURM had put back in
+  its queue. `start` now refuses settings that are not numbers, and hands on those that used to stay on the
+  login node, such as `COVERAGE_QUOTA` and `HPC_CARLA_COLLECT_DATA`. `--slurm-extra` takes options that begin
+  with a dash (`--slurm-extra=--constraint=v100`), and `--slurm-extra=--gres=gpu:8` replaces
+  `--gpus-per-node`.
+- **Directories outside the project.** `DATASET_DIR` and `HPC_CARLA_STAGE_ROOT` are bound into the
+  evaluator's container. Before, they were missing there unless the site binds them for every container.
+- **Metrics.** The GPU and system files are continued in a new file at `METRICS_ROTATE_MB` (100), and the old
+  one is compressed. On shared nodes the samples named the device where jobs name the worker, so the two did
+  not match. `tools/plot_gpu_util.py` drew any number in a sample as the load of GPU 0.
+
+*Sensor data and full disks*
+
+- **Full disks.** A frame that a full disk cut short was taken for complete. Once the node's stage
+  (`/dev/shm`) had run full, no job on that node wrote another shard. With a full log disk, every route was
+  recorded as `Agent crashed`, and workers and coordinator ended. All of this is corrected, and what cannot
+  be saved is recorded as `storage`.
+- **Frames kept on a node.** Frames whose shard could not be written, or was being written when the
+  evaluator was killed, stay on the node as `*.recovery-*` under `HPC_CARLA_STAGE_ROOT`, and the worker log
+  names the directory. **Copy them soon:** when together they leave less room free than they take up, a
+  later job deletes the oldest.
+- **`tools/unpack_shards.py`** unpacks nothing when two frames of a job have the same name. One used to
+  replace the other, and `--purge` then deleted the only copy.
+
+*Agents and tools*
+
+- **Agent configuration.** A misspelled sensor setting was ignored. A missing one ended as a simulator crash:
+  the server was replaced and the job driven again. Both now stop the agent with a message that names the
+  sensor and the setting, and the job fails as `agent`. A checkpoint that fits the network only in part is
+  reported, and one of which nothing fits is refused. A radar can be used. `continuous_cli.py
+  validate-config` finds these faults before a job is submitted.
+- **Records of a run.** `metadata.json` and `run_summary.json` name the agent, the route and the job, which
+  the scheduler did not hand on before. The summary counts all routes of the job, not only the last one.
+  An error while an agent is taken down no longer costs the result of the route.
+- **Launcher and scripts.** `examples/run_cluster.sh` can be called from inside an interactive job and passes
+  on further `sbatch` options (`SLURM_EXTRA`). A download of model weights that was cut short is noticed
+  and does not stay in place. `make_timelapses.sh`, `list_limited.sh`, `ref.sh`, `tools/generate_scenarios.py` and
+  the stand-ins in `slurm-shim/` did not do what they describe.
 
 Changes to how the agents drive. They bring the pipeline closer to the original agents' code and were
 checked against that code with the same inputs, but not in a simulator. **TCP, CILRS, LAV and, since
@@ -606,6 +718,11 @@ these two towns have their own scenarios (see *Headlights* and *Town07 and Town1
   the pipeline used a bilinear one, and the pipeline cut out the two side views one pixel too far to the
   left. On synthetic drives, InterFuser now gets the original agent's network inputs and gives its
   controls on every tick. How much this changes its scores is not known.
+- **InterFuser's checkpoint (2026-12-24).** It is loaded strictly, as the original agent does. The pipeline
+  accepted any file, and what was missing in it kept random weights. A complete checkpoint drives as before.
+- **Controls that are not numbers (2026-12-24).** A NaN from a network passed the clipping and went to the
+  simulator. The car now brakes fully until the agent gives numbers again, and the log says so. This holds
+  for every agent and changes nothing where all controls are numbers.
 - **LiDAR of InterFuser and LAV (2026-12-23).** Neither YAML says what LiDAR the agent needs. Since
   2026-12-01 the Leaderboard lets an agent choose, and the pipeline then filled the gaps with a weaker
   one: 32 channels, 50 m and 100,000 points per second. The agents now get the Leaderboard's own again
