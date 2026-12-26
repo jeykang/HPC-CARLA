@@ -97,8 +97,8 @@ there because they import a function that did not exist, and 41 pass on both: th
 behaviour that was meant to stay the same, or something the earlier code could not get wrong
 (a job script without a filesystem check is not stopped by one). Of the 88 added on 2026-12-23, 69
 fail on the code as it was before that day's fixes (10 of them because it lacks a function they use)
-and 19 pass on both. On 2026-12-24 the suite grew from 549 tests to 1,020, of which 477 fail on the code
-as it was before that day's fixes, 70 of them because it lacks something they use. `test_figures.py` (14
+and 19 pass on both. From 2026-12-24 to 2026-12-26 the suite grew from 549 tests to 1,021, of which 478 fail on
+the code as it was before those fixes, 71 of them because it lacks something they use. `test_figures.py` (14
 tests) and `test_original_agents.py` (11) come on top; both were run with the packages they need.
 
 **Python versions.** The whole suite was run with Python 3.13. Many files in `tests/audit/`
@@ -132,6 +132,10 @@ by GPS, compass, speed and LiDAR.
   meshes. Both jobs ended as `map` after one attempt; the car had fallen 11.9 m below the road network. With
   the whole town unpacked as the README describes, `retry` completed them. At the 398 places in Towns 1 to 5
   where a route starts, the road was at most 0.25 m from the height that the check expects.
+- **A town that crashes the simulator** (2026-12-26): each of the Towns 1 to 5 with its files in `Maps`, but
+  without the other files that only this town uses. Four loaded. Town03 crashed the simulator, for lack of the mesh
+  of a traffic light; without that one file it did so every time, and with it never. The job ended as
+  `simulator` 31 s after its start, and the worker replaced the server.
 
 **The six agents.** CARLA also drew camera pictures, on the processor (Mesa's Vulkan driver for it), at one
 to four seconds a tick. Each agent drove with its own YAML file and its real networks in Town02: NEAT and

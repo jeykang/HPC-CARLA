@@ -112,7 +112,7 @@ A failed attempt records why it failed in the job's `failure_kind`:
 | `failure_kind` | Meaning | What happens next |
 |---|---|---|
 | `timeout` | `JOB_TIMEOUT_SEC` expired | requeued while the job has attempts left (`JOB_MAX_ATTEMPTS`, default 3) |
-| `simulator` | a route is recorded as `Simulation crashed`, the evaluator took its crash exit, or the CARLA server ended during the drive | requeued as above; the GPU's CARLA server is replaced first |
+| `simulator` | a route is recorded as `Simulation crashed`, the evaluator took its crash exit, or the CARLA server ended during the drive | requeued as above; the GPU's CARLA server is replaced first. If every job in one town ends like that at its first route, the simulator probably lacks some of the town's files (see [Additional towns](#additional-towns)) |
 | `map` | the simulator does not have the map of the route file, or has it without its roads. The official image has only Town01 to Town05 | final; the worker log says what is missing. Install the town (see [Additional towns](#additional-towns)), then `retry` |
 | `no_result` | the evaluator ran but recorded no route (for example a client timeout on a hung server) | requeued as above; the server is replaced first |
 | `killed` | the evaluator died from a signal after recording routes | requeued as above |
@@ -281,9 +281,13 @@ is scoped by time instead: see [Results after a queue reset](#changes-since-the-
 
 CARLA's official image has Town01 to Town05. Town06, Town07 and Town10HD come in a package of their own,
 `AdditionalMaps_0.9.10.1.tar.gz`, **and all of it has to be in the simulator, not only its `Maps` folder.** A
-town's file in `Maps` just names the meshes of its roads, which lie in `Content/Carla/Static`. CARLA loads a
-town without them and says nothing. The car then falls or drives on whatever lies below, and the route
-scores 0, because it counts as driven outside the lanes.
+town's file in `Maps` just names the meshes of its roads and of everything else in it, which lie in
+`Content/Carla/Static`. Two things can happen without them:
+
+- CARLA loads the town and says nothing. The car then falls or drives on whatever lies below, and the route
+  scores 0, because it counts as driven outside the lanes.
+- The simulator crashes while it loads the town. In a test with Town03, one missing mesh was enough, that of a
+  traffic light.
 
 These commands add the package to a copy of the image, as CARLA's own `ImportAssets.sh` does:
 
@@ -309,8 +313,8 @@ singularity exec "$CARLA_SIF" ls /home/carla/CarlaUE4/Content/Carla/Static/Road/
 
 The official image has 11, none of them a road. A town that is complete has hundreds (Town03 to Town05:
 496, 679 and 494). A job whose car is not at the height of the road network one second after its start fails
-as `map`. All of this was tried with Town03, taken out of the image and put back from a package made for
-the test; the real package could not be downloaded there.
+as `map`, and one whose simulator crashed as `simulator`. All of this was tried with Town03, taken out of the
+image and put back from a package made for the test; the real package could not be downloaded there.
 
 **Running on a different cluster (L40S)?** See [`examples/CLUSTER_SETUP.md`](examples/CLUSTER_SETUP.md)
 and the one-file launcher [`examples/run_cluster.sh`](examples/run_cluster.sh) — edit one config
@@ -330,15 +334,18 @@ The queue marked 511 jobs `completed` and 2,324 `failed`. **Of the 13,059 saved 
 
 Each agent had a saved record in all 168 town × weather combinations and a non-crash record in
 126. In the 42 combinations from Town06 and Town10, all 525 records were simulator crashes.
-Most likely that simulator did not have these two maps: each of the 525 is the first route of its file, and
-the official CARLA image has neither map. The run's worker logs would show it (`map not found`).
 
-**The 2,865 evaluations in Town07, 22% of all, say nothing about the agents either.** Their driving score is
-0.1 on average, although 1,115 of them are marked `Completed`. Very probably the simulator had this town without
-the meshes of its roads: a car then drives below the road network, which counts as driving outside the lanes.
-[`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md) gives the evidence and two ways
-to check it without a GPU, and [Additional towns](#additional-towns) the remedy. The right half of the table
-leaves the three towns out:
+**The results in Town06, Town07 and Town10 say nothing about the agents.** The simulator did not have all files
+of these towns:
+
+- **Town07 had no roads.** Its 2,865 evaluations, 22% of all, have a driving score of 0.1 on average, although
+  1,115 of them are marked `Completed`. The cars fell below the road network, which counts as driving outside
+  the lanes. The positions in a saved result file prove it.
+- **Town06 and Town10 very probably crashed the simulator while it loaded them.** Each of the 525 records is the
+  first route of its file, and none has any driving in it.
+
+[`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md) gives the evidence, and
+[Additional towns](#additional-towns) the remedy. The right half of the table leaves the three towns out:
 
 | Agent | route-evals | mean driving score | mean route completion | route-evals, Towns 01–05 | driving score | route completion |
 |-------|------------:|-------------------:|----------------------:|------------:|-------------------:|----------------------:|
@@ -405,9 +412,9 @@ and seed. The rows "all matched" include Town01–Town07 and Town10.
 † Added after the camera-ready, NEAT's on 2026-12-24.
 
 **TCP's shift does not come from the hardware.** It lies in the other 491 episodes, in Town06, Town07 and Town10,
-where TCP scored about 81 points more on the L40S system. Very probably only that system had these towns
-complete. On the A100 system all records of Town06 and Town10 are simulator crashes, and Town07 scores about 0
-for every agent (see [Final campaign](#final-campaign-paper-numbers)).
+where TCP scored about 81 points more on the L40S system. The A100 system did not have these towns complete:
+all its records of Town06 and Town10 are simulator crashes, and in Town07 every agent scores about 0
+(see [Final campaign](#final-campaign-paper-numbers)).
 
 None of TCP's 104 matched A100 simulator crashes recurred on L40S. For NEAT, all 105 recurred, and its 42 matched
 episodes of Town07 are simulator crashes on L40S as well. These 147 pairs scored zero on both systems and count
@@ -752,12 +759,13 @@ for the six agents. **None of the fixes has run on a GPU cluster yet.** What was
   that line in `logs/carla_*.log` would show them.
 - **A server that dies during a drive.** The evaluator waited 10 minutes for an answer, and the GPU with it.
   The scheduler now sees that the port is closed, ends the evaluation after 20 to 30 seconds, and has the
-  server replaced.
+  server replaced. If that happens during the first route of a file, the worker log adds that some of the
+  town's files may be missing in the simulator.
 - **Missing maps.** A route in a town that the simulator does not have was taken for a simulator crash: the
   job was tried three times, each time after a new start of the server. It now fails once, as `map`.
 - **A town without its roads.** CARLA loads a town whose road meshes are missing without a message. The car
-  falls below the road network, every route scores 0, and the job looks like any other. Very probably that
-  happened to the whole of Town07 in the final campaign (see [Final campaign](#final-campaign-paper-numbers)).
+  falls below the road network, every route scores 0, and the job looks like any other. That happened to the
+  whole of Town07 in the final campaign (see [Final campaign](#final-campaign-paper-numbers)).
   The evaluator now compares the car's height with that of the nearest lane one second after the start of a
   route, and such a job fails once, as `map`. A `carla_maps/` folder in the project is not enough for a
   complete town: see [Additional towns](#additional-towns).

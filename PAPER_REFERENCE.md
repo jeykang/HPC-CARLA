@@ -10,8 +10,8 @@ pipelines. The full stratified sweep **completed** on the rebooted pod09/pod17:
 jobs**, with **balanced illumination coverage** (noon/sunset/night ≈ equal) — the
 recovery-and-accounting thesis at full scale (§6, §8). On this balanced 13k set the
 per-agent means dropped ~30 pts and **re-ranked** (TCP top, InterFuser mid) versus the
-earlier coverage-collapsed 1,648-eval slice (§8; on 2026-12-24 it turned out that Town07, 22%
-of the set, very probably had no roads in the simulator: without it, Town06 and Town10HD the
+earlier coverage-collapsed 1,648-eval slice (§8; in December 2026 it turned out that Town07, 22%
+of the set, had no roads in the simulator: without it, Town06 and Town10HD the
 means are 13 to 18 points higher). The difficulty model was reworked and
 **re-validated at n=1648** (analyses §7 pre-date the full sweep): the single scalar
 **washes out**, its geometry/scenario terms are **degenerate** (2-waypoint endpoints),
@@ -1171,7 +1171,7 @@ deliberately — the old n≈204 figures should not be cited.
 >
 > So TCP is not shown to be *anti*-correlated, here or under *Per-agent nuance* below. The strong positive
 > correlation of July (+0.44 for all agents) came from Town07: the score rates its files as easy, and they
-> all score 0, very probably because the simulator had that town without its roads (§8). Harder weather goes
+> all score 0, because the simulator had that town without its roads (§8). Harder weather goes
 > with lower scores, which is shown for CILRS and Roach. The practical conclusion stands: the score does not
 > predict performance well enough to leave out conditions by it. More in B1 of
 > [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
@@ -1347,12 +1347,13 @@ Per-agent mean `score_composed` from the canonical harvest (n = 13,059):
 | NEAT | 1,860 | 55.1 | 79.4 | neural attention fields |
 | CILRS | 4,142 | 24.6 | 54.1 | weak baseline (audited, with one open question, §5.4) |
 
-> **Town07 says nothing about the agents (2026-12-24).** Its 2,865 evaluations, 22% of the sweep, score 0.1 on
-> average, for every agent, although 1,115 of them are marked `Completed`. Very probably the simulator had this
-> town without the meshes of its roads, so that the cars drove below the road network, which counts as driving
-> outside the lanes (evidence and two ways to check it: top of
-> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md)). Town06 and Town10HD have
-> nothing but simulator crashes. On Towns 01 to 05 the table reads:
+> **Town07 says nothing about the agents (2026-12-24, proven on 2026-12-26).** Its 2,865 evaluations, 22% of the
+> sweep, score 0.1 on average, for every agent, although 1,115 of them are marked `Completed`. The simulator had
+> this town without the meshes of its roads, so that the cars fell below the road network, which counts as driving
+> outside the lanes. Town06 and Town10HD have nothing but simulator crashes, very probably because their files were
+> incomplete too (evidence: top of
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md)). On Towns 01 to 05 the table
+> reads:
 >
 > | Agent | n | Mean score_composed | Mean route completion |
 > |---|---:|---:|---:|
@@ -1759,6 +1760,15 @@ at that moment and ends the job with the kind `map` if they are more than 2 m ap
 difference is at most 0.25 m, at every place where a route of the sweep starts. How to install the additional
 towns completely: [`README.md`](README.md#additional-towns).
 
+**A town that crashes the simulator (2026-12-26).** The same incomplete installation can also end the server while
+it loads the town. With the real CARLA, Town03 did so without the mesh of one kind of traffic light
+(`Static/TrafficLight/Streetlights_01/AmericanLightsTCross`), with signal 11; with that mesh it loaded, although
+the other 88 packages that only this town uses were missing. The client reports `failed to connect to newly
+created map` when its timeout is over. The scheduler ends such an evaluation after about 30 s, as described under
+*Server that ends during a drive*, and the job is tried again like after any crash. If the server ended during the
+first route, the worker log now adds that the town's files may be incomplete. A check of the files before the start
+was tried and dropped: even the complete towns name 17 to 39 files each that the official image does not have.
+
 **Full dataset disk at the end of a route (2026-12-24).** An error while the results or the last sensor data
 were written ended the evaluator as if the simulator had crashed (exit status 255). The server was replaced,
 and a job whose results were lost counted as `no_result` and was driven up to three times. The evaluator now
@@ -1788,11 +1798,12 @@ in the six towns that loaded were recorded (6.3%).
 
 Crashed servers do not explain these ends. By the evaluator's code, a server that dies or hangs during
 a drive ends the evaluator with a `RuntimeError` within the 600 s client timeout, before the watchdog
-acts. The sweep's logs hold 528 of them, and 525 belong to the Town06/Town10 crash records. Those most
-likely say `map not found` (see *Missing maps* above): each is the first route of its file, for every agent
-and weather, and on L40S, NEAT's 105 records of these towns were the same while TCP drove there. The
-segfaults of this run fit server start-up (*Cluster reliability* above): after 526 of 2,308 failed jobs
-the next job started after about 40 s instead of 18 s, as it would after a second launch.
+acts. The sweep's logs hold 528 of them, and 525 belong to the Town06/Town10 crash records: each is the first
+route of its file, for every agent and weather. There the server very probably crashed while it loaded the town
+(*A town that crashes the simulator* above). After 526 of 2,308 failed jobs the next job started after about 40 s
+instead of 18 s, as it does in July's code when the server is gone: the scheduler finds its port closed, waits
+20 s and asks for a new server. *(Corrected on 2026-12-26. This passage took the 525 records for missing maps,
+after which the server would have lived on, and the 40 s for a second launch.)*
 
 The accounts of these failures in §8 and in `METRICS_REFRESH_RESULTS_2026-07-21.md` (server segfaults,
 job timeout) were written before this was known. On L40S the watchdog restarted TCP once and NEAT

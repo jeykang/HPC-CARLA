@@ -22,8 +22,9 @@ Everything below is driven by one script: [`run_cluster.sh`](run_cluster.sh).
 - **Town06, Town07 and Town10HD**, which this image lacks, although the default set of routes includes
   them. Install CARLA's additional maps in the image first, as
   [*Additional towns*](../README.md#additional-towns) in the README describes. **Do not copy only their `Maps`
-  folder:** Town07 then has no roads, and every route in it scores 0. Without these towns the campaign runs,
-  and the jobs in them fail within a minute, as `map`.
+  folder:** Town07 then has no roads, and every route in it scores 0. The other two very probably crash the
+  simulator while it loads them. Without these towns the campaign runs, and the jobs in them fail within a
+  minute, as `map`.
 - **Agent weights** — fetched automatically from the published model sources by each
   agent's fetch script during setup. For an offline installation or an expired
   public link, set `TCP_WEIGHTS_SOURCE` or `INTERFUSER_WEIGHTS_SOURCE` to a

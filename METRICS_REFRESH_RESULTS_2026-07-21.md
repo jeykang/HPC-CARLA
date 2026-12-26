@@ -9,21 +9,46 @@ All physical-ceiling checks pass (see §E).*
 bundle **plus the new `seed` column** on `per_route_results.csv`. Regenerate with
 `tools/harvest_results.py` → `tools/figure_data_export.py`.
 
-> **Town07 says nothing about the agents (2026-12-24).** All 2,865 route evaluations in Town07, 22% of the
-> sweep, score about 0 (mean 0.1), for every agent, although 1,115 of them are marked `Completed`. In 2,831
-> of them the car counts as driven outside the lanes of its route, nearly always all the way. **Very
-> probably the simulator had this town without the meshes of its roads.** The official image does not
-> contain them, the pipeline adds only a `Maps` folder (`carla_maps/`), and CARLA loads such a town without
-> a message. In a test with the real CARLA and a Town03 without its meshes, the cars fell below the road
-> network. The rule for the lanes measures the distance to the nearest lane in three dimensions, so a car
-> that drives metres below the road is always outside. On the road network of Town07 that rule finds
-> nothing wrong with a car that keeps to its route. And on the L40S cluster, in the same episodes, TCP scored
-> about 81 points more in the three towns Town06, Town07 and Town10HD, but no more in Towns 01 to 05
+> **Town06, Town07 and Town10HD say nothing about the agents (2026-12-24, with new evidence of 2026-12-26).**
+> The pipeline added only their `Maps` files to the simulator: it laid the folder `carla_maps/` over the `Maps` of
+> the official image, which lacks the meshes of their roads. On the L40S cluster, in the same episodes, TCP scored
+> about 81 points more in the three towns, but no more in Towns 01 to 05
 > ([`README.md`](README.md#l40s-cross-hardware-run)).
 >
-> Either of these would settle it, and neither needs a GPU: the number of files in `RoadsTown07` of the
-> image that was used ([`README.md`](README.md#additional-towns); 11 means no roads), and the altitude in
-> the `gps` files saved in Town07 (the third value). On the road it is between −0.7 and 9.4 m.
+> **Town07 had no roads.** All its 2,865 route evaluations, 22% of the sweep, score about 0 (mean 0.1), for
+> every agent, although 1,115 of them are marked `Completed`. In 2,831 of them the car counts as driven outside
+> the lanes of its route, nearly always all the way: that rule measures the distance to the nearest lane in three
+> dimensions, so a car metres below the road is always outside. A saved result file (TCP,
+> `routes_town07_tiny.xml`, weather 9) shows where the cars were:
+>
+> - On routes 5 and 10 the car stood in the middle of its lane, where the road lies at z = 0.00 m according to
+>   CARLA's own map file. Within a second it hit bare ground at z = −2.90 m, without having moved sideways.
+> - On route 0, after 57 m, the car was at z = −3.97 m, below a road at z = 0.00 m.
+> - From the start point of routes 5 and 10 the sweep has 229 drives, by all five agents and in all 21 weathers.
+>   Each has exactly one collision with the layout, and they score 0.0 on average.
+>
+> **In Town06 and Town10HD the simulator very probably crashed while it loaded the town.** All 525 jobs there have
+> one record, `Simulation crashed` on the first route of the file, before any driving. Afterwards the simulator was
+> gone, as two numbers of the sweep show. It started 2,322 servers for 2,324 failed jobs, so nearly every failed job
+> cost a server, these 525 included. And after 526 of the failed jobs the next one started after about 40 s, after
+> the others after 18 s: July's scheduler waited 20 s longer when it found the port of the server closed. A
+> simulator that does not have a map says so at once and lives on. July's scheduler then starts the next job within
+> a second, on the same server. *(Until 2026-12-26 this note took the records for missing maps, `map not found`.)*
+>
+> One incomplete installation can do both. With the real CARLA 0.9.10.1, without graphics, each of the towns 01 to
+> 05 was loaded with its `Maps` files but without the other files that only this town uses. Town01, 02, 04 and 05
+> loaded without a message. Town03 crashed the simulator, for lack of a single mesh, that of a traffic light. With
+> this Town03, July's own code wrote the same record as in Town06 and waited the same 20 s before the next job.
+>
+> The worker logs of the sweep would confirm it for Town06 and Town10HD. This counts the errors by route file, and
+> only reads. (In July's logs the lines with a job's route can stand after its error, so it goes job by job.)
+>
+> ```bash
+> awk '/^Route: /{r=$2} /^RuntimeError/{e=substr($0,1,60)} /^\[worker\] job/{if(e && r~/town(06|07|10)/) n[r"  "e]++; r=e=""} END{for(k in n) print n[k], k}' logs/worker_*.log
+> ```
+>
+> `failed to connect to newly created map` or `time-out of …` means that the simulator crashed while it loaded the
+> town, `map not found` that it did not have the town.
 >
 > July's tables below include Town07. **The dated notes use Towns 01 to 05 only:** 9,669 evaluations, since
 > Town06 and Town10HD have nothing but simulator crashes. This leaves Town07 out of a harvest:
@@ -71,7 +96,8 @@ bundle and in `tools/figure_data_export.py`:**
 
 - **`figL4_server_boots_current.csv`** — was NOT stale, but its schema invited a misread: the boot
   count lives in the (former) `healthy`/`launch_attempts` columns (Σ=**2,363**), while
-  `relaunch_triggers` (Σ=52) is only the no-listener sub-path. **Fixed schema:** primary column
+  `relaunch_triggers` (Σ=52) is only the no-listener sub-path *(2026-12-26: left over from earlier runs; the
+  message it counts, `no listener`, was removed from the code on 2026-07-07)*. **Fixed schema:** primary column
   renamed **`server_boots`** (= 2,363; P4-clean 2,322), with `relaunch_triggers_nolistener` kept
   clearly secondary. Fig 7b plots `server_boots`. → **unscoped to the full sweep.**
 - **`figL5_exceptions_from_logs.csv`** — the worker logs **accumulate across runs** (no per-line
@@ -81,9 +107,9 @@ bundle and in `tools/figure_data_export.py`:**
   **RuntimeError 528, AttributeError 1, all others 0** — i.e. the sweep's failures are
   CARLA/infra (timeouts, GL), **not agent-code** (0 new AgentErrors over 13k evals — a clean Fig 7a
   story). The CSV now carries `count_full_sweep`, `count_cumulative`, and a `note`. → **unscoped.**
-  *(2026-12-24: "timeouts, GL" was a guess. The harvest has 525 simulator crashes, all of them in Town06 and
-  Town10HD, so most of the 528 most likely say `map not found`; see §7 of
-  [`PAPER_REFERENCE.md`](PAPER_REFERENCE.md). The worker logs would show it.)*
+  *(2026-12-26: "timeouts, GL" was a guess. The harvest has 525 simulator crashes, all of them in Town06 and
+  Town10HD, so most of the 528 very probably say `failed to connect to newly created map`: see the note at the
+  top, which also has a command to look it up.)*
 
 *(The cleaner Fig 7a source remains the outcome taxonomy `figL5_outcome_taxonomy.csv`, which is
 built from the 13k harvest and was full-sweep all along.)*
