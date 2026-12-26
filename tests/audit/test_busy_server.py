@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -217,12 +218,15 @@ def test_an_evaluator_that_ignores_the_first_signal_ends_with_its_job(node, monk
 
 
 # The evaluator waits for an answer until its client timeout is over: 10 minutes in which the
-# GPU idled. The port of a server that has crashed is closed at once.
-def test_an_evaluation_whose_server_has_crashed_is_ended(node, monkeypatch, capsys):
+# GPU idled. The port of a server that has crashed is closed at once. A town of which the
+# simulator has only some files can crash it, but not after a route in it was driven.
+@pytest.mark.parametrize("routes_driven", [0, 1])
+def test_an_evaluation_whose_server_has_crashed_is_ended(node, monkeypatch, capsys, routes_driven):
     import hpc_metrics
 
     def crash():
         wait_until(node.drives)
+        Path(node.drives()[0]).write_text(json.dumps(checkpoint(routes_driven, 2)))
         node.server.close()
 
     monkeypatch.setattr("manage_continuous._SERVER_CHECK_SEC", 0.1)
@@ -235,7 +239,9 @@ def test_an_evaluation_whose_server_has_crashed_is_ended(node, monkeypatch, caps
            "job")
     expect((node.manager.state_dir / "restart/node-A_gpu0.restart").exists(), True, "server restart requested")
     wait_until(lambda: not hpc_metrics.evaluators_on_port(node.port), seconds=5)
-    assert f"no CARLA server on 127.0.0.1:{node.port} any more" in capsys.readouterr().out
+    log = capsys.readouterr().out
+    assert f"no CARLA server on 127.0.0.1:{node.port} any more" in log
+    expect("Additional towns" in log, routes_driven == 0, "hint that the town may be incomplete")
 
 
 @pytest.mark.parametrize("looks, status", [("--+--+--", 0), ("+---", 69), ("--+---", 69)])

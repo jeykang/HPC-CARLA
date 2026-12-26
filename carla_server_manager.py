@@ -425,9 +425,9 @@ def _build_run_args(gpu_id: int, rpc: int, tm: int) -> List[str]:
         args += ["-B", f"{gpucomp}:{gpucomp}"]
     # Town06, Town07 and Town10HD are not in the base SIF image. A Maps directory
     # with all towns at PROJECT_ROOT/carla_maps/ is bind-mounted over the SIF's. That
-    # is not enough for them: a file in Maps only names the meshes of its roads, which
-    # lie in Content/Carla/Static, and CARLA loads a town without them (README,
-    # Additional towns).
+    # is not enough for them: a file in Maps only names the meshes of its roads and
+    # lights, which lie in Content/Carla/Static. Without them CARLA loads a town that
+    # has no roads, or crashes while loading it (README, Additional towns).
     EXTRA_MAPS = PROJECT_ROOT / "carla_maps"
     if EXTRA_MAPS.is_dir():
         args += ["-B", f"{EXTRA_MAPS}:/home/carla/CarlaUE4/Content/Carla/Maps"]

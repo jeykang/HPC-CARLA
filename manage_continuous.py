@@ -1878,6 +1878,11 @@ class ContinuousManager:
 
         kind = _failure_kind(rc if complete else evaluator_rc, rc, checkpoint, run_sec, storage_errors,
                              interrupted=interrupted and not complete)
+        if evaluator_rc == _SERVER_GONE and not checkpoint.get('records'):
+            # A town of which the simulator has only some of the files can crash it while it loads.
+            print(f"[run] job {job['id']}: the simulator ended during the first route. If every job in this "
+                  f"town ends like that, the simulator probably lacks some of the town's files: see "
+                  f"'Additional towns' in README.md")
         max_attempts = _setting('JOB_MAX_ATTEMPTS', 3)
         max_launch = _setting('JOB_MAX_LAUNCH_FAILURES', 3)
         # An attempt that ended without driving a single route says more about
