@@ -39,10 +39,11 @@ def stamp(seconds):
 class QueueRecord:
     """What a queue and its history have on record about the attempts made for it."""
 
-    def __init__(self, rows=(), campaign_id=None):
+    def __init__(self, rows=(), campaign_id=None, created=None):
         self.campaign_id = campaign_id
+        self.created = created
         self.attempts = set()
-        starts = []
+        starts, ends, running = [], [], False
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -50,25 +51,42 @@ class QueueRecord:
             started = epoch(row.get("start_time"))
             if started is not None:
                 starts.append(started)
+            ends.extend(filter(None, (epoch(row.get("end_time")), epoch(row.get("reclaimed_at")))))
+            running = running or row.get("status") == "running"
         self.first_start = min(starts) if starts else None
+        self.last_end = max(ends) if ends and not running else None      # None: not over yet
+
+
+def archive_of(queue_path):
+    """The finished attempts of a queue: `completed_jobs.json` beside `job_queue.json`, and
+    `completed_jobs.<tag>.json` beside a copy of a queue called `job_queue.<tag>.json`."""
+    queue_path = Path(queue_path)
+    tag = queue_path.name[len("job_queue"):] if queue_path.name.startswith("job_queue") else ".json"
+    return queue_path.with_name("completed_jobs" + tag)
 
 
 def queue_record(queue_path):
     """Read the record of `job_queue.json` and the `completed_jobs.json` beside it."""
     queue_path = Path(queue_path)
-    rows, campaign = [], None
-    for path in (queue_path.parent / "completed_jobs.json", queue_path):
+    rows, campaign, created = [], None, None
+    for path in (archive_of(queue_path), queue_path):
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
         if isinstance(data, dict):
             if path == queue_path:
-                campaign = data.get("campaign_id") or None
+                campaign, created = data.get("campaign_id") or None, epoch(data.get("created_at"))
             data = data.get("jobs")
         if isinstance(data, list):
             rows.extend(data)
-    return QueueRecord(rows, campaign)
+    return QueueRecord(rows, campaign, created)
+
+
+def metrics_root(state_root):
+    """The folder that holds a queue's metrics/. `reset` moves the queue to previous_queues/<time>/, not the metrics."""
+    state_root = Path(state_root).resolve()
+    return state_root.parent.parent if state_root.parent.name == "previous_queues" else state_root
 
 
 def written_before_queue(record, manifest, checkpoint=None, slack=CLOCK_SLACK_SEC):

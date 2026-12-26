@@ -16,7 +16,7 @@ Works two ways, same math:
 Primary signal is JUNCTION DENSITY (intersections per km driven / per km^2):
 high in dense urban grids, low on highways. Pure stdlib.
 """
-import argparse, glob, math, os, sys
+import argparse, glob, os, sys
 import xml.etree.ElementTree as ET
 
 
@@ -113,10 +113,10 @@ def main(argv):
             rows.append(m)
         except Exception as ex:
             print(f'  {p}: parse error {ex}', file=sys.stderr)
+    if not rows:
+        return 1
     # rank by the drive-relevant density
     rows.sort(key=lambda r: -(r.get('junctions_per_road_km') or 0))
-    hdr = ['map', 'n_junctions', 'road_km', 'area_km2', 'junctions_per_road_km',
-           'junctions_per_km2', 'mean_road_len_m', 'frac_curved']
     print(f"{'map':10s} {'#junc':>6s} {'road_km':>8s} {'area_km2':>9s} "
           f"{'junc/road_km':>12s} {'junc/km2':>9s} {'mean_road_m':>11s} {'curved':>7s}")
     for r in rows:
@@ -125,7 +125,7 @@ def main(argv):
         print(f"{r['map']:10s} {r['n_junctions']:>6d} {g('road_km'):>8s} {g('area_km2'):>9s} "
               f"{g('junctions_per_road_km','{:.3f}'):>12s} {g('junctions_per_km2'):>9s} "
               f"{g('mean_road_len_m'):>11s} {g('frac_curved','{:.2f}'):>7s}")
-    return 0
+    return 0 if len(rows) == len(paths) else 1
 
 
 if __name__ == '__main__':

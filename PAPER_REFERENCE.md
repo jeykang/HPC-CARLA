@@ -10,17 +10,21 @@ pipelines. The full stratified sweep **completed** on the rebooted pod09/pod17:
 jobs**, with **balanced illumination coverage** (noon/sunset/night ≈ equal) — the
 recovery-and-accounting thesis at full scale (§6, §8). On this balanced 13k set the
 per-agent means dropped ~30 pts and **re-ranked** (TCP top, InterFuser mid) versus the
-earlier coverage-collapsed 1,648-eval slice (§8). The difficulty model was reworked and
+earlier coverage-collapsed 1,648-eval slice (§8; in December 2026 it turned out that Town07, 22%
+of the set, had no roads in the simulator: without it, Town06 and Town10HD the
+means are 13 to 18 points higher). The difficulty model was reworked and
 **re-validated at n=1648** (analyses §7 pre-date the full sweep): the single scalar
 **washes out**, its geometry/scenario terms are **degenerate** (2-waypoint endpoints),
-and the recoverable signal is **illumination + map urban-density**, with per-route
-`n_distinct_junctions` a real axis and the ~0.65 AUC ceiling shown partly **irreducible
-closed-loop noise** (§7, §11). Cluster reliability: WekaFS storage fencing was the
+and the recoverable signal is **illumination + map urban-density** (the part about
+illumination was withdrawn on 2026-12-23, §7), with per-route `n_distinct_junctions` a
+real axis and the ~0.65 AUC ceiling shown partly **irreducible closed-loop noise** (§7,
+§11). Cluster reliability: WekaFS storage fencing was the
 whole-node-crash root cause; an admin reboot + **sensor-sharding** cleared it, validated
 by the 4.5-day sweep completing with **no fencing** (§9). Sections **4–5** (agent
 internals), **10**, and the **appendices** are stable reference; **§1–3, 6–9, 11** carry
-the current-state narrative. NB: §7 correlations still cite the n=1648 harvest —
-re-running them on the 13k balanced set is a pending follow-up.*
+the current-state narrative. NB: §7 correlations still cite the n=1648 harvest; those of the
+13k balanced set are in `METRICS_REFRESH_RESULTS_2026-07-21.md` (§B, with corrections). The
+p-values of the difficulty score were withdrawn on 2026-12-24 (§7).*
 
 ---
 
@@ -31,9 +35,9 @@ re-running them on the 13k balanced set is a pending follow-up.*
 3. [CARLA Simulation Environment](#3-carla-simulation-environment)
 4. [Modular Agent Architecture](#4-modular-agent-architecture)
 5. [Agent Implementations](#5-agent-implementations)
-   - 5.1 [TCP](#51-tcp---trajectory-guided-control-with-pid)
-   - 5.2 [LAV](#52-lav---learning-from-all-vehicles)
-   - 5.3 [InterFuser](#53-interfuser---interpretable-multi-sensor-fusion-transformer)
+   - 5.1 [TCP](#51-tcp--trajectory-guided-control-prediction)
+   - 5.2 [LAV](#52-lav--learning-from-all-vehicles)
+   - 5.3 [InterFuser](#53-interfuser--interpretable-multi-sensor-fusion-transformer)
    - 5.4 [CILRS](#54-cilrs--conditional-imitation-learning)
    - 5.5 [NEAT](#55-neat--neural-attention-fields)
    - 5.6 [Roach](#56-roach--rl-coached-imitation-learning)
@@ -70,7 +74,8 @@ Three findings shape everything downstream and recur through this document:
    earlier encouraging per-agent correlations (n≈204) were small-sample artifacts that reverse or
    vanish at scale. The recoverable signal is **illumination ("dark = hard") + map urban-density**,
    near a **~0.65 AUC ceiling** independently corroborated by a sister AV-scene-scoring project
-   (§7, §11).
+   (§7, §11). *Corrected on 2026-12-23: the fitted illumination weights came from a model without a
+   constant term. In the full sweep only Roach clearly fails more often in the dark (§7).*
 3. **Reliability is a host-infrastructure story, not an agent-code story.** The A100 GL stack
    segfaults intermittently and, under sustained multi-day load, escalates to whole-node crashes.
    The pipeline was hardened to *recover* rather than *collapse* (segfault restart → park-on-
@@ -80,7 +85,7 @@ Three findings shape everything downstream and recur through this document:
 **Agent roster (six agents, five productive):**
 - **TCP** (§5.1) — trajectory + control imitation learning
 - **InterFuser** (§5.3) — camera+LiDAR sensor-fusion transformer IL
-- **CILRS** (§5.4) — conditional imitation learning (genuine weak baseline; audited, §5.4)
+- **CILRS** (§5.4) — conditional imitation learning (weak baseline; audited, with one open question, §5.4)
 - **NEAT** (§5.5) — neural attention fields
 - **Roach** (§5.6) — RL-coached imitation learning
 - **LAV** (§5.2) — camera+LiDAR IL from all vehicles — **server-limited** on A100 (crashes during
@@ -93,7 +98,7 @@ cannot yet contrast camera-only vs LiDAR illumination sensitivity from the LAV s
 **Scope of a full collection cycle:**
 - 5 productive agents × 22 route files × 21 weather presets ≈ 2,300 jobs (LAV would add a 6th)
 - 8 CARLA towns (Town01–Town07, Town10HD)
-- Route types: **long** (16–75 real waypoints, ~0.8–2.5 km) vs **short**/**tiny** (stored as **2
+- Route types: **long** (11–75 real waypoints, 0.5–2.8 km) vs **short**/**tiny** (stored as **2
   waypoints — endpoints only**; the driven path is interpolated at runtime — see §3, §7)
 - 21 CARLA weather presets, ClearNoon (0) → HardRainNight (20)
 
@@ -203,11 +208,14 @@ self-test.
 | `collection_state/health/<gpu>.json` | Per-GPU live status |
 | `collection_state/metrics/` | Node-level GPU/system utilisation time-series |
 | `collection_state/restart/<node>_gpu<N>.restart` | Request to replace that GPU's CARLA server; the text is the reason (operator, watchdog, or the job that failed) |
-| `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits; `stop` cancels each job listed |
-| `collection_state/gave_up/<allocation>.<node>` | The node has no worker left and jobs are still pending (§9, "Failure handling") |
-| `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling |
+| `collection_state/slurm_jobs/<jobid>.<node>` | One marker per node of every allocation serving the campaign, removed when the node's coordinator exits, except after a SIGTERM, which SLURM also sends to a job that it will start again; `stop` cancels each job listed, but not the session in which `start --local` was typed (README, "Stopping") |
+| `collection_state/gave_up/<allocation>.<node>` | No worker of the node can take a job although jobs are pending: all have stopped, or their GPUs have had no CARLA server for `PARK_GIVE_UP_SEC`. Or nothing in the campaign has moved for that long. Also written when the node's coordinator ends with an error (§9, "Failure handling") |
+| `collection_state/parked/<node>_gpu<N>.parked` | That GPU has no usable CARLA server: why, since when, and when the last try was |
+| `collection_state/parked/<node>_gpu<N>.dying` | The servers of that GPU start, but have died before each of the last jobs could begin (§9, "Failure handling"). Removed by a job that drives |
+| `collection_state/coordinator.pid`, `coordinator.meta.json` | Local (non-SLURM) coordinator: its PID, host and start time, which `stop` checks before signalling, and the node and SLURM job in which it was started, if any, with the number of times that SLURM had restarted that job |
+| `collection_state/coordinator_<node>.ending` | That node's coordinator is shutting down (its PID); `start --local` waits for it instead of refusing. The next coordinator removes it |
 | `collection_state/lock_violation.json` | Written when the scheduler lock was found held twice; halts the run until removed |
-| `collection_state/previous_queues/<UTC time>/` | `job_queue.json` and `completed_jobs.json` of a queue that `reset` replaced, kept when one of its jobs was ever started. Nothing reads them by itself; `tools/harvest_results.py --queue` takes them |
+| `collection_state/previous_queues/<UTC time>/` | `job_queue.json` and `completed_jobs.json` of a queue that `reset` replaced, kept when one of its jobs was ever started, and `.terminal-commit.json` if it held the end of an attempt that could not be recorded any more. Nothing reads them by itself; `tools/harvest_results.py --queue` takes them |
 
 The queue, archive, runtime, GPU-status and health files are replaced atomically (temp file +
 rename). The monitor, watchdog and coordinator read them without taking the scheduler lock, so an
@@ -241,7 +249,7 @@ in-place write could hand them a truncated file.
 
 | Type | Towns covered | Stored waypoints/route | Driven path |
 |------|--------------|------------------------|-------------|
-| Long | Town01–07 | **16–75** (real geometry) | ~0.8–2.5 km |
+| Long | Town01–06 | **11–75** (real geometry) | 0.5–2.8 km |
 | Short | Town01–07, Town10 | **2 (endpoints only)** | interpolated at runtime |
 | Tiny | Town01–07, Town10 | **2 (endpoints only)** | interpolated at runtime |
 
@@ -255,6 +263,13 @@ in-place write could hand them a truncated file.
 > the earlier route-geometry correlations did not survive at scale. Only the `_long` files carry
 > real, parseable geometry.
 
+**Files repeat routes.** The 27 route files of the July sweep hold 2,352 routes, but only 690 different
+ones, counted within each file (same town, same waypoints): `routes_town01_tiny.xml`, for example, has 46
+different routes among its 292. A job drives the repeats too. The 13,059 evaluations of the sweep cover
+8,195 different combinations of agent, file, weather and route, so they hold less independent evidence than
+their number suggests. `tools/route_geometry.py` gives each route the id by which repeats can be found
+(`route_geometry_id` in the harvest).
+
 **Difficulty score range** (see §7): `_long` files score high (`routes_town04_long` = 73.26);
 `_short`/`_tiny` files collapse to a narrow, mostly weather-driven band because their geometry and
 scenario terms are degenerate per the note above.
@@ -264,7 +279,8 @@ scenario terms are degenerate per the note above.
 Scenario triggers are defined in `leaderboard/data/scenarios/town*_all_scenarios.json`. All
 scenario types share **identical spawn locations** within a town — confirmed by comparing position
 sets across all 7 types: zero differing positions (486 unique positions in Town01, 119 unique
-20 m-grid cells).
+20 m-grid cells). *(Not for Town07 and Town10HD since 2026-11-30: their files held triggers of Town02
+until then, and now hold their own, with other positions for each type.)*
 
 | Scenario ID | Description | Difficulty weight |
 |-------------|-------------|-------------------|
@@ -301,7 +317,9 @@ Each tick follows four stages:
 2. `_save_sensor_data(input_data, timestamp)` — writes per-frame sensor data when
    `COLLECT_DATA=1`
 3. Pipeline execution: `pipeline.run(ctx)` → `ctx['control']`
-4. `_postprocess_control(control)` — coerces output to `carla.VehicleControl`
+4. `_postprocess_control(control)` — coerces output to `carla.VehicleControl` and clamps it.
+   Until 2026-12-23 it also dropped the throttle whenever the brake was above 0. Since 2026-12-24 a
+   control of which a part is not a number becomes a full stop
 
 Context dict keys injected before pipeline execution:
 
@@ -310,7 +328,7 @@ Context dict keys injected before pipeline execution:
 | `input_data` | dict | Leaderboard sensor dict `{sensor_id: (frame, raw)}` |
 | `timestamp` | float | Simulation timestamp |
 | `global_step` | int | 0-based frame counter |
-| `last_control` | carla.VehicleControl | Previous tick's output |
+| `last_control` | carla.VehicleControl | Previous tick's output, before extensions and clamping (`None` on the first tick) |
 | `config` | dict | Parsed YAML config |
 | `agent` | ConsolidatedAgent | Agent instance (carries `_global_plan`) |
 
@@ -322,27 +340,38 @@ If a module has a `setup(agent, config)` method it is called once on first tick.
 
 ### pipeline_modules.py
 
-Single file (~2,500 lines) containing all 40+ pipeline stage classes organised into:
+Single file (~2,600 lines) with the 47 pipeline stage classes of TCP, InterFuser, LAV and CILRS:
 - Sensor extraction (5 classes)
 - Routing/planning (2 classes)
 - Image processing (3 classes)
 - LiDAR processing — InterFuser-style (1 class)
-- EKF localisation + LAV LiDAR pipeline (4 classes)
+- EKF localisation + LAV LiDAR pipeline (5 classes)
 - BEV detection (1 class)
 - Control modules (5 classes)
 - TCP-specific (6 classes)
-- LAV-specific (5 classes)
+- LAV-specific (7 classes)
 - InterFuser-specific (3 classes)
-- Torch utilities (3 classes)
+- Torch utilities (2 classes)
+- Scheduling (2 classes)
 - Glue / state (5 classes)
+
+Appendix C lists them. The steps that only NEAT, Roach or CILRS use are in the `modules.py` of each.
 
 ---
 
 ## 5. Agent Implementations
 
-### 5.1 TCP — Trajectory-guided Control with PID
+**The GPS has no noise, for any agent.** `agent_wrapper.py` contains the lines that would give latitude,
+longitude and altitude a standard deviation of 5×10⁻⁶ (in latitude about 0.6 m), but they have been
+commented out since the file's first version in this repository (2026-06-04). What remains is CARLA's
+default, for which its [sensor reference](https://carla.readthedocs.io/ref_sensors/) gives 0. All
+campaigns therefore ran with exact positions. The IMU has its noise. The lines are left as they are,
+because new runs could not be compared with the campaigns otherwise.
 
-**Reference:** [Chen et al., 2022, "Think Twice Before Driving"](https://arxiv.org/abs/2305.06022)
+### 5.1 TCP — Trajectory-guided Control Prediction
+
+**Reference:** [Wu et al., 2022, "Trajectory-guided Control Prediction for End-to-end Autonomous Driving:
+A Simple yet Strong Baseline"](https://arxiv.org/abs/2206.08129)
 
 **Original codebase:** `leaderboard/team_code/tcp/`
 
@@ -352,10 +381,13 @@ Single file (~2,500 lines) containing all 40+ pipeline stage classes organised i
 
 | Sensor | Position (x,y,z) | Resolution | FOV | Notes |
 |--------|-----------------|------------|-----|-------|
-| `sensor.camera.rgb` (rgb) | (−1.5, 0, 2.0) | 900×256 | 100° | Rear-facing camera |
-| `sensor.other.imu` (imu) | (0, 0, 0) | — | — | tick 0.05 s |
-| `sensor.other.gnss` (gps) | (0, 0, 0) | — | — | tick 0.01 s |
-| `sensor.speedometer` (speed) | — | — | — | 20 Hz |
+| `sensor.camera.rgb` (rgb) | (−1.5, 0, 2.0) | 900×256 | 100° | Looks ahead, from behind the car's centre |
+| `sensor.other.imu` (imu) | (0, 0, 0) | — | — | |
+| `sensor.other.gnss` (gps) | (0, 0, 0) | — | — | |
+| `sensor.speedometer` (speed) | — | — | — | |
+
+Every sensor of every agent measures once per simulation step, 20 times a second. The Leaderboard does not
+use the `sensor_tick` in the YAML files.
 
 #### Model architecture
 
@@ -363,23 +395,25 @@ Single file (~2,500 lines) containing all 40+ pipeline stage classes organised i
 - Input: 900×256 RGB (no resize/crop — full resolution fed directly)
 - Output: 1000-dim embedding (`feature_emb`) + spatial features `cnn_feature` (8×29×512)
 
-**State head:** Linear(9→128) → ReLU → Linear(128→128)
+**State head:** Linear(9→128) → ReLU → Linear(128→128) → ReLU
 - State vector: `[speed/12, target_x, target_y, cmd_one_hot(6)]`, shape (1, 9)
 
 **Trajectory path (waypoint prediction):**
-- `join_traj`: Linear(1128→512) → ReLU → Linear(512→512) → ReLU → Linear(512→256)
-- `GRUCell(4, 256)` — autoregressive over `pred_len` steps, initial hidden = join_traj output
-- Output: `pred_wp` — waypoint deltas, shape (pred_len, 2), metres
+- `join_traj`: Linear(1128→512) → ReLU → Linear(512→512) → ReLU → Linear(512→256) → ReLU
+- `GRUCell(4, 256)` — autoregressive over `pred_len` steps, initial hidden = join_traj output; its input is
+  the last waypoint and the target point
+- Output: `pred_wp` — waypoint positions (the network adds up its steps), shape (`pred_len`=4, 2), metres
 
 **Control path (Beta-distribution):**
-- `join_ctrl`: Linear(640→512) → ReLU → Linear(512→512) → ReLU → Linear(512→256)
+- `join_ctrl`: Linear(640→512) → ReLU → Linear(512→512) → ReLU → Linear(512→256) → ReLU
 - `policy_head`: Linear(256→256) → ReLU → Linear(256→256) → Dropout → ReLU
-- `GRUCell(260, 256)` — autoregressive
+- `GRUCell(260, 256)` — autoregressive, for the actions of the next `pred_len` steps, which the agent does
+  not use for driving
 - `dist_mu`: Linear(256→2) → **Softplus** → `mu_branches` (α parameters, range (0,∞))
 - `dist_sigma`: Linear(256→2) → **Softplus** → `sigma_branches` (β parameters, range (0,∞))
 
 **Auxiliary heads:**
-- `pred_speed`: Linear(1000→256) → ReLU → Dropout → ReLU → Linear(256→1)
+- `pred_speed`: Linear(1000→256) → ReLU → Linear(256→256) → Dropout → ReLU → Linear(256→1)
 - Attention-weighted sum over `cnn_feature` spatial positions (8×29 → 1)
 
 #### Dual-path control
@@ -401,46 +435,54 @@ if α ≤ 1 and β ≤ 1:  x = α / (α + β)                 # mean (bimodal ca
 action = x * 2 − 1  ∈ [−1, 1]
 ```
 
-Outputs: `acc = action[0]`, `steer = clip(action[1], −1, 1)`.
+Outputs: `steer = clip(action[1], −1, 1)`, and `acc = action[0]` as throttle (`max(acc, 0)`) and brake
+(`max(−acc, 0)`), unlimited: only the blend is.
 
 **PID path (`TCPPIDControl`):**
 
 Reimplementation of `TCP.control_pid()` including the three-angle outlier-rejection:
 
 ```
-angle       = arctan2(wps[aim_idx][1], wps[aim_idx][0])
-angle_last  = arctan2(wps[aim_idx−1][1], wps[aim_idx−1][0])
-angle_target = arctan2(target[1], target[0])      # GPS-derived angle
+dir(p)       = degrees(π/2 − arctan2(p[1], p[0])) / 90       # 0 ahead, 1 = 90° to the right
+aim          = wps[i], for the i whose midpoint (wps[i] + wps[i+1]) / 2 lies nearest to aim_dist (4 m)
+angle        = dir(aim)
+angle_last   = dir(wps[−1] − wps[−2])             # direction of the last piece of the path
+angle_target = dir(target)                        # GPS-derived direction
 
 use_target = (|angle_target| < |angle|) OR
-             (|angle_target − angle_last| > angle_thresh AND target_dist < dist_thresh)
+             (|angle_target − angle_last| > angle_thresh AND target[1] < dist_thresh)
 final_angle = angle_target if use_target else angle
 ```
 
-Y-axis is flipped (`wps[:,1] *= −1` and `target[1] *= −1`) to match CARLA forward-negative
-convention. Speed delta: `clip(desired_speed − speed, 0, clip_delta)`.
+Before that, `wps[:,1]` and `target[1]` change their sign, because forward is negative in TCP's frame. So
+`target[1]` is how far ahead the target lies, not its distance. The desired speed is twice the mean distance
+between waypoints. The car brakes when it is below `brake_speed` (0.4 m/s) or when the car is faster than
+`brake_ratio` (1.1) times it. Speed delta: `clip(desired_speed − speed, 0, clip_delta)`.
 
-PID parameters: `turn_KP=1.25, turn_KI=0.75, turn_KD=0.3, turn_n=40`,
+PID parameters: `turn_KP=0.75, turn_KI=0.75, turn_KD=0.3, turn_n=40`,
 `speed_KP=5.0, speed_KI=0.5, speed_KD=1.0, speed_n=40`.
 
 **Blending (`TCPBlendControl`):**
 
 Turning status is detected using a 20-frame rolling window of `|steer|`:
-- Turning if at least 10 of the last 20 frames have `|steer| > 0.1`
+- Turning if more than 10 of the last 20 frames have `|steer| > 0.1`
 
 ```
 straight: control = 0.3 × Beta + 0.7 × PID
 turning:  control = 0.7 × Beta + 0.3 × PID
 ```
 
-Output is clamped: `steer ∈ [−1, 1]`, `throttle ∈ [0, 0.75]`, `brake ∈ [0, 1]`.
+Output is clamped: `steer ∈ [−1, 1]`, `throttle ∈ [0, 0.75]`, `brake ∈ [0, 1]`. The throttle is
+dropped when the blended brake exceeds 0.5.
 
-**Brake/throttle split:**
-```
-acc ≥ 0  → throttle = min(acc, max_throttle), brake = 0
-acc < 0  → throttle = 0, brake = |acc|
-if brake < 0.05: brake = 0
-```
+The first tick of a route only advances the route planner and gives a zero control.
+
+> **The published TCP scores were not driven this way.** In that code `turn_KP` was 1.25
+> (InterFuser's value), the throttle was dropped at any brake above 0, and turns were never detected,
+> so the blend for straight roads applied throughout. The Beta path was limited before the blend
+> (throttle 0.75, no brake below 0.05), the controllers averaged over the ticks so far instead of 40,
+> and the first tick already drove. See *Changes to how the agents drive* in
+> [`README.md`](README.md#changes-since-the-paper).
 
 ---
 
@@ -473,6 +515,9 @@ if brake < 0.05: brake = 0
 | `sensor.camera.rgb` | RGB_2 | (1.5, 0, 2.4) | 256×288 | 64° | +60° |
 | `sensor.camera.rgb` | TEL_RGB | (1.5, 0, 2.4) | 480×288 | 40° | 0° |
 
+The YAML gives no LiDAR settings, so the Leaderboard's own apply (`agent_wrapper.py`): 64 channels,
+85 m, 600,000 points per second, 10 Hz, +10° to −30°. The same holds for InterFuser (§5.3).
+
 #### Pipeline (execution order)
 
 **Localisation:**
@@ -480,19 +525,28 @@ if brake < 0.05: brake = 0
    `lf=1.477531 m`, `lr=1.3936 m` (front/rear axle to CoG),
    `gnss_noise=5×10⁻⁶`, `compass_noise=1×10⁻⁷`, `max_steer=70°`, `freq=20 Hz`.
 
+The first tick of a route ends here with a zero control, after `LidarWithPreviousTick` has kept its
+points. Route planners, networks and controllers start on the second tick.
+
 **Perception — RGB:**
-2. `MultiCameraToTorchBatch` — stacks RGB_0, RGB_1, RGB_2 → (3, 288, 256) float tensor batch
+2. `MultiCameraToTorchBatch` — stacks RGB_0, RGB_1, RGB_2 → (3, 3, 288, 256) float tensor batch
 3. `LAVRGBSegmentationRunner` — ERFNet, outputs seg maps for channels [4, 6, 7, 10]
 
 **Perception — LiDAR:**
-4. `LidarVehicleBodyFilter` — removes points in ego footprint:
+4. `LidarWithPreviousTick` — adds the previous tick's points: a tick holds half a turn of the LiDAR.
+   `LidarVehicleBodyFilter` — removes points in ego footprint:
    x ∈ (−2.4, 0), y ∈ (−0.8, 0.8), z ∈ (−1.5, −1.0)
 5. `PointPaintingModule` — projects LiDAR into each segmentation map, appends 4 semantic
    channels. Camera geometry: `cam_yaws=(−60°, 0°, +60°)`, `lidar_xyz=(0,0,2.4)`,
    `cam_xyz=(1.5,0,2.4)`, `rgb_h=288`, `rgb_w=256`, `fov=64°`
 6. `TemporalLidarAccumulator` — ego-motion-compensated 3-frame stacking:
-   `num_frame_stack=2`, `gap=5` (every 5th frame), `concat_with_prev=True`.
+   `num_frame_stack=2`, `gap=5` (every 5th frame).
    Appends one-hot time encoding of length `num_frame_stack+1=3`.
+
+   > The published LAV scores were driven with the previous tick's points painted from that tick's
+   > images instead of the current ones, with a filter that never got any steering, and with networks and
+   > controllers already running on the first tick. See *Changes to how the agents drive* in
+   > [`README.md`](README.md#changes-since-the-paper).
 
 **Feature pipeline:**
 
@@ -504,21 +558,32 @@ After `PointPillarNet.decorate()` adds 5 features (3 cluster-offset + xp + yp): 
    `num_features=[64, 64]`.
 
 8. `BEVHeatmapNMS` — maxpool NMS (kernel=7) on center heatmap. Min score=0.1, max_det=15.
+   Class 0 is pedestrians, class 1 vehicles; only the vehicles go on to the planner.
    Ego filter: radius 2 px around pixel (160, 280).
-   Size filter: `(i==1 and w < 0.4) or h < 0.8` (in metres, ppm=4).
+   Size filter: `(i==1 and w < 0.4) or h < 0.8`, in pixels: 0.1 m and 0.2 m at 4 px per metre. `w` and `h`
+   are half the sides of the box on the ground.
    Output: `[(x, y, w, h, cos, sin), ...]` per class in BEV pixel coordinates.
 
 **Brake prediction:**
 9. `HorizontalCameraConcat` — concatenates RGB_0,RGB_1,RGB_2 horizontally
-10. `LAVBrakePredictionRunner` — dual ResNet18 + cross-attention on wide + telephoto crops.
-    TEL_RGB bottom-cropped by 96 px.
+10. `LAVBrakePredictionRunner` — one ResNet-18 for the wide and the telephoto picture; for each of them an
+    attention layer with a learned query (8 heads) makes 512 values, and a linear layer turns both into the
+    probability to brake. TEL_RGB bottom-cropped by 96 px.
 
 **Planning:**
 11. `LAVUniPlannerRunner` — GRU-based multi-command trajectory planner.
     - Crop size: 96 px, feature_x_jitter=1.5, feature_angle_jitter=20°
     - `num_plan=20` waypoints, `num_plan_iter=5` refinement iterations, `num_cmds=6`
-    - Lane-change state machine: command 4 or 5 only activates after **300 consecutive frames**
+    - Command from `LAVRoutePlanner` (LAV's own `Waypointer` and `RoutePlanner`): a turn's command
+      lasts from 4.5 m before the turn to its end; a lane-change command takes effect at once and
+      becomes lane-follow after **300 consecutive frames**
+    - Target from `TargetPointFromNextWaypoint`, in LAV's frame (x to the right, y backwards). On a tick
+      without a compass (NaN) it is NaN, and so is the plan: LAV then sends no steering, throttle or brake
     - Outputs: ego plan (20×2), cast trajectories for other agents, command probabilities
+
+    > Before 2026-12-23 the target reached the network with both signs turned, behind the car
+    > instead of ahead of it, and the command of a turn ended about 4 m before the turn began. See
+    > *Changes to how the agents drive* in [`README.md`](README.md#changes-since-the-paper).
 
 12. `LAVCollisionCheck` — checks if predicted other-vehicle trajectories intersect ego plan:
     `dist_threshold_static=1.0 m`, `dist_threshold_moving=2.5 m`, `cmd_thresh=0.2`
@@ -528,10 +593,10 @@ After `PointPillarNet.decorate()` adds 5 features (3 cluster-offset + xp + yp): 
     Aim points by command: `[4, 4, 4, 3, 6, 6]` (waypoint index into 20-step plan).
     Speed ratios: `[0.8, 0.8, 0.8, 0.6, 0.8, 0.8]`.
     `turn_KP=0.8, turn_KI=0.5, turn_KD=0.2`. `speed_KP=5.0, speed_KI=0.5, speed_KD=1.0`.
-    `brake_speed=0.2 m/s`, `max_throttle=0.8`.
+    Brakes when the waypoints are less than 0.2 m apart on average (`brake_speed`); `max_throttle=0.8`.
 
-14. `EmergencyBrakeOverride` — applies: brake if collision flag or brake_pred > 0.1,
-    caps speed to 35 km/h, anti-stuck after `stop_limit=600` frames.
+14. `EmergencyBrakeOverride` — applies: brake if collision flag or brake_pred > 0.1, no throttle above
+    35 km/h, and throttle 0.4 for 20 ticks after `stop_limit=600` ticks of standing (the first tick included).
 
 #### PointPillarNet architecture detail
 
@@ -546,21 +611,21 @@ PointPillarNet:
   pillar_generation(): unique pillar coords + inverse indices
   scatter_points(): scatter features to 320×320 canvas
 
-ConvBackbone:
-  conv1: Conv2d(64,64,3,stride=2) + 4× Conv2d(64,64,3,stride=1) + BN+ReLU
-  conv2: Conv2d(64,128,3,stride=2) + 6× Conv2d(128,128,3,stride=1) + BN+ReLU
-  conv3: Conv2d(128,128,3,stride=2) + 6× Conv2d(128,128,3,stride=1) + BN+ReLU
+ConvBackbone (ReLU → BN after every convolution):
+  conv1: Conv2d(64,64,3,stride=2) + 3× Conv2d(64,64,3,stride=1)
+  conv2: Conv2d(64,128,3,stride=2) + 5× Conv2d(128,128,3,stride=1)
+  conv3: Conv2d(128,128,3,stride=2) + 5× Conv2d(128,128,3,stride=1)
   upconv1: ConvTranspose2d(64,128,1,stride=1)
-  upconv2: ConvTranspose2d(128,128,4,stride=2)
+  upconv2: ConvTranspose2d(128,128,4,stride=2,padding=1)
   upconv3: ConvTranspose2d(128,128,4,stride=4,padding=1,out_padding=2)
   output: cat[u1, u2, u3] → 384 channels
 ```
 
 Detection heads (applied to 384-channel BEV feature map):
 ```
-Head(384→2→output_size): Conv2d(384,64,3) → BN → ReLU → ConvTranspose2d(64,2,3,stride=2)
-center_head: 2-channel heatmap (vehicle, pedestrian)
-box_head:    2-channel size map (width, height)
+Head(384 → channels): Conv2d(384,64,3) → ReLU → BN → ConvTranspose2d(64,channels,3,stride=2)
+center_head: 2-channel heatmap (pedestrian, vehicle)
+box_head:    2-channel size map (half the sides of the box on the ground, in pixels)
 ori_head:    2-channel orientation (cos, sin)
 seg_head:    3-channel segmentation + sigmoid
 ```
@@ -573,7 +638,8 @@ seg_head:    3-channel segmentation + sigmoid
 
 **Original codebase:** `leaderboard/team_code/interfuser/`
 
-**Checkpoint:** `interfuser.pth.tar` (key: `state_dict`, loaded with `strict=False`)
+**Checkpoint:** `interfuser.pth.tar` (key: `state_dict`, loaded with `strict=True` as in the original
+agent; until 2026-12-24 with `strict=False`, which would have accepted a file that does not fit)
 
 #### Sensors
 
@@ -589,7 +655,8 @@ seg_head:    3-channel segmentation + sigmoid
 
 #### Image preprocessing
 
-Matches `create_carla_rgb_transform()` from the original agent exactly:
+As `create_carla_rgb_transform()` of the original agent: resized with PIL's default filter, which is
+bicubic (`resample: bicubic`), and cropped with torchvision's rounding:
 
 | Stream | Input resolution | Resize (W×H) | Crop | Output |
 |--------|-----------------|--------------|------|--------|
@@ -599,6 +666,9 @@ Matches `create_carla_rgb_transform()` from the original agent exactly:
 | rgb_center | 800×600 | none | 128×128 | (1,3,128,128) |
 
 All images normalised: `mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`.
+
+> The published InterFuser scores were driven with bilinear resizing and with the two side views cut out
+> one pixel further left, although this section already called the preprocessing identical.
 
 #### LiDAR preprocessing
 
@@ -610,12 +680,19 @@ lidar_hist = lidar_to_histogram_features(transformed_xyz, crop=224)
 
 LiDAR histogram cached every 2 frames (`reuse_every_n=2`, warmup: always update for first 4).
 
+#### Held controls
+
+Network, tracker and controller run on every tick, but from the sixth tick on the car gets only the
+control of every second one, repeated on the tick after (`HoldControl`, as in the original's `run_step`).
+
+> The published InterFuser scores were driven with a new control on every tick.
+
 #### Input tensor assembly
 
 ```
 measurements = [cmd_one_hot(6), speed]  → float32 (1, 7)
 target_point  = [x, y]                  → float32 (1, 2)
-lidar_hist    = histogram               → float32 (1, C, 224, 224)
+lidar_hist    = histogram               → float32 (1, 3, 224, 224): points up to −2 m, points above, both
 ```
 
 `measurements` construction: `cmd_one_hot[command − 1] = 1` (1-based command → 0-based index),
@@ -625,25 +702,27 @@ then `append(speed_m_s)`.
 
 **InterFuser (transformer-based multi-modal fusion):**
 
-Backbone encoders (one per modality stream):
-- Front RGB: `HybridEmbed` (ResNet → patch embed), output tokens (56×56 → flattened)
-- Left/right RGB: separate `HybridEmbed` encoders
-- Center RGB: separate `HybridEmbed`
-- LiDAR: `HybridEmbed`
+Backbone encoders, as `interfuser_baseline` sets them up (`HybridEmbed`: ResNet, then a 1×1 convolution to
+`embed_dim`=256; one token per position plus their mean as a global token):
+- All four pictures: the same ResNet-50d, 7×7 tokens for the front view and 4×4 for the others
+- LiDAR histogram: a ResNet-18d of its own, 7×7 tokens
 
-Position encodings: sinusoidal, per-modality view embeddings.
+Position encodings: sinusoidal, plus a learned embedding for each of the five views.
 
-Transformer encoder: multi-layer cross-attention over concatenated multi-modal token sequence.
+Transformer encoder: 6 layers of self-attention over the tokens of all views together. Decoder: 6 layers, with
+cross-attention from the queries to these tokens.
 
-Decoder query embeddings (`query_embed`): `(num_queries, B, embed_dim)`.
-Outputs `hs` of shape `(B, N_tokens, embed_dim)`:
+Decoder query embeddings (`query_embed`): `(num_queries, B, embed_dim)`, 411 queries.
+Outputs `hs` of shape `(B, 411, embed_dim)`:
 - `hs[:, :400]` → `traffic_feature` (20×20 BEV agent grid)
 - `hs[:, 400]` → shared feature for junction/traffic_light/stop_sign heads
 - `hs[:, 401:411]` → waypoint prediction features (10 tokens)
 
 Output heads:
-- `traffic_pred_head`: BEV occupancy (400 × 7) — `[present, x, y, cos_h, sin_h, speed, extent]`
-- `waypoints_generator`: GRU or linear decoder → 10 future waypoints × 2
+- `traffic_pred_head`: a 20×20 grid of 1 m cells (400 × 7), from 2 m behind the car to 18 m ahead, each cell
+  with `[probability, x offset, y offset, heading, half length, half width, speed]`, scaled to 0–1
+  (`reweight_array` in `render.py` undoes that)
+- `waypoints_generator`: GRU that starts from the target point → 10 future waypoints × 2
 - `junction_pred_head`: Linear(embed_dim, 2) — class 0=not-junction, class 1=junction
 - `traffic_light_pred_head`: Linear(embed_dim, 2) — class 0=red/yellow, class 1=green
 - `stop_sign_head`: Linear(embed_dim, 2) — class 0=no-sign, class 1=stop-sign
@@ -677,16 +756,20 @@ Direct import of the reference `InterfuserController` class (unchanged). Key log
 |-----------|--------|---------------|
 | `d_0 < max(3, speed)` | `brake=True, desired_speed=0` | `stop_steps > 1200` → 12 forced frames |
 | `junction > 0 and traffic_light > 0.3` | `brake=True` | `red_light_steps > 1000` → 80 unblocked frames |
-| `stop_sign < 0.6` | `in_stop_sign_effect=True` (3 cycles of 2m each) | `stop_steps > 1200` |
+| `stop_sign < 0.6` | Full brake until the car stands, then up to 3 more stops, 2 m apart | Not needed: a stop ends at `speed < 0.06` |
 
+`d_0` is the free distance ahead less 2 m. `red_light_steps` counts ticks in a row with `traffic_light > 0.7`.
 Collision detection threshold: `detect_threshold=0.04`, `collision_buffer=[2.5, 1.2] m`.
 Max speed: `5.0 m/s`. `stop_limit=1200 frames`.
 
-**Known behaviour:** On CARLA routes with dense stop signs (virtually all town intersections),
-the 3-cycle brake sequence and slow `block_stop_sign_distance` clearance (decreases by
-`0.05 × speed`, so effectively zero during braking) causes repeated `stop_steps > 1200`
-anti-deadlock triggers (12 frames of forced movement every ~1200 stopped frames).
-This is model-inherent — the reference `InterfuserAgent` exhibits identical behaviour.
+**Known behaviour:** The car stands for a long time, moves briefly and stands again. After more than 1,200 ticks
+(60 s) of standing, the controller drives for 12 ticks whatever is ahead. Two things can hold the car that
+long: a free path that is too short (an object on it now or expected within 2 s, or a plan of less than 5 m),
+or a red light, which is ignored for 80 ticks after 1,000. These are rules of the original's controller, which
+the pipeline runs unchanged.
+
+> Until 2026-12-24 this section blamed the stop signs. With a stop sign reported on every tick, the controller
+> alone, driving a simple car model, stops every 2 m but never for more than a few ticks.
 
 ---
 
@@ -698,7 +781,8 @@ This is model-inherent — the reference `InterfuserAgent` exhibits identical be
 + a `CILRSInterface` dict-in/dict-out adapter), `modules.py` (`CILRSControl`), `config.py`.
 **Checkpoint:** `best_model.pth` (48 MB, ResNet-18 encoder; bare `OrderedDict`, `strict=True`);
 `fetch_weights.sh` pulls it from the transfuser model-zoo S3 bundle.
-**Config:** `configs/cilrs.yaml` (8 steps).
+**Config:** `configs/cilrs.yaml` (8 steps). The first tick only advances the route planner and gives a zero
+control.
 
 **Sensors:** front RGB 400×300 fov100 at (x=1.3, z=2.3). *(The reference's 3 side/rear cameras are
 dropped — the model consumes only the front camera, so they add render/crash exposure for nothing.)*
@@ -724,6 +808,13 @@ still scores 100 on 15 routes (perception demonstrably works). ≈39 DS is in-li
 CILRS baselines (~7–30). This is the *opposite* signature to the historical InterFuser color bug
 (which caused a **uniform** collapse); CILRS's bimodal functional-but-weak profile is what a real
 weak baseline looks like, and it usefully anchors the low end of the agent comparison.
+
+> **Correction (2026-12-23).** The audit covered the pipeline's steps but not the agent wrapper around
+> them. The wrapper dropped CILRS's throttle whenever its brake was at least as large; the reference
+> passes both on. How much that cost has not been measured. The kind of failure is no argument either:
+> the 59% above come from an earlier harvest, and in the full sweep CILRS left the route in 44% of its
+> 3,167 driving failures, timed out in 39% and got blocked in 17%. So "not an integration artifact" is
+> not settled. The wrapper's rule is gone; the published CILRS scores were driven with it.
 
 ### 5.5 NEAT — Neural Attention Fields
 
@@ -779,19 +870,32 @@ deliberately does **not** reuse `RoutePlannerNextCommand`, whose planar frame di
 ### Per-frame sensor saving
 
 When `COLLECT_DATA=1`, `ConsolidatedAgent._save_sensor_data()` runs **before** pipeline
-inference each tick. This guarantees data is saved even if inference crashes (allowing diagnosis
-via `global_steps=0` in run_summary.json).
+inference each tick. This guarantees data is saved even if inference crashes.
 
 Data is saved to:
 ```
 $DATASET_DIR/{agent}/{weather_N}/map_{NN}/{route_stem}/
-  {sensor_id}/
-    {frame_number}.npy   (or .jpg for cameras if configured)
+  {folder}/
+    {frame_number}.{ext}
   metadata.json
   run_summary.json       (written at destroy())
 ```
 
-Sensor types saved by default: all sensors in the agent's `sensors()` list.
+Every sensor in the agent's `sensors()` list is saved:
+
+| Folder | Files | Content of a frame |
+|--------|-------|--------------------|
+| `rgb_{sensor_id}` | `.png` | camera picture without its alpha channel |
+| `lidar_{sensor_id}` | `.npy` | (N, 4) float32: x, y, z, intensity |
+| `gps` | `.npy` | (3,): latitude, longitude, altitude |
+| `imu` | `.npy` | (7,): acceleration, angular velocity, compass |
+| `measurements` | `.json` | `speed` in m/s; `_timestamp`, seconds since the route began |
+
+The frame number is the simulator's, and all files of a tick have the same. *(Until 2026-12-24 the speed was
+an exception from the second route of a job on: the first file of such a route has the number of the last
+frame of the route before and holds a speed from before the first tick, and one frame of the route has no
+speed. `tools/unpack_shards.py` leaves these first files out. The agent also got each speed a tick late, see
+"Speeds one tick late" in [`README.md`](README.md#changes-since-the-paper).)*
 
 ### WekaFS-friendly sharded writes (default since 2026-07-15)
 
@@ -803,14 +907,15 @@ staging dir** (`/dev/shm`, never Weka) and rolls them into a few large **tar sha
 (`leaderboard/team_code/sensor_stager.py`):
 ```
 $DATASET_DIR/{agent}/{weather_N}/map_{NN}/{route_stem}/
-  shards/shard_00000.tar        # each holds {sensor_id}/{frame}.{ext}
+  shards/shard_00000.tar        # each holds {folder}/{frame}.{ext}
   shards/shard_00001.tar        # rolled every HPC_CARLA_SHARD_SIZE ticks (default 64)
   shard_manifest.json
   metadata.json / run_summary.json / results.json   ← still direct small writes to /scratch
 ```
 This turns ~77k small-file/lease ops per route into a few dozen large sequential writes (the access
 pattern Weka handles well). Knobs: `HPC_CARLA_SHARD_SENSORS=0` disables it (legacy direct writes),
-`HPC_CARLA_SHARD_SIZE`, `HPC_CARLA_STAGE_ROOT`. It **fails safe** — if node-local staging isn't
+`HPC_CARLA_SHARD_SIZE`, `HPC_CARLA_STAGE_ROOT` (default `/dev/shm/hpc_carla_stage_<user id>`; until 2026-12-24
+one directory for all users, writable only for the first). It **fails safe** — if node-local staging isn't
 writable it reverts to direct `/scratch` writes. Bounded loss on a mid-route crash = only the
 current partial shard (< shard_size ticks). Crucially, **`results.json` stays a live file on
 `/scratch`** so the per-route harvester (§9) is unaffected. Reconstruct the classic per-frame layout
@@ -822,29 +927,41 @@ from what is already in the directory. *(Until 2026-11-22 each route restarted a
 `shard_00000.tar`, so the routes of a multi-route job overwrote one another's shards. Sensor data
 sharded before that date is affected. The recorded scores are not, but the stall watchdog ended many
 jobs early because of it, see §9.)* When a job's evaluator exits, the worker
-removes any staging directory it left behind in `/dev/shm`.
+removes any staging directory it left behind in `/dev/shm`. Frames whose shard could not be written, or
+was being written when the evaluator was killed, are kept there under another name (§9, *Storage
+failures*). Except for the speeds named above, `tools/unpack_shards.py` unpacks nothing and exits with 1 when
+two frames of a job have the same name, also with `--purge`, because one would replace the other.
 
 ### run_summary.json
 
 Written on `destroy()`, which the leaderboard calls at the end of **each route**. The file is
-therefore rewritten per route and describes the most recent one; it does not mean the job's route
-file is finished. Contains:
+rewritten after every route and describes all routes the job has finished so far; its existence does
+not mean the job's route file is finished. Contains:
 
 ```json
 {
   "run_id": "SLURM_JOB_ID",
-  "job_id": "HPC_CARLA_JOB_ID",
+  "job_id": "the queue's job id",
   "run_tag": "route_stem",
   "node": "hostname",
   "gpu_id": "GPU_ID",
+  "routes": N,
   "global_steps": N,
   "frames_saved_by_sensor": {"GPS": N, "LIDAR": N, ...},
+  "storage_errors": N,
   "data_collection_started_at": "ISO8601",
   "data_collection_ended_at": "ISO8601"
 }
 ```
 
-`global_steps=0` with 1 frame per sensor indicates a crash on the first inference step.
+`routes` is the number of routes behind the counts. `global_steps` adds up the index of each route's
+last tick, so a route of 400 ticks adds 399. With one route, `global_steps=0` and 1 frame per sensor
+indicate a crash on the first inference step.
+
+*(Until 2026-12-24 there was no `routes`, and all counts were those of the last route only. The files of
+the campaigns before that date have `job_id` and `run_tag` empty, and their `metadata.json` names neither
+the agent nor the route: the scheduler did not hand these to the evaluator. The directory's path and
+`manifest.json` do.)*
 
 ### Leaderboard results.json
 
@@ -899,6 +1016,16 @@ worker. `manage_continuous.py reclaim` (run by the coordinator at start-up) reco
 job is a later attempt: it starts the route file from the first route and replaces the job
 directory. `tools/harvest_results.py` labels each job with the status of its latest attempt.
 
+**Several attempts, one result per route (2026-12-23).** The harvest and the outcome tables
+(`classify_outcomes.py`, `verification_report.py`, `paper_artifacts.py`) read the job directory and
+the attempts archived under `.previous_attempts/`, and keep one record per route
+(`classify_outcomes.record_rank`): the one of the first attempt that drove the route (completed, or failed
+by driving). If every attempt ended there with a setup error, an agent crash or a simulator crash, the last
+one counts. Neither choice looks at the score. *(Until 2026-12-24 the attempt that got through the most
+routes counted. Under a time limit that is the one that lost the least time: in a simulation with 36 to 37%
+timed-out routes over all attempts, the chosen ones had 25 to 27%; with the first attempt they have 34 to
+36%. Jobs of the July and August 2026 campaigns have one directory each, so their numbers do not change.)*
+
 **Output from before the queue.** `reset` restarts job ids at 0 and keeps the dataset tree, so
 a job's path can hold what an earlier queue wrote. A queue now carries a campaign id that every
 manifest repeats, and the result tools match on it. A queue from before that is scoped by time
@@ -928,9 +1055,12 @@ aside.
 `_reserve_next` sorts pending jobs by this key (ascending) and the worker takes the first:
 
 ```
-(attempts, coverage_deficit, coverage_count, −difficulty_score, route, weather, agent, −estimated_runtime_s)
+(agent_resting, attempts, coverage_deficit, coverage_count, −difficulty_score, route, weather, agent, −estimated_runtime_s)
 ```
 
+0. **Broken agents last** (added 2026-12-23; not in the final campaign) — `1` for `AGENT_REST_SEC`
+   (default 600) after a job that the agent could not drive: it was handed back, or the agent failed
+   without finishing a route. See *Failure handling* in §9.
 1. **Fewest attempts first** — retries deprioritised relative to fresh jobs.
 2. **Illumination coverage first** — `0` while the job's `(agent, illumination-bin)` is below
    `COVERAGE_QUOTA` running or completed jobs, else `1` (see *Illumination-stratified coverage* below).
@@ -989,7 +1119,8 @@ difficulty = geo_score + scen_score + weather_diff
 
 **Observed score ranges** (from offline computation on all route files):
 - Highest: `routes_town04_long.xml` = 73.26 (geo=29.69, scen=43.57)
-- Lowest: `routes_town07_short.xml` = 0.14 (geo=0.14, scen=0.00)
+- Lowest: `routes_town10_short.xml` = 1.97 (geo=0.20, scen=1.76). *(In the July sweep, whose files for
+  Town07 and Town10HD held triggers of Town02: `routes_town07_short.xml` = 0.14, scen=0.00.)*
 
 ### Redundant pruning
 
@@ -1020,6 +1151,31 @@ number swap:** the honest conclusion is that a single route+scenario+weather sca
 model, for two independently diagnosed reasons (next subsection). It is reported this way
 deliberately — the old n≈204 figures should not be cited.
 
+> **Correction (2026-12-24): no sign of these correlations is established, TCP's included.** The "sig"
+> marks above rest on p-values that count every route as independent. All routes of a file share one
+> difficulty value, though, and files also differ in how well they go for other reasons, such as the town.
+> In simulated campaigns in which difficulty had no effect, 40 to 80% of such p-values were below 0.05, and
+> a correlation as large as TCP's at n=269 came up in 20 to 31% of them. The p-values of
+> `tools/difficulty_validation.py` now come from shuffling the difficulties among route files and weathers.
+> In simulations without an effect 0 to 10% of them are below 0.05, and strong effects are still found. The
+> weather part compares only the results of one agent on one route with each other. On the full sweep, on Towns
+> 01 to 05 with their 20 route files:
+>
+> | | n | Spearman ρ | p |
+> |---|---:|---:|---:|
+> | all agents | 9,669 | −0.13 | 0.29 |
+> | CILRS / NEAT / Roach / InterFuser / TCP | | −0.21 / −0.06 / −0.12 / −0.14 / −0.23 | 0.21 / 0.76 / 0.36 / 0.55 / **0.04** |
+> | route part / scenario part | 9,669 | −0.04 / −0.14 | 0.79 / 0.26 |
+> | weather part | 9,669 | −0.12 | **0.002** |
+> | weather part: CILRS / Roach / TCP / NEAT / InterFuser | | −0.26 / −0.16 / −0.04 / −0.04 / −0.03 | **0.001** / **0.001** / 0.23 / 0.40 / 0.51 |
+>
+> So TCP is not shown to be *anti*-correlated, here or under *Per-agent nuance* below. The strong positive
+> correlation of July (+0.44 for all agents) came from Town07: the score rates its files as easy, and they
+> all score 0, because the simulator had that town without its roads (§8). Harder weather goes
+> with lower scores, which is shown for CILRS and Roach. The practical conclusion stands: the score does not
+> predict performance well enough to leave out conditions by it. More in B1 of
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
+
 Note the methodological point that still holds: **per-route granularity is what makes any
 validation possible at all** — per-*file* aggregation (n = 13) is far too coarse. The harvester's
 per-route recovery is the enabling instrument; the negative result is a property of the *scalar
@@ -1034,13 +1190,32 @@ model*, not of the measurement.
 > in this section were computed before that change, when every non-`Completed` record counted as a
 > failure; `--count-crashes-as-failures` restores that labelling.
 
+> **Constant term (added 2026-12-23).** The noisy-OR fits quoted in this section had no constant
+> term: they could explain a failure only by one of the axes, and spread each agent's general failure
+> rate over them. In simulated campaigns without any influence of the weather, such a fit called
+> `illum_dark` significant every time. **The fitted evidence for "dark = hard", here and in F4 and F6
+> (§11), is withdrawn.** Refitted with a constant on the full sweep of 2026-07-21 (Towns 01 to 05),
+> `illum_dark` is significant for no agent, and in the plain failure shares only Roach clearly fails more
+> often at night (21.7% against 10.2% at noon). Driving scores do fall at night on the same routes, by 10
+> points for Roach, 7 for CILRS and 4 for TCP. NEAT's L40S campaign shows no effect of darkness either.
+> The statements about the other weather axes do not hold for the same reason: the text below calls them
+> noise, B2 called `road_water` and `cloud` significant, and with a constant the sample shows nothing for
+> them. The AUC values quoted below come from fits of the same kind. On the full sweep, the weather alone
+> predicts the failures on routes held out no better than the plain mean failure rate; with the junctions and
+> scenario sites of each route the prediction is better for CILRS, Roach and NEAT, but only moderately so.
+> Numbers and limits: B2 and B3 in
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md). The illumination
+> triads below are a separate experiment and stand as reported; the full sweep does not repeat their
+> order of the agents (there Roach, not NEAT, is affected most). **In both, all nights were driven with
+> the headlights off** (*Headlights* in [`README.md`](README.md#changes-since-the-paper)).
+
 A single scalar difficulty **washes out** against performance (pooled Spearman **+0.036**), a
 lesson echoing a sister project (illumination-difficulty for AV scene scoring). Two independent
 causes, both since diagnosed.
 
 **1 — Illumination dominates, against a low ceiling.** Decomposing the 0–20 weather ordinal into
 physical axes (`tools/weather_axes.py`: `illum_dark / precip / road_water / cloud / fog`; Night
-params exact from `consolidated_agent.py`) and fitting a per-agent noisy-OR
+params from the evaluator's `route_parser.py`, the others from CARLA) and fitting a per-agent noisy-OR
 `P(fail)=1−exp(−Σ λ_j x_j)` (`tools/sensitivity_matrix.py`, Newton MLE + Hessian CIs; validated on
 synthetic ground truth in `tools/noisy_or_sanity.py`) shows the recoverable signal is
 **illumination** — "dark = hard." A cross-validated head-to-head
@@ -1081,7 +1256,7 @@ current sweep) store each route as **2 waypoints — endpoints only**; the drive
 interpolated at runtime by `GlobalRoutePlanner`. So `route_difficulty`/`scenario_difficulty`, which
 parse those XMLs, measure only endpoint displacement — near-noise. Two of the scalar's three inputs
 are thus uninformative for the routes being collected. (Only `_long` routes carry real geometry,
-16–75 waypoints.)
+11–75 waypoints.)
 
 **Map is a dominant, missed factor.** Fail rates split hard by town — Town02 (dense grid) 72–100%
 vs Town05 (open) 10–19% — yet the model scores all towns ~identically. The fix is a map-intrinsic
@@ -1103,6 +1278,14 @@ difficulty axis and stronger than the old scalar (~0). Note the *rate* form wash
 `heading_deg_per_km` a weaker second (−0.186). This supersedes the earlier "needs the sim / endpoint
 approximation too coarse" limitation and gives the noisy-OR model a geometry input that survives at
 n=1648.
+
+> **Confirmed on the full sweep (2026-12-24).** Among the routes of the same town (Towns 01 to 05), more
+> junctions on the route go with a lower score for every agent: ρ = −0.47 for all together (p = 0.001),
+> −0.75 for CILRS, −0.61 for Roach, −0.41 for InterFuser, −0.34 for NEAT and −0.33 for TCP. This is not
+> only the length of the route, which adds nothing once the junctions are known. The number of scenario sites
+> does as well as the junctions, and the two go together too closely to be told apart. `junctions_per_km` has
+> the opposite sign, and curvature shows no effect. Tables: B3 and B4 of
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
 
 **Per-agent nuance.** Difficulty predicts failure for the condition-dependent agents (InterFuser /
 NEAT / Roach, near the ceiling) but **not** CILRS (fails near-uniformly) or TCP (failures run
@@ -1130,10 +1313,12 @@ dataset/
     weather_{N}/
       map_{NN}/
         {route_stem}/
-          {sensor_id}/        ← per-sensor directory
-            {frame}.npy       ← data array
+          shards/             ← sensor frames, 64 ticks to a file (§6)
+          shard_manifest.json
+          manifest.json       ← the attempt and its settings
           metadata.json
           run_summary.json
+          results.json
 ```
 
 ### Current collection status (as of 2026-07-21 — full sweep complete)
@@ -1147,7 +1332,8 @@ job. The full 2,835-job stratified sweep ran to a clean SLURM `COMPLETED` over 4
 pod09/pod17 with **no WekaFS fencing** — validating the reboot + sensor-sharding fix at full scale
 (§9).
 
-**Illumination coverage is now balanced** — noon 4,130 / sunset 4,483 / night 4,446 — a direct result
+**Illumination coverage is now balanced** — noon 4,130 / sunset 4,483 / night 4,446 (on Towns 01 to 05,
+3,155 / 3,432 / 3,082) — a direct result
 of the `COVERAGE_QUOTA` stratified scheduler (§7). This is the key qualitative change from the earlier
 1,648-eval harvest, whose coverage had collapsed onto the darkest/rainiest presets.
 
@@ -1159,7 +1345,31 @@ Per-agent mean `score_composed` from the canonical harvest (n = 13,059):
 | Roach | 3,304 | 61.8 | 87.5 | strong; RL-coached |
 | InterFuser | 1,238 | 56.6 | 71.8 | camera+LiDAR fusion (fewest evals — slow, times out more) |
 | NEAT | 1,860 | 55.1 | 79.4 | neural attention fields |
-| CILRS | 4,142 | 24.6 | 54.1 | genuine weak baseline (audited — not an integration bug, §5.4) |
+| CILRS | 4,142 | 24.6 | 54.1 | weak baseline (audited, with one open question, §5.4) |
+
+> **Town07 says nothing about the agents (2026-12-24, proven on 2026-12-26).** Its 2,865 evaluations, 22% of the
+> sweep, score 0.1 on average, for every agent, although 1,115 of them are marked `Completed`. The simulator had
+> this town without the meshes of its roads, so that the cars fell below the road network, which counts as driving
+> outside the lanes. Town06 and Town10HD have nothing but simulator crashes, very probably because their files were
+> incomplete too (evidence: top of
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md)). On Towns 01 to 05 the table
+> reads:
+>
+> | Agent | n | Mean score_composed | Mean route completion |
+> |---|---:|---:|---:|
+> | TCP | 2,021 | **83.2** | 86.9 |
+> | Roach | 2,600 | 78.6 | 93.7 |
+> | InterFuser | 954 | 73.4 | 78.7 |
+> | NEAT | 1,402 | 73.2 | 82.9 |
+> | CILRS | 2,692 | 37.8 | 49.2 |
+
+> **Note (2026-12-23).** The TCP and CILRS rows are scores of this pipeline's versions of the two
+> agents, whose control differed from the originals (§5.1, §5.4). The effect on the scores has not been
+> measured. TCP's throttle was cut whenever it braked at all, so part of the "cautious control" that
+> the text below credits to TCP may be the pipeline's.
+
+*(2026-12-24, for the next paragraph: the earlier harvest had only Towns 01 to 05. There, the means fell by 3
+points for TCP, 4 for CILRS, 8 for Roach, 13 for NEAT and 15 for InterFuser, not by 30.)*
 
 **The numbers dropped ~30 points and re-ranked versus the 1,648-eval harvest** (which had InterFuser
 top at 88.7, all four non-CILRS clustered 86–89). This is not a regression — it is the balanced,
@@ -1176,6 +1386,14 @@ because faster agents complete more routes per timeout-capped job, so the *condi
 are not identically distributed across agents. The means are informative and the CILRS-vs-rest gap is
 unambiguous, but a fully rigorous cross-agent comparison should be condition-matched (per weather×town
 cell) — worth a paragraph if the ranking is load-bearing in the paper.
+
+> **Condition-matched comparison and repeated routes (2026-12-24).** On the routes and weathers of Towns 01 to
+> 05 that both agents of a pair drove, TCP scores above Roach (+8.8 points [+2.8, +14.7]) and NEAT (+11.7
+> [+4.5, +19.5]), and all four score 29 to 44 points above CILRS. **InterFuser's fall below Roach is not
+> confirmed**: there it is 5.4 points above Roach [−5.2, +15.5] and 3.6 below TCP [−2.9, +10.5]. The ranking is
+> thus not "settled" as the text above says. The evaluations also contain repeats of the same route in the same
+> job; with each counted once (6,247 on these towns), the means are TCP 81.4, InterFuser 74.4, Roach 73.8, NEAT
+> 67.0 and CILRS 33.7. Tables: §C of [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
 
 **Validation smokes (post-resilience):** interfuser 8/8 and tcp 8/8 routes; CILRS/NEAT/Roach 4/4
 each — zero agent-code errors, zero GPUs parked. LAV 0/4 (server crash at `load_world`). These
@@ -1205,38 +1423,38 @@ outages, which is itself the reliability evidence (§9).
 ### InterFuser detailed frame statistics
 
 Observed frames per run (`global_steps`): 11,150–11,342 (mean ~11,220).
-Each run covers all routes in the route XML file (routes_town04_long has 5 sub-routes).
+Each run covers all routes in the route XML file (routes_town04_long has 20).
 
 ### Sensors saved per InterFuser run
 
 | Sensor key | Content | Shape per frame |
 |------------|---------|-----------------|
-| `gps` | GNSS lat/lon | (2,) |
+| `gps` | GNSS latitude, longitude, altitude | (3,) |
 | `lidar` | 3D point cloud | (N, 4) |
-| `imu` | IMU data | (6,) |
+| `imu` | acceleration, angular velocity, compass | (7,) |
 | `speed` | Vehicle speed | scalar |
-| `rgb` | Front camera (800×600) | (600, 800, 4) |
-| `rgb_left` | Left camera (400×300) | (300, 400, 4) |
-| `rgb_right` | Right camera (400×300) | (300, 400, 4) |
+| `rgb` | Front camera (800×600) | (600, 800, 3) |
+| `rgb_left` | Left camera (400×300) | (300, 400, 3) |
+| `rgb_right` | Right camera (400×300) | (300, 400, 3) |
 
 ### Sensors saved per LAV run (when available)
 
 | Sensor key | Content |
 |------------|---------|
-| GPS | GNSS (2,) |
+| GPS | GNSS (3,) |
 | LIDAR | 3D point cloud (N, 4) |
-| IMU | IMU data |
+| IMU | IMU data (7,) |
 | EGO | Speed scalar |
-| RGB_0, RGB_1, RGB_2 | Three cameras (256×288×4) |
-| TEL_RGB | Telephoto camera (480×288×4) |
+| RGB_0, RGB_1, RGB_2 | Three cameras (256×288×3) |
+| TEL_RGB | Telephoto camera (480×288×3) |
 
 ### Sensors saved per TCP run (when available)
 
 | Sensor key | Content |
 |------------|---------|
-| `rgb` | Front camera (900×256×4) |
-| `gps` | GNSS (2,) |
-| `imu` | IMU |
+| `rgb` | Front camera (900×256×3) |
+| `gps` | GNSS (3,) |
+| `imu` | IMU data (7,) |
 | `speed` | Speed scalar |
 
 ---
@@ -1289,7 +1507,9 @@ which is not bundled in the CARLA container.
 
 **Fix:** Pure-PyTorch replacements:
 - `_scatter_mean`: `scatter_add_` + count normalisation (O(1) per call, any PyTorch version)
-- `_scatter_max`: `scatter_reduce_` with `reduce='amax'` (PyTorch ≥1.12) with loop fallback
+- `_scatter_max`: `scatter_reduce_` with `reduce='amax'` (PyTorch ≥1.12). The containers pin 1.10.1,
+  where the rows are sorted by pillar and merged in pairs, about a dozen tensor operations per frame.
+  Until 2026-12-24 that case was a loop over the pillars, thousands per frame
 
 #### Bug 2: Wrong `num_input` for PointPillarNet
 
@@ -1323,12 +1543,13 @@ of type float at pos 3`.
 
 #### Bug 5: BEVHeatmapNMS height filter operator precedence
 
-**Symptom:** False-positive vehicle detections passed to UniPlanner (silent wrong output).
+**Symptom:** Detections of pedestrians that the reference drops. They did not change the driving: only class 1,
+the vehicles, goes to UniPlanner, and for that class both filters are the same.
 
 **Root cause:** Reference filter is `if i==1 and w < 0.1*ppm or h < 0.2*ppm:` which Python
-parses as `(i==1 and w<0.1*ppm) or (h<0.2*ppm)` — filtering ANY class with h < 0.8 m.
-The pipeline wrapped the `or` inside the `i==1` condition, restricting height filtering to
-pedestrians only.
+parses as `(i==1 and w<0.1*ppm) or (h<0.2*ppm)` — filtering ANY class with h < 0.8 pixels (0.2 m).
+The pipeline wrapped the `or` inside the `i==1` condition, restricting the filter to vehicles.
+*(This entry took class 1 for the pedestrians until 2026-12-24. In LAV's data, class 0 is.)*
 
 **Fix:** `(i == 1 and w < 0.1 × ppm) or h < 0.2 × ppm`.
 
@@ -1350,9 +1571,12 @@ a `(2,)` array and `if init_y > threshold` raised.
 
 #### No code bugs found
 
-The reimplementation is faithful to the reference. The observed "stuck for thousands of frames
-then moves briefly" behaviour is model-inherent — identical to running the original
-`InterfuserAgent`. See §5.3 for the full controller analysis.
+The observed "stuck for thousands of frames then moves briefly" behaviour comes from the rules of the
+original's controller, which the pipeline runs unchanged. See *Known behaviour* in §5.3.
+
+*(This section called the reimplementation faithful to the reference. A comparison on synthetic drives found
+three differences, corrected on 2026-12-24: a new control on every tick instead of every second one, bilinear
+instead of bicubic resizing, and the side views cut out one pixel further left. See §5.3.)*
 
 ### Cluster reliability — intermittent CARLA GL segfault (host issue) + resilience
 
@@ -1375,7 +1599,7 @@ crash precedes UE4's own logging, so `-stdout` capture shows only the crash hand
 - **Boot health-check:** a server counts as up only if the port opens **and** the process is still
   alive a few seconds later (catches segfault-right-after-bind).
 - **Retry + park:** retry `CARLA_BOOT_ATTEMPTS` (default 3); if every boot segfaults, **park** the
-  GPU — the worker stops pulling jobs (which would fast-fail `rc=3` and burn the queue) and
+  GPU — the worker stops pulling jobs (which would fail at once, for want of a server) and
   periodically re-attempts recovery.
 - **Per-GPU HOME isolation** (`/carla_home`): each server gets its own directory for `TMPDIR` and
   `XDG_CACHE_HOME`; first-render is staggered by GPU index. *Correction (2026-12-22):* `HOME`
@@ -1386,7 +1610,8 @@ crash precedes UE4's own logging, so `-stdout` capture shows only the crash hand
   throwaway container that the runtime honours it, and otherwise keeps the previous launch
   (`CARLA_HOME_MODE=flag|bind` forces either). A boot that fails with `--home` is repeated with
   the previous launch, and each boot event in `carla_pool.jsonl` records which one it used
-  (`home_mode`). Not yet run on the cluster, so the results below were all obtained with the
+  (`home_mode`). Apptainer 1.6.1 honours `--home`, and CARLA starts with it (tried without a GPU on
+  2026-12-24). Not yet run on the cluster, so the results below were all obtained with the
   shared `HOME`. To measure whether a private `HOME` changes the boot crash rate, force
   `CARLA_HOME_MODE=flag` for one run and `=bind` for another: in the default mode a crashed
   `--home` boot switches that server to the shared `HOME`, which mixes the two.
@@ -1443,7 +1668,7 @@ transient:
   parks instead of dispatching a job into a dead server.
 
 The point of parking is to **stop one wedged GPU from draining the whole node** — the worker on
-that GPU quiesces (it does not fast-fail jobs `rc=3` and burn the queue), while the other GPUs keep
+that GPU quiesces (it does not take jobs that would fail at once), while the other GPUs keep
 producing. This contains the *drain* severity. It does **not** and cannot prevent a full
 kernel-level "Not responding" crash, which needs an admin reboot and a SLURM `UnkillableStepProgram`
 to clean up the D-state step. As of this writing the run is **paused** on that admin dependency
@@ -1467,16 +1692,26 @@ isolation, `UnkillableStepProgram`).
 
 ### Failure handling (2026-12-22)
 
-Changes to what happens after a job fails. They were made after a code review and are covered by
-unit tests and local reproductions only; none has run on the cluster.
+Changes to what happens after a job fails. They were made after a code review and are covered by tests. On
+2026-12-24 they also ran with the real CARLA, without graphics, SLURM and Apptainer on one computer
+(`tests/README.md`). None has run on the cluster.
 
 **Attempt outcome.** A failed attempt records a `failure_kind` (table in `README.md`). `timeout`,
 `simulator`, `no_result` and `killed` are requeued while the job has attempts left; before this,
 only timeouts were, so a simulator crash ended the job after the routes it had finished. A retry
 still starts the route file from its first route and archives the previous attempt's directory,
 so a retried job costs its full runtime again. An attempt that ended within `LAUNCH_FAIL_SEC`
-without driving a route is handed back without using an attempt, at most
-`JOB_MAX_LAUNCH_FAILURES` times.
+without a route record, or in which the agent failed before it drove any route, is handed back
+without using an attempt, at most `JOB_MAX_LAUNCH_FAILURES` times.
+
+*Since 2026-12-24* the second case counts however long the attempt took: a file of twenty routes loads
+twenty worlds before it has failed on every one. TCP, NEAT and LAV load their network in the first tick, so
+on a broken GPU their routes are recorded as `Agent crashed`; a crash in the first second of driving is
+taken for a failure to start as well. A job also remembers on which GPUs it did not start (`launch_failed_on`
+in the queue), and is left to other nodes, or to other GPUs of the node, while any of them is at work.
+In simulated campaigns with one broken node of two, that node used up the starts of up to two healthy
+jobs at the end of the queue; with this rule all healthy jobs completed. An evaluator that dies or hangs
+after its last route no longer spoils complete results: they decide.
 
 **Server after a simulator failure.** The check before each job only asks whether the server's
 port accepts a connection. A server that hangs without exiting can pass it, and each following job
@@ -1485,11 +1720,67 @@ and the worker replaces the server with `ensure --force` before the next job. `r
 the stall watchdog use the same flag, which was previously dropped whenever the port still
 answered. This case was found by reading the code; it has not been observed in the run logs.
 
+**Server after a killed evaluation (2026-12-24).** A server whose evaluation reached `JOB_TIMEOUT_SEC`
+is kept for the next job (see the failure chain above). Its world is in synchronous mode and waits for a
+tick that no longer comes. If a traffic manager then runs while the next world is loaded, which is what
+the evaluator does, CARLA 0.9.10.1 takes up about 0.5 GB more every second. This was found with the real
+server, without graphics, on a machine with 16 GB: the server was killed for lack of memory, and the next
+job lost an attempt although nothing was wrong with it. Neither the traffic manager alone nor the loading
+alone has this effect. The evaluator now switches the world it finds back to asynchronous mode before it
+starts the traffic manager. Memory then stays at 1.5 GB, and positions, speeds and controls of the next
+drive equal those on a fresh server. The run logs were not searched for this case.
+
+**Server that ends during a drive (2026-12-24).** The evaluator does not notice it. It waits for an answer
+until its client timeout of 600 s is over, and the GPU idles as long. The scheduler now looks at the server's
+port every 10 s. When it was closed three times in a row, the evaluation is ended, the failure is a
+`simulator` one (exit status 69), and the server is replaced. With the real server, killed in mid-drive, the
+next job started 29 s later.
+
+**Checks that made the server crash (2026-12-24).** The check of the port opened a connection and closed it at
+once. Of 3,229 such connections to CARLA 0.9.10.1 (without graphics), 4 made the server crash with
+`Exception thrown: close: Bad file descriptor` and signal 11; of 4,321 that were closed after 0.05 s, none
+did. The pipeline made one of them for each job and two for each start of a server. At this rate, a sweep
+like that of July (2,835 jobs, 2,363 server starts) would lose about ten servers in this way. The pipeline
+now reads the list of listening ports from the kernel instead. In `logs/carla_*.log`, that line tells these
+crashes from the segfaults under *Cluster reliability*.
+
+**Missing maps (2026-12-24).** CARLA's official image has only Town01 to Town05. For any other town
+`load_world` raises `RuntimeError: map not found` at once, the server lives on, and the route was recorded as
+`Simulation crashed`. Such a job was tried three times, each time on a new server. It now fails once, with
+the kind `map` (exit status 78). The route's record is unchanged, so the result tools still count it
+as a failure of the infrastructure.
+
+**A town without its roads (2026-12-24).** A CARLA map file only names the meshes of its town, which lie in
+folders of their own (`Content/Carla/Static`), and `load_world` loads a town whose meshes are missing without
+an error. That is the state of Town07 if only the `Maps` folder of CARLA's additional maps is laid over the
+official image, as the pipeline does with `carla_maps/`. The car then falls below the road network, and the
+route's score is 0. In a campaign with the real CARLA and a Town03 without its meshes, the car was 11.9 m below
+the road one second after its start. The evaluator now compares the car's height with that of the nearest lane
+at that moment and ends the job with the kind `map` if they are more than 2 m apart. In Towns 01 to 05 the
+difference is at most 0.25 m, at every place where a route of the sweep starts. How to install the additional
+towns completely: [`README.md`](README.md#additional-towns).
+
+**A town that crashes the simulator (2026-12-26).** The same incomplete installation can also end the server while
+it loads the town. With the real CARLA, Town03 did so without the mesh of one kind of traffic light
+(`Static/TrafficLight/Streetlights_01/AmericanLightsTCross`), with signal 11; with that mesh it loaded, although
+the other 88 packages that only this town uses were missing. The client reports `failed to connect to newly
+created map` when its timeout is over. The scheduler ends such an evaluation after about 30 s, as described under
+*Server that ends during a drive*, and the job is tried again like after any crash. If the server ended during the
+first route, the worker log now adds that the town's files may be incomplete. A check of the files before the start
+was tried and dropped: even the complete towns name 17 to 39 files each that the official image does not have.
+
+**Full dataset disk at the end of a route (2026-12-24).** An error while the results or the last sensor data
+were written ended the evaluator as if the simulator had crashed (exit status 255). The server was replaced,
+and a job whose results were lost counted as `no_result` and was driven up to three times. The evaluator now
+ends with status 74, the job is recorded as `storage`, and the server stays.
+
 **Stall watchdog.** It tracked progress per job directory: new data meant a file count above the
 highest count seen for that directory. A retry reuses the directory and starts it empty. When the
 same GPU ran the job again without the watchdog seeing the GPU idle in between, the retry's count
 stayed below the previous attempt's, and the retry was killed as stalled once `WATCHDOG_STALL` had
-passed without it catching up. The watchdog now resets when the attempt id changes.
+passed without it catching up. The watchdog now resets when the attempt id changes. Progress is a change
+in the number of the job's files, those waiting on the node included, or a new note of the agent about a
+failed write (2026-12-24), so that a drive with nowhere to write its data is not taken for a stalled one.
 
 *Final campaign.* From 2026-07-15 to 2026-11-22 every route of a job numbered its shards from 0 (§6),
 so only a route longer than all earlier ones of its job added files, and the watchdog killed jobs that
@@ -1507,9 +1798,12 @@ in the six towns that loaded were recorded (6.3%).
 
 Crashed servers do not explain these ends. By the evaluator's code, a server that dies or hangs during
 a drive ends the evaluator with a `RuntimeError` within the 600 s client timeout, before the watchdog
-acts. The sweep's logs hold 528 of them, and 525 belong to the Town06/Town10 crash records. The
-segfaults of this run fit server start-up (*Cluster reliability* above): after 526 of 2,308 failed jobs
-the next job started after about 40 s instead of 18 s, as it would after a second launch.
+acts. The sweep's logs hold 528 of them, and 525 belong to the Town06/Town10 crash records: each is the first
+route of its file, for every agent and weather. There the server very probably crashed while it loaded the town
+(*A town that crashes the simulator* above). After 526 of 2,308 failed jobs the next job started after about 40 s
+instead of 18 s, as it does in July's code when the server is gone: the scheduler finds its port closed, waits
+20 s and asks for a new server. *(Corrected on 2026-12-26. This passage took the 525 records for missing maps,
+after which the server would have lived on, and the 40 s for a second launch.)*
 
 The accounts of these failures in §8 and in `METRICS_REFRESH_RESULTS_2026-07-21.md` (server segfaults,
 job timeout) were written before this was known. On L40S the watchdog restarted TCP once and NEAT
@@ -1522,10 +1816,76 @@ one broken worker took a job every few seconds and marked the queue failed while
 were still on their first jobs. When no worker is left on any node of an allocation and jobs are
 pending, the coordinator ends the run instead of idling to the time limit.
 
+*Since 2026-12-24* a worker whose GPU has had no CARLA server for `PARK_GIVE_UP_SEC` (2,700 s; 0 = never)
+counts as gone until a server starts. Without this, an allocation on which no server could start, for
+example because of a broken image, idled to its limit, since a parked GPU is tried again without end. A node
+whose coordinator ends with an error, and a queue file that stays unreadable, do not keep the others waiting
+either. The same time limits a run in which nothing moves although workers are left: no job has started or
+ended, and none within its own time limit is running. An evaluator in uninterruptible sleep, for example,
+cannot be ended; it keeps the lock of its job, and every worker passes that job over. The coordinator adds up
+the time between its looks at the queue, and none of these steps counts for more than a quarter of the limit:
+otherwise a node that had stood still for an hour, with its file system, would end a healthy run on waking up.
+
+A server that dies between the check of the worker and the start of the evaluation costs no attempt of the
+job. When that happens each time, the worker pauses as described above; before, it took the next job every
+few seconds without end. After the last pause it does not stop, since no job has failed: it goes on with one
+try every `PARK_RETRY_SEC`, like the worker of a parked GPU. The coordinator does not count on that GPU any
+more until a job has driven on it (`parked/<node>_gpu<N>.dying`).
+
+The time without a server is counted up to the last try, and not up to the present: after a standstill of the
+node, a GPU that has been parked for a few minutes would otherwise be given up just before its next try.
+
+**Servers of other campaigns (2026-12-24).** Every server and every evaluation carries the state directory of
+its campaign in its environment (`HPC_CARLA_CAMPAIGN`). A campaign neither uses nor ends a server of another
+one, nor a program that it did not start, not even on a port where an earlier run of it had a server; the GPU
+is then parked, and the message asks for another `BASE_RPC_PORT`. The stall watchdog ends the evaluation of
+the job that it watches, found by the directory it writes to, and leaves the server to the worker. Before, two
+campaigns on one node with the default ports drove in the same simulations, and the watchdog killed whatever
+had its port.
+
+**Agent that cannot drive (2026-12-23).** The rule above let one broken agent end a run. Its jobs fail
+within seconds and do not count towards its coverage quota, so its next job always came first and
+every worker met its limit. In a simulation with the scheduler's own code (five agents, one that
+cannot be set up, eight workers), all workers had stopped after 83 of its jobs, with 13 other jobs
+completed and 2,822 pending. An agent that could not drive its last job now waits `AGENT_REST_SEC`
+while other agents have jobs.
+
+**Evaluation that outlives its worker (2026-12-23).** `stop` leaves running evaluations of a local run
+to finish. A new run used to start its jobs on the same servers at once, because the servers' ports
+answered, and two evaluators then loaded maps into one simulation and ticked it. The scheduler now
+takes no job for a GPU while an evaluator uses its port, ends that evaluator at the `JOB_TIMEOUT_SEC`
+it was started with (its own worker is gone), and settles its job before it starts the next. The
+worker leaves a restart request for that GPU until the evaluation has ended.
+
 **Storage failures.** An I/O error while writing sensor data no longer propagates out of the
 agent's `run_step` (where the leaderboard recorded it as `Agent crashed`). The agent counts it,
 keeps driving and writes `storage_errors.json` next to the data; the scheduler records the job as
 failed with `failure_kind` `storage` and does not retry it.
+
+*Shards (2026-12-23).* A shard that cannot be written is not such an error yet, because the next one
+takes its frames along. On a disk that stayed full, though, the dataset directory gained no file,
+the watchdog killed the drive after `WATCHDOG_STALL`, and nothing recorded the reason: the job was
+driven three times and ended as `killed` or `no_result`. After two failed shards in a row the stager
+now writes the error into its `.unpublished` marker, which the scheduler reads when the evaluator
+was killed, and the watchdog counts the frames waiting on the node as progress. These frames take up
+node-local memory (`/dev/shm`) until the route ends.
+
+*Full disks (2026-12-24).* `cv2.imwrite` and `numpy.save` can leave a file cut short by a full disk without
+an error, so the agent now writes the encoded frame itself, notices, and removes what the disk had taken of it.
+The other sensors of that tick are still saved. A stage that has run full is
+emptied by the next shard; before, no job on that node got as far as writing one. With a full log disk,
+`print()` raised in the evaluator, and the leaderboard recorded every route as a crash of the agent
+(`leaderboard/utils/log_stream.py` now drops what cannot be logged).
+
+*Frames kept on a node.* The marker `.unpublished` lies in the stage while a shard is being written and stays
+if that fails. A stage with the marker is not deleted when the evaluator has ended, but renamed to
+`<name>.recovery-<id>` under `HPC_CARLA_STAGE_ROOT`, and the worker log names it; since 2026-12-24 this
+includes the last shard of a route, whose frames used to stay behind as `final-*` without a message when the
+evaluator was killed in it. Whenever a route starts or a shard fails, the oldest kept stages are deleted
+until the rest leave as much room free as they take up. A stage without new files for a day belongs to a job
+that was cut off, and is treated the same way. The root can be a directory with other contents, such as `/tmp`:
+only a directory that belongs to the user and holds the file `.stage`, which every new stage gets, or
+`.unpublished` is ever deleted.
 
 **Agent memory.** The route indexer keeps every route's configuration for the whole route file,
 and each configuration kept its route's agent, so the models of all finished routes stayed
@@ -1578,9 +1938,14 @@ Recorded continuously into `collection_state/metrics/`:
 |--------|----------|-----------|
 | Job start/end events | `metrics/events.jsonl` | Per job |
 | CARLA server startup time | `metrics/servers/<node>/carla_pool.jsonl` | Per server start |
-| GPU utilisation | `metrics/node/<node>/gpu.jsonl` | Periodic |
-| System utilisation | `metrics/node/<node>/system.jsonl` | Periodic |
+| GPU utilisation | `metrics/node/<node>/gpu.<SLURM job>.jsonl` | Periodic (`METRICS_INTERVAL`, 2 s) |
+| System utilisation | `metrics/node/<node>/system.<SLURM job>.jsonl` | Periodic |
 | Node hardware config | `metrics/node/<node>/static.json` | Once |
+
+A GPU or system file that reaches `METRICS_ROTATE_MB` (default 100; 0 = never) is moved aside and compressed
+(`gpu.<SLURM job>.part0001.jsonl.gz`), because a node with eight GPUs writes some 0.2 GB a day.
+`export_metrics.py`, `tools/paper_artifacts.py`, `tools/plot_gpu_util.py` and
+`tools/downsample_gpu_metrics.py` read the parts together with the current file.
 
 ### Persistence savings
 
@@ -1613,8 +1978,19 @@ conflate:
 ```bash
 python3 genfig.py --state-root collection_state \
                   --dataset-root dataset \
+                  --scores paper_artifacts/per_route_results.csv \
                   --outdir paper_figures
 ```
+
+`--scores` takes the harvest (§6). A second call draws only what is missing; `--force` draws everything
+again. A figure without data is not drawn: the log names what is missing, and the exit status is 1.
+
+The images in `paper_figures/` were drawn on 2025-10-24, from an earlier campaign. Until 2026-12-24 the script
+looked for fields and folders that the scheduler and the agent do not write, so Fig. 6 showed one job of an
+hour for any number of GPUs, and Fig. 9 and the 3-D map were empty. Those three images have been removed.
+Fig. 7 (`fig07_persistence_savings.png`) assumes one minute for every server start. The script now
+takes the starts and their durations from `metrics/servers/`. The figures cannot be drawn again from this
+repository: that takes the campaign's `collection_state/` and `dataset/`.
 
 ---
 
@@ -1635,6 +2011,8 @@ n = 1,648 it washes out (pooled Spearman ≈ 0). The earlier encouraging correla
 InterFuser −0.642, TCP −0.311) were small-sample artifacts — at scale InterFuser collapses to
 noise and **TCP's sign flips positive** (its cautious control times out in dense grid towns the
 geometry proxy scores "easy"). Difficulty is **agent-relative**, not a scene property. (§7)
+**Corrected on 2026-12-24: TCP's positive sign can be chance, and that of all agents together on the full
+sweep came from Town07 (note in §7). What stands is that the score does not predict performance.**
 
 **F3 — Two of the scalar's three inputs are structurally degenerate for the routes collected.** The
 `_short`/`_tiny` route files — the entire current sweep — store only endpoints; the driven path is
@@ -1648,7 +2026,10 @@ the identifiable axis is **illumination — "dark = hard"**. A cross-validated h
 old scalar at AUC ≈ 0.53 and a parsimonious **illumination + geometry** model at ≈ 0.62 — near the
 **~0.65 ceiling** a sister AV-scene-scoring project found robust even to reasoning foundation
 models (Nvidia Cosmos Reason). Extra weather axes add nothing. This is an **independent
-second-domain replication** of that ceiling. (§7)
+second-domain replication** of that ceiling. (§7) **Withdrawn as far as illumination is concerned
+(2026-12-23): the fit had no constant term; see the note in §7. What does help to predict failures on the full
+sweep is what lies on the route, its junctions and scenario sites (2026-12-24, B3 and B4 of
+[`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md)).**
 
 **F5 — Map urban-density is a dominant, previously-missed factor, and it can be computed
 map-agnostically.** Fail rates split hard by town (Town02 dense grid 72–100% vs Town05 open
@@ -1660,9 +2041,9 @@ matching observed difficulty. (§7)
 
 **F6 — Per-agent nuance matters for the paper's framing.** Difficulty (illumination) predicts
 failure for the condition-dependent agents (InterFuser / NEAT / Roach, near the ceiling) but not
-CILRS (fails near-uniformly — a genuine weak baseline, audited clean in §5.4) or TCP (anti-correlated
-via the timeout mechanism). A per-agent multi-axis model, not one global scalar, is the correct
-object.
+CILRS (fails near-uniformly; weak baseline, audited with one open question, §5.4) or TCP
+(anti-correlated via the timeout mechanism). A per-agent multi-axis model, not one global scalar, is
+the correct object. **Withdrawn as far as illumination is concerned (2026-12-23), see the note in §7.**
 
 **F7 — Persistent servers + resilience are what make the throughput real.** One persistent CARLA per
 GPU eliminated ~83% of per-job boots as measured (24 boots served 135 executed jobs; up to 98.6%
@@ -1673,15 +2054,14 @@ which no user-space fix reaches. (§9)
 
 **Caveat / open thread.** The camera-only vs LiDAR illumination contrast that motivated the
 multi-axis approach cannot be closed from the collected data alone, because the only LiDAR-primary
-agent (LAV) is exactly the one A100 cannot serve (§5.2, §9). Real per-*route* map density needs the
-sim to interpolate the path (blocked on the login node); the offline endpoint approximation is too
-coarse. (§7)
+agent (LAV) is exactly the one A100 cannot serve (§5.2, §9). *(Real per-route map density no longer needs
+the simulator: `tools/route_map_density.py` computes it from the road networks, §7.)*
 
 ---
 
 ## Appendix A — Weather Presets
 
-Order matches `_WEATHER_IDS` in `consolidated_agent.py` (0-indexed).
+Order matches `_WEATHER_IDS` in `leaderboard/leaderboard/utils/route_parser.py` (0-indexed).
 
 | Index | Name | Category | Difficulty Score |
 |-------|------|----------|-----------------|
@@ -1740,16 +2120,17 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `ExtractCameraRGB` | Extraction | sensor_id, out_key, bgr_to_rgb |
 | `ExtractSpeed` | Extraction | sensor_id, out_key |
 | `ExtractGNSS` | Extraction | sensor_id, out_key, take |
-| `ExtractCompass` | Extraction | sensor_id, out_key |
+| `ExtractCompass` | Extraction | sensor_id, out_key, nan_as_zero |
 | `ExtractLidarXYZ` | Extraction | sensor_id, out_key, flip_y, **num_cols** |
 | `RoutePlannerNextCommand` | Routing | gps_key, out_pos/wp/cmd_key, min/max_distance |
-| `TargetPointFromNextWaypoint` | Routing | pos_key, compass_key, wp_key, out_key |
-| `ImageHWCToTorchCHW` | Image | in_key, resize_wh, center_crop, mean, std |
+| `TargetPointFromNextWaypoint` | Routing | pos_key, compass_key, next_waypoint_key, out_key, nan_as_zero |
+| `ImageHWCToTorchCHW` | Image | in_key, resize_wh, resample, center_crop, mean, std |
 | `HorizontalCameraConcat` | Image | in_keys, out_key |
 | `MultiCameraToTorchBatch` | Image | in_keys, out_key, divide_by_255 |
 | `LidarHistogramFromXYZ` | LiDAR/IF | lidar_xyz_key, compass_key, pos_key, crop, reuse_every_n |
 | `LidarVehicleBodyFilter` | LiDAR/LAV | lidar_key, out_key, min/max_x/y/z |
 | `EKFEgoLocalizer` | LiDAR/LAV | gps_key, compass_key, speed_key, lf, lr, freq |
+| `LidarWithPreviousTick` | LiDAR/LAV | lidar_key, out_key |
 | `PointPaintingModule` | LiDAR/LAV | lidar_key, seg_key, cam_yaws, lidar_xyz, cam_xyz |
 | `TemporalLidarAccumulator` | LiDAR/LAV | lidar_key, pos_key, compass_key, num_frame_stack, gap |
 | `BEVHeatmapNMS` | Detection | heatmaps/sizemaps/orimaps_key, kernel_size, min_score, ego_pixel_x/y |
@@ -1760,10 +2141,11 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `BlendControls` | Control | a_key, b_key, out_key, alpha |
 | `TCPStateAssemble` | TCP | speed_key, target_point_key, cmd_key, out_key |
 | `TCPModelRunner` | TCP | checkpoint_path, img_key, state_key, target_point_key |
-| `TCPBetaControl` | TCP | pred_key, brake_speed, brake_ratio |
+| `TCPBetaControl` | TCP | pred_key, out_key |
 | `TCPPIDControl` | TCP | pred_key, speed_key, target_point_key, aim_dist, angle_thresh |
 | `TurningStatusDetector` | TCP | last_control_key, window, threshold, count_thresh |
 | `TCPBlendControl` | TCP | ctrl_key, traj_key, status_key, out_key |
+| `LAVRoutePlanner` | LAV | gps_key, out_pos/wp/cmd_key |
 | `LAVRGBSegmentationRunner` | LAV | checkpoint_path, in_key, seg_channels |
 | `LAVBrakePredictionRunner` | LAV | checkpoint_path, wide_key, tel_key, crop_tel_bottom |
 | `LAVLiDARModelRunner` | LAV | checkpoint_path, lidar_key, num_input (=16), num_features |
@@ -1775,8 +2157,9 @@ Quick-reference table of all pipeline stage classes in `pipeline_modules.py`.
 | `InterfuserControllerModule` | InterFuser | speed/waypoints/junction/traffic_light/stop_sign_key, detect_threshold |
 | `NumpyToTorch` | Utility | in_key, out_key, device, dtype, add_batch_dim |
 | `TorchModelRunner` | Utility | model spec, checkpoint_path, inputs dict, output_key |
-| `WarmupAndFrameSkip` | Utility | warmup_steps, every_n |
-| `CommandOneHotFromNextCommand` | Glue | cmd_key, num_cmds, one_based |
+| `WarmupAndFrameSkip` | Scheduling | warmup_steps, every_n |
+| `HoldControl` | Scheduling | every_n, warmup_steps |
+| `CommandOneHotFromNextCommand` | Glue | cmd_key, num_cmds, one_based, negative_to |
 | `NormalizeScalar` | Glue | in_key, out_key, denom |
 | `AssembleVector` | Glue | keys, out_key |
 | `SetValue` | Glue | key, value |

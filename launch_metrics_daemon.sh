@@ -25,8 +25,8 @@ fi
 
 echo "[metrics] starting on node ${NODE}; state=${STATE_DIR}"
 # Prefer python3 from host; fall back to env
+# (the daemon reads METRICS_INTERVAL itself)
 nohup python3 "${PROJECT_ROOT}/metrics_daemon.py" \
-  --state-dir "${STATE_DIR}" --interval "${METRICS_INTERVAL:-2}" \
-  --job-id "${SLURM_JOB_ID:-}" \
+  --state-dir "${STATE_DIR}" --job-id "${SLURM_JOB_ID:-}" \
   >/dev/null 2>&1 &
 echo $! > "$PID_FILE"

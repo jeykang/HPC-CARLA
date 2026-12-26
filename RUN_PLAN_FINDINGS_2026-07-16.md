@@ -42,6 +42,11 @@ GL instability is host-intrinsic and recoverable, the WekaFS fence is the fatal-
   the old scalar difficulty (~0) and needs the interpolated path — impossible from the 2-waypoint
   endpoints alone.
 
+> **Confirmed on the full sweep (2026-12-24)** for every agent, among the routes of the same town and beyond the
+> length of the route (ρ = −0.47 for all, p = 0.001). The rate `junctions_per_km` has the opposite sign, and
+> curvature shows no effect: B4 of
+> [`METRICS_REFRESH_RESULTS_2026-07-21.md`](METRICS_REFRESH_RESULTS_2026-07-21.md).
+
 **Paper destination:** strengthens Fig. 3 and the noisy-OR inputs; **deletes** the §8 limitation
 "per-route map density needs the sim / endpoint approximation too coarse." (PAPER_REFERENCE §7.)
 

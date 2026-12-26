@@ -7,18 +7,20 @@
 # Generic modules (reusable with other models):
 #   ExtractCameraRGB, ExtractSpeed, ExtractGNSS, ExtractCompass, ExtractLidarXYZ,
 #   LidarVehicleBodyFilter, HorizontalCameraConcat, MultiCameraToTorchBatch,
-#   EKFEgoLocalizer, RoutePlannerNextCommand, TargetPointFromNextWaypoint,
+#   EKFEgoLocalizer, TargetPointFromNextWaypoint, LidarWithPreviousTick,
 #   TemporalLidarAccumulator, PointPaintingModule, BEVHeatmapNMS,
-#   WaypointTrackingPID, EmergencyBrakeOverride
+#   WarmupAndFrameSkip, WaypointTrackingPID, EmergencyBrakeOverride
 #
 # LAV-specific wrappers (see CAVEAT notes in pipeline_modules.py):
+#   LAVRoutePlanner          — LAV's own Waypointer (command) and RoutePlanner (target)
 #   LAVRGBSegmentationRunner — ERFNet seg, channels [4,6,7,10]
-#   LAVBrakePredictionRunner — dual-stream ResNet18 + cross-attention
+#   LAVBrakePredictionRunner — ResNet18 + attention on two views
 #   LAVLiDARModelRunner      — PointPillarNet + CNN detection heads
 #   LAVUniPlannerRunner      — GRU-based command-conditioned trajectory planner
 #   LAVCollisionCheck        — plan_collide() logic against forecast trajectories
 #
-# To revert to legacy mode, delete the `pipeline:` block and restore:
+# To revert to legacy mode, delete the `sensors:` and `pipeline:` blocks (the original class
+# brings its own sensors) and restore:
 #   agent_config:
 #     agent_file:  /workspace/leaderboard/team_code/lav/lav_agent.py
 #     agent_class: LAVAgent
@@ -151,11 +153,14 @@ pipeline:
       out_key: gps_raw
       take: 2
 
+  # Without a compass (NaN) the original's EKF goes on with 0, but its route target is
+  # NaN, its plan as well, and it lets the car roll for that tick.
   - module: team_code.pipeline_modules
     class: ExtractCompass
     args:
       sensor_id: IMU
       out_key: compass
+      nan_as_zero: false
 
   - module: team_code.pipeline_modules
     class: ExtractLidarXYZ
@@ -166,9 +171,8 @@ pipeline:
       num_cols: 4    # keep xyzI; intensity is needed by LAVPointPainter → stacker → PointPillarNet
 
   # ── EKF localization ───────────────────────────────────────────────────────
-  # Outputs ekf_pos (x, y) and ekf_compass from the previous-step EKF update,
-  # then updates the EKF with current speed/steer/GPS for the NEXT frame.
-  # Reads previous control's steer for the bicycle-model prediction step.
+  # Outputs ekf_pos (x, y) and ekf_compass as they were after the previous tick's
+  # update, which needs the steering of that tick and is made up for here.
 
   - module: team_code.pipeline_modules
     class: EKFEgoLocalizer
@@ -187,19 +191,37 @@ pipeline:
       max_steer_angle: 70.0
       freq: 20.0
 
-  # ── Route planning ─────────────────────────────────────────────────────────
+  # ── Second half turn ───────────────────────────────────────────────────────
+  # One tick holds half a turn of the LiDAR. The original adds the half of the
+  # tick before, and filters and paints both with the current images.
 
   - module: team_code.pipeline_modules
-    class: RoutePlannerNextCommand
+    class: LidarWithPreviousTick
+    args:
+      lidar_key: lidar_raw
+      out_key: lidar_two_ticks
+
+  # ── First tick ─────────────────────────────────────────────────────────────
+  # The original returns a zero control on its first tick. By then it has set the
+  # EKF to the GPS position and kept the LiDAR points; its planners, networks and
+  # controllers start on the second tick.
+
+  - module: team_code.pipeline_modules
+    class: WarmupAndFrameSkip
+    args:
+      warmup_steps: 1
+
+  # ── Route planning ─────────────────────────────────────────────────────────
+  # The RoutePlannerNextCommand of the other agents does not fit LAV: it ends a
+  # turn's command before the turn begins.
+
+  - module: team_code.pipeline_modules
+    class: LAVRoutePlanner
     args:
       gps_key: gps_raw
       out_pos_key: pos
       out_wp_key: next_waypoint
       out_cmd_key: next_command
-      zero_based: true
-      min_distance: 4.0
-      max_distance: 50.0
-      gps_in_degrees: true
 
   - module: team_code.pipeline_modules
     class: TargetPointFromNextWaypoint
@@ -208,6 +230,7 @@ pipeline:
       compass_key: compass
       next_waypoint_key: next_waypoint
       out_key: target_point
+      nan_as_zero: false
 
   # ── LiDAR preprocessing ────────────────────────────────────────────────────
   # Remove points inside the ego-vehicle body (sensor self-reflections).
@@ -215,7 +238,7 @@ pipeline:
   - module: team_code.pipeline_modules
     class: LidarVehicleBodyFilter
     args:
-      lidar_key: lidar_raw
+      lidar_key: lidar_two_ticks
       out_key: lidar_filtered
       min_x: -2.4
       max_x: 0.0
@@ -261,8 +284,7 @@ pipeline:
       fov: 64.0
 
   # ── Temporal LiDAR accumulation ────────────────────────────────────────────
-  # Maintains a rolling FIFO, concatenates current + previous frame for density
-  # (concat_with_prev), samples every gap=5 frames, applies ego-motion
+  # Maintains a rolling FIFO, samples every gap=5 frames, applies ego-motion
   # compensation using EKF poses, and appends one-hot time-encoding channels.
 
   - module: team_code.pipeline_modules
@@ -274,7 +296,6 @@ pipeline:
       out_key: lidar_stacked
       num_frame_stack: 2
       gap: 5
-      concat_with_prev: true
 
   # ── LiDAR model + BEV detection ───────────────────────────────────────────
   # CAVEAT: LAVLiDARModelRunner is LAV-specific (PointPillarNet + CNN heads).
@@ -316,7 +337,7 @@ pipeline:
 
   # ── RGB brake prediction ───────────────────────────────────────────────────
   # Concatenate wide cameras horizontally for the brake model's first input.
-  # CAVEAT: LAVBrakePredictionRunner is LAV-specific (dual ResNet18 + attention).
+  # CAVEAT: LAVBrakePredictionRunner is LAV-specific (ResNet18 + attention).
 
   - module: team_code.pipeline_modules
     class: HorizontalCameraConcat
@@ -336,7 +357,6 @@ pipeline:
 
   # ── Motion planning ────────────────────────────────────────────────────────
   # CAVEAT: LAVUniPlannerRunner is LAV-specific (GRU-based multi-command planner).
-  # target_point is negated inside the runner to match LAV's nxps convention.
 
   - module: team_code.pipeline_modules
     class: LAVUniPlannerRunner

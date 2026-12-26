@@ -1,14 +1,30 @@
 #!/usr/bin/env bash
+# Stand-in for SLURM's squeue: lists the jobs of slurm-shim/sbatch that still run, and with
+# --all the finished ones as well. Of squeue's options it knows -h and -j.
 STATE="$HOME/.slurm-shim/state/jobs"
-printf "%-10s %-24s %-8s %-s\n" "JOBID" "NAME" "STATE" "PIDS"
+header=1 all=0 wanted=""
+while (( $# )); do
+  case "$1" in
+    -h|--noheader) header=0 ;;
+    -a|--all) all=1 ;;
+    -j|--jobs) wanted=",$2,"; shift ;;
+    --jobs=*) wanted=",${1#*=}," ;;
+    -j*) wanted=",${1#-j}," ;;
+    -[uotpw]|--user|--format|--states|--partition|--nodelist) shift ;;
+  esac
+  shift
+done
+(( header )) && printf "%-10s %-24s %-9s %-s\n" "JOBID" "NAME" "STATE" "PIDS"
 for f in "$STATE"/*.json; do
   [[ -e "$f" ]] || continue
   id=$(jq -r .jobid "$f" 2>/dev/null)
-  name=$(jq -r .name "$f" 2>/dev/null)
-  pids=$(jq -r '.pids|join(",")' "$f" 2>/dev/null)
-  alive="COMPLETED"
-  for p in ${pids//,/ }; do
-    if kill -0 "$p" 2>/dev/null; then alive="RUNNING"; break; fi
-  done
-  printf "%-10s %-24s %-8s %-s\n" "$id" "$name" "$alive" "$pids"
+  [[ -z "$wanted" || "$wanted" == *",$id,"* ]] || continue
+  state="COMPLETED" pids=""
+  while read -r pid started; do
+    pids+="${pids:+,}$pid"
+    # The number may belong to another process by now.
+    [[ "$(awk '{sub(/.*\) /, ""); print $20}' "/proc/$pid/stat" 2>/dev/null)" == "$started" && -n "$started" ]] && state="RUNNING"
+  done < "${f%.json}.pids"
+  [[ "$state" == "RUNNING" ]] || (( all )) || continue
+  printf "%-10s %-24s %-9s %-s\n" "$id" "$(jq -r .name "$f" 2>/dev/null)" "$state" "$pids"
 done

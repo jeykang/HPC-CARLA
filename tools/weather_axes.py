@@ -12,13 +12,13 @@ the ordinal into axes is the prerequisite for a per-model sensitivity fit
 (see tools/sensitivity_matrix.py) and for illumination-stratified scheduling.
 
 Sources for the raw physical parameters:
-  * Presets 14-20 (the *Night* variants): exact constructor args vendored in
+  * Presets 14-20 (the *Night* variants): the constructor args in
     leaderboard/leaderboard/utils/route_parser.py, used when building the route config.
-  * Presets 0-13 (Noon/Sunset built-ins): CARLA 0.9.10 `carla.WeatherParameters`
-    documented presets. Absolute day magnitudes are approximate but the per-axis
-    *ordering* is exact; every axis is min-max normalised below, and the current
-    sample is night-only, so day precision is not load-bearing. Re-verify in the
-    container with:  python -c "import carla; print(carla.WeatherParameters.ClearNoon)"
+  * Presets 0-13 (Noon/Sunset built-ins): the `carla.WeatherParameters` constants of
+    CARLA 0.9.10.1, read from its Python module. Later versions have other values
+    (0.9.12: noon sun at 45 deg, fog by day). Until 2026-12-24 the cloudiness of presets
+    9, 11 and 13 was wrong here (80, 90 and 70).
+tests/audit/test_analysis.py compares the table with the module where that is installed.
 
 Pure stdlib; safe to import anywhere (no carla, numpy, or torch).
 """
@@ -34,14 +34,14 @@ WEATHER_RAW = {
     6:  ("MidRainyNoon",     80.0,  30.0,  50.0,  75.0,   0.0),
     7:  ("MidRainSunset",    80.0,  30.0,  50.0,  15.0,   0.0),
     8:  ("WetCloudyNoon",    80.0,   0.0,  50.0,  75.0,   0.0),
-    9:  ("WetCloudySunset",  80.0,   0.0,  50.0,  15.0,   0.0),
+    9:  ("WetCloudySunset",  90.0,   0.0,  50.0,  15.0,   0.0),
     10: ("HardRainNoon",     90.0,  60.0, 100.0,  75.0,   0.0),
-    11: ("HardRainSunset",   90.0,  60.0, 100.0,  15.0,   0.0),
+    11: ("HardRainSunset",   80.0,  60.0, 100.0,  15.0,   0.0),
     12: ("SoftRainNoon",     70.0,  15.0,  50.0,  75.0,   0.0),
-    13: ("SoftRainSunset",   70.0,  15.0,  50.0,  15.0,   0.0),
-    # Night variants — exact args from consolidated_agent.py:65-71
+    13: ("SoftRainSunset",   90.0,  15.0,  50.0,  15.0,   0.0),
+    # Night variants, as in route_parser.py:
     # WeatherParameters(cloudiness, precip, precip_deposits, wind, sun_azimuth,
-    #                   sun_altitude, fog_density, fog_distance, wetness, fog_falloff)
+    #                   sun_altitude, fog_density, fog_distance, fog_falloff, wetness)
     14: ("ClearNight",        5.0,   0.0,   0.0, -90.0,  60.0),
     15: ("CloudyNight",      60.0,   0.0,   0.0, -90.0,  60.0),
     16: ("WetNight",          5.0,   0.0,  50.0, -90.0,  60.0),

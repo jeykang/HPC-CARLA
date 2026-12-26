@@ -27,6 +27,12 @@ from leaderboard.envs.sensor_interface import SensorReceivedNoData
 from leaderboard.utils.result_writer import ResultOutputProvider
 
 
+class MapMissing(RuntimeError):
+    """
+    The CARLA server does not have the map of a route, or not all of it. No restart helps
+    """
+
+
 class ScenarioManager(object):
 
     """
@@ -44,6 +50,10 @@ class ScenarioManager(object):
     4. If needed, cleanup with manager.stop_scenario()
     """
 
+    # A car starts half a metre above the road and has landed a third of a second later. After
+    # GROUND_CHECK_SEC it must be at the height of the road network, give or take MAX_HEIGHT_GAP metres.
+    GROUND_CHECK_SEC = 1.0
+    MAX_HEIGHT_GAP = 2.0
 
     def __init__(self, timeout, debug_mode=False):
         """
@@ -58,6 +68,7 @@ class ScenarioManager(object):
         self._debug_mode = debug_mode
         self._agent = None
         self._running = False
+        self._ground_checked = False
         self._timestamp_last_run = 0.0
         self._timeout = float(timeout)
 
@@ -102,6 +113,7 @@ class ScenarioManager(object):
         """
 
         GameTime.restart()
+        self._ground_checked = False
         self._agent = AgentWrapper(agent)
         self.scenario_class = scenario
         self.scenario = scenario.scenario
@@ -147,6 +159,9 @@ class ScenarioManager(object):
             # Update game time and actor information
             GameTime.on_carla_tick(timestamp)
             CarlaDataProvider.on_carla_tick()
+            if not self._ground_checked and GameTime.get_time() >= self.GROUND_CHECK_SEC:
+                self._ground_checked = True
+                self._check_ground()
 
             try:
                 ego_action = self._agent()
@@ -179,6 +194,26 @@ class ScenarioManager(object):
 
         if self._running and self.get_running_status():
             CarlaDataProvider.get_world().tick(self._timeout)
+
+    def _check_ground(self):
+        """
+        End the evaluation if the car does not stand on the road network.
+
+        CARLA loads a town without a word when the meshes of its roads are missing: the file in the Maps
+        folder only names them, and they lie in Content/Carla/Static. The car then falls, or drives on
+        whatever lies below. OutsideRouteLanesTest measures in three dimensions, so metres below the road
+        a whole route counts as driven outside the lanes and scores 0.
+        """
+        car = CarlaDataProvider.get_location(self.ego_vehicles[0])
+        if car is None:
+            return
+        town = CarlaDataProvider.get_map()
+        gap = car.z - town.get_waypoint(car).transform.location.z
+        if abs(gap) > self.MAX_HEIGHT_GAP:
+            raise MapMissing(
+                "The CARLA server has the map {} without its roads: {} s after the start the car is {:.1f} m {} the "
+                "road network. The Static folder of the additional maps' package is missing in the simulator "
+                "(README, Additional towns)".format(town.name, self.GROUND_CHECK_SEC, abs(gap), "below" if gap < 0 else "above"))
 
     def get_running_status(self):
         """

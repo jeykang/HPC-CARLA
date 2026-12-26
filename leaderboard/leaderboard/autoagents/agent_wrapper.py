@@ -36,6 +36,16 @@ SENSORS_LIMITS = {
     'sensor.speedometer': 1
 }
 
+# What setup_sensors reads from a sensor's specification, by the start of its type
+REQUIRED_SETTINGS = {
+    'sensor.camera': ('x', 'y', 'z', 'roll', 'pitch', 'yaw', 'width', 'height', 'fov'),
+    'sensor.lidar': ('x', 'y', 'z', 'roll', 'pitch', 'yaw'),
+    'sensor.other.radar': ('x', 'y', 'z', 'roll', 'pitch', 'yaw', 'fov'),
+    'sensor.other.gnss': ('x', 'y', 'z'),
+    'sensor.other.imu': ('x', 'y', 'z', 'roll', 'pitch', 'yaw'),
+    'sensor.opendrive_map': ('reading_frequency',),
+}
+
 
 class AgentError(Exception):
     """
@@ -140,8 +150,6 @@ class AgentWrapper(object):
                     if not sensor_spec['type'].startswith('sensor.lidar.ray_cast_semantic'):
                         attributes.update(atmosphere_attenuation_rate=0.004, dropoff_general_rate=0.45,
                                           dropoff_intensity_limit=0.8, dropoff_zero_intensity=0.4)
-                    if 'sensor_tick' in sensor_spec:
-                        attributes['sensor_tick'] = sensor_spec['sensor_tick']
                     for name, default in attributes.items():
                         bp.set_attribute(name, str(sensor_spec.get(name, default)))
                     sensor_location = carla.Location(x=sensor_spec['x'], y=sensor_spec['y'],
@@ -229,6 +237,13 @@ class AgentWrapper(object):
             # Check the sensors validity
             if sensor['type'] not in AgentWrapper.allowed_sensors:
                 raise SensorConfigurationInvalid("Illegal sensor used. {} are not allowed!".format(sensor['type']))
+
+            # Check that the sensor can be built. Found out in setup_sensors, a missing
+            # setting would count as a failure of the simulator.
+            missing = [key for kind, keys in REQUIRED_SETTINGS.items() if sensor['type'].startswith(kind)
+                       for key in keys if key not in sensor]
+            if missing:
+                raise SensorConfigurationInvalid("Sensor [{}] has no {}".format(sensor_id, ', '.join(missing)))
 
             # Check the extrinsics of the sensor
             if 'x' in sensor and 'y' in sensor and 'z' in sensor:

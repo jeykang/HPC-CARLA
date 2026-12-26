@@ -3,22 +3,30 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 from urllib.request import urlopen
+import uuid
 import zipfile
 
 
-def install(source, destination):
+def install(source, destination, size=None):
+    """`size`: how many bytes it has, where the source says so in another place than its reply."""
     destination = Path(destination)
     destination.parent.mkdir(exist_ok=True, parents=True)
     if destination.is_file():
         return
-    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temp:
-        path = Path(temp.name)
+    # Not made by tempfile: only its owner can read such a file, also under its final name.
+    path = destination.with_name(".%s.%s" % (uuid.uuid4().hex, destination.name))
     try:
-        stream = open(source, "rb") if Path(source).is_file() else urlopen(source, timeout=120)
-        with stream, path.open("wb") as out:
+        if Path(source).is_file():
+            stream = open(source, "rb")
+        else:
+            stream = urlopen(source, timeout=120)
+            size = size or stream.headers.get("Content-Length")
+        with stream, path.open("xb") as out:
             shutil.copyfileobj(stream, out)
+        # A connection that breaks off looks like the end of the file here.
+        if size and path.stat().st_size != int(size):
+            raise ValueError(f"{destination.name}: received {path.stat().st_size} of {size} bytes")
         # Never install an HTML share page or Git LFS pointer as a model.
         with path.open("rb") as src:
             signature = src.read(2)

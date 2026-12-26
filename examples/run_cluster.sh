@@ -18,6 +18,13 @@
 set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"          # repo root
 
+# Inside an allocation (salloc, srun --pty) SLURM sets two of the names below to what that
+# allocation has. They would tie the new job to its nodes, which it still holds.
+if [ -n "${SLURM_JOB_ID:-}" ] && [ -n "${SLURM_NODELIST:-}${SLURM_GPUS_PER_NODE:-}" ]; then
+  echo "[note] inside SLURM job $SLURM_JOB_ID: its SLURM_NODELIST and SLURM_GPUS_PER_NODE are ignored; set them in $0" >&2
+  unset SLURM_NODELIST SLURM_GPUS_PER_NODE
+fi
+
 # ╔══════════════════ EDIT THIS BLOCK FOR YOUR CLUSTER ══════════════════╗
 CLUSTER_NAME="${CLUSTER_NAME:-l40s-example}"   # label for your results bundle, e.g. "l40s-siteX"
 SLURM_NODES="${SLURM_NODES:-1}"                # number of nodes to acquire
@@ -27,6 +34,8 @@ SLURM_PARTITION="${SLURM_PARTITION:-}"         # e.g. "gpu"  ("" = cluster defau
 SLURM_ACCOUNT="${SLURM_ACCOUNT:-}"             # e.g. "myproj" ("" = not required)
 SLURM_QOS="${SLURM_QOS:-}"                     # e.g. "normal" ("" = skip)
 SLURM_NODELIST="${SLURM_NODELIST:-}"           # pin nodes e.g. "gpu[01-02]" ("" = SLURM picks)
+SLURM_EXTRA=()                                 # any other sbatch options, e.g. (--constraint=l40s). For a SLURM
+                                               # that takes only --gres: ("--gres=gpu:$SLURM_GPUS_PER_NODE")
 CARLA_SIF="${CARLA_SIF:-$PWD/carla_official.sif}"  # path to the ~6 GB CARLA image
 JOB_TIMEOUT_SEC="${JOB_TIMEOUT_SEC:-3600}"     # per-job cap. NOTE: a route FILE is a SUITE of many
                                                # routes run in sequence (checkpointed per route); a
@@ -51,16 +60,33 @@ _slurm_args() {
   [ -n "$SLURM_ACCOUNT"   ] && a+=(--slurm-account   "$SLURM_ACCOUNT")
   [ -n "$SLURM_QOS"       ] && a+=(--slurm-qos       "$SLURM_QOS")
   [ -n "$SLURM_NODELIST"  ] && a+=(--slurm-nodelist  "$SLURM_NODELIST")
+  local option
+  for option in ${SLURM_EXTRA[@]+"${SLURM_EXTRA[@]}"}; do a+=("--slurm-extra=$option"); done
   printf '%s\n' "${a[@]}"
 }
 _routes() {   # emit the route-file basenames for ROUTES_KIND (empty => all)
+  local folder=leaderboard/data/training_routes          # the one that queues are built from
   case "$ROUTES_KIND" in
-    short_tiny) find leaderboard/data \( -name 'routes_*_short.xml' -o -name 'routes_*_tiny.xml' \) ;;
-    short)      find leaderboard/data -name 'routes_*_short.xml' ;;
-    tiny)       find leaderboard/data -name 'routes_*_tiny.xml' ;;
+    short_tiny) find $folder \( -name 'routes_*_short.xml' -o -name 'routes_*_tiny.xml' \) ;;
+    short)      find $folder -name 'routes_*_short.xml' ;;
+    tiny)       find $folder -name 'routes_*_tiny.xml' ;;
     all)        : ;;
     *) echo "unknown ROUTES_KIND=$ROUTES_KIND" >&2; exit 2 ;;
-  esac 2>/dev/null | sed 's#.*/##' | sort -u | tr '\n' ' '
+  esac | sed 's#.*/##' | sort -u | tr '\n' ' '
+}
+show() {      # show <title> <command...>: one part of `summary`; the others follow whatever becomes of it
+  echo "-- $1 --"; shift
+  "$@" || echo "   (no result: '$*' ended with status $?)"
+}
+save() {      # save <file> <command...>: one file of the export; says why when it cannot be made
+  local file="$OUT/$1"; shift
+  if ! "$@" > "$file.part" 2>&1; then
+    echo "  [FAILED] $*" >&2
+    tail -n 5 "$file.part" | sed 's/^/      /' >&2
+    rm -f "$file.part"
+    return 1
+  fi
+  mv "$file.part" "$file"
 }
 
 case "${1:-help}" in
@@ -71,7 +97,7 @@ case "${1:-help}" in
       if command -v "$executable" >/dev/null; then echo "  [ok] $executable"
       else echo "  [MISSING] $executable"; missing=1; fi
     done
-    if [ -f "$CARLA_SIF" ]; then echo "  [ok] CARLA image: $CARLA_SIF"
+    if [ -e "$CARLA_SIF" ]; then echo "  [ok] CARLA image: $CARLA_SIF"
     else echo "  [MISSING] CARLA image at $CARLA_SIF"; missing=1; fi
     echo "  -- agent weights (fetched from public sources if absent) --"
     check_weights() {
@@ -122,6 +148,9 @@ PYWEIGHTS
   run)
     mapfile -t SA < <(_slurm_args)
     R="$(_routes)"
+    if [ "$ROUTES_KIND" != all ] && [ -z "$R" ]; then     # without --routes every route file would be queued
+      echo "no route files of kind '$ROUTES_KIND' in leaderboard/data/training_routes" >&2; exit 2
+    fi
     echo "== RUN on '$CLUSTER_NAME': agents=[${AGENTS[*]}] routes=$ROUTES_KIND nodes=$SLURM_NODES gpus/node=$SLURM_GPUS_PER_NODE =="
     # shellcheck disable=SC2086
     python3 continuous_cli.py start --slurm --reset \
@@ -145,25 +174,24 @@ PYWEIGHTS
 
   summary)
     echo "== '$CLUSTER_NAME' comparison metrics =="
-    python3 continuous_cli.py summary 2>/dev/null || true
-    echo "-- per-ROUTE evals harvested (the real metric: routes done, incl. from crashed/timed-out files) --"
-    python3 tools/harvest_results.py 2>/dev/null || echo "   (tools/harvest_results.py not present)"
-    echo "-- per-agent score & pass-rate --";      python3 tools/verification_report.py 2>/dev/null || true
-    echo "-- outcome taxonomy (agent-result vs infra) --"; python3 tools/classify_outcomes.py 2>/dev/null || true
-    echo "-- sim-vs-realtime speed --";             python3 tools/parse_sim_ratio.py "${LOG_DIR:-logs}/worker_*.log" 2>/dev/null || true
-    echo "-- difficulty vs performance --";         python3 tools/difficulty_validation.py 2>/dev/null || echo "   (tools/difficulty_validation.py not present)"
+    show "queue" python3 continuous_cli.py summary
+    show "per-ROUTE evals harvested (the real metric: routes done, incl. from crashed/timed-out files)" \
+         python3 tools/harvest_results.py
+    show "per-agent score & pass-rate"                python3 tools/verification_report.py
+    show "outcome taxonomy (agent-result vs infra)"   python3 tools/classify_outcomes.py
+    show "sim-vs-realtime speed"                      python3 tools/parse_sim_ratio.py "${LOG_DIR:-logs}/worker_*.log"
+    show "difficulty vs performance"                  python3 tools/difficulty_validation.py
     ;;
 
   export)
     OUT="results/${CLUSTER_NAME}"; mkdir -p "$OUT"
     echo "== exporting labeled bundle to $OUT/ =="
-    python3 continuous_cli.py export --output "$OUT/collection_results.json"
-    # per-ROUTE harvest is the primary comparison artifact (-> $OUT/per_route_results.csv)
-    python3 tools/harvest_results.py --out-dir "$OUT" > "$OUT/harvest_summary.txt" 2>&1
-    python3 tools/verification_report.py   > "$OUT/verification_report.txt"   2>&1
-    python3 tools/classify_outcomes.py     > "$OUT/outcomes.txt"              2>&1
-    python3 tools/parse_sim_ratio.py "${LOG_DIR:-logs}/worker_*.log"       > "$OUT/sim_ratio.txt"             2>&1
-    python3 tools/difficulty_validation.py --no-write --per-route "$OUT/per_route_results.csv" > "$OUT/difficulty_validation.md" 2>&1
+    # per-ROUTE harvest is the primary comparison artifact (-> $OUT/per_route_results.csv). A campaign
+    # without results ends here, and the bundle of an earlier one stays as it is. Otherwise that one's
+    # files go, so that none is taken for this campaign's if a step below fails.
+    save harvest_summary.txt       python3 tools/harvest_results.py --out-dir "$OUT"
+    for file in cluster_meta.txt collection_results.json verification_report.txt outcomes.txt sim_ratio.txt \
+                difficulty_validation.md; do rm -f "$OUT/$file"; done
     # hardware/run metadata for the comparison
     { echo "cluster_name: $CLUSTER_NAME"
       echo "nodes: $SLURM_NODES   gpus_per_node: $SLURM_GPUS_PER_NODE"
@@ -171,6 +199,12 @@ PYWEIGHTS
       echo "routes_kind: $ROUTES_KIND   job_timeout_sec: $JOB_TIMEOUT_SEC"
       echo "gpu_model:"; command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | sort -u | sed 's/^/  /' || echo "  (nvidia-smi unavailable on login node — fill in your GPU model)"
     } > "$OUT/cluster_meta.txt"
+    python3 continuous_cli.py export --output "$OUT/collection_results.json"
+    save verification_report.txt   python3 tools/verification_report.py
+    save outcomes.txt              python3 tools/classify_outcomes.py
+    save sim_ratio.txt             python3 tools/parse_sim_ratio.py "${LOG_DIR:-logs}/worker_*.log" \
+      || echo "  (the bundle goes without the simulation speed: that needs the worker logs)" >&2
+    save difficulty_validation.md  python3 tools/difficulty_validation.py --no-write --per-route "$OUT/per_route_results.csv"
     echo "bundle ready: $OUT/  (share this directory for A100-vs-$CLUSTER_NAME comparison)"
     ;;
 

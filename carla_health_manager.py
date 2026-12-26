@@ -9,7 +9,7 @@ Reads:
   - Healthbeats:   $STATE_DIR/health/*.json (writer: manage_continuous.py)
   - Metrics cache: $STATE_DIR/metrics/node/<NODE>/last/gpu<id>.json (writer: metrics_daemon.py)
 """
-import os, sys, time, json, argparse, subprocess
+import os, re, sys, time, json, argparse, subprocess
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -39,19 +39,26 @@ def _get_current_job_id() -> str:
 
 def _get_nodes_from_job(job_id: str):
     if not job_id: return []
+    def scontrol(*args):
+        return subprocess.check_output(['scontrol', 'show', *args], text=True, stderr=subprocess.DEVNULL)
     try:
-        out = subprocess.check_output(
-            ['bash','-lc',
-             f"scontrol show hostnames $(scontrol show job {job_id} | "
-             "awk -F= '/NodeList/ {print $2}' | tr -d '\n' )"],
-            text=True, stderr=subprocess.DEVNULL
-        )
-        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+        # ReqNodeList= and ExcNodeList= are what was asked for, not where the job runs.
+        nodes = re.search(r'(?m)^\s*NodeList=(\S+)', scontrol('job', job_id))
+        if nodes is None or nodes.group(1) == '(null)':
+            return []
+        return scontrol('hostnames', nodes.group(1)).split()
     except Exception:
         return []
 
+# Workers pause this long at most before they write another heartbeat, if the heartbeat
+# does not say how long (`quiet_sec`; see persistent_carla_worker.sh).
+_QUIET_SEC = {'degraded': 900, 'parked': 300}
+# On top of that: a parked GPU first tries to start CARLA, up to four times 120 s.
+_QUIET_MARGIN_SEC = 600
+
 def _scan_beats(stale_after=30):
     beats = []
+    running = _index_running_jobs()
     HEALTH_DIR.mkdir(parents=True, exist_ok=True)
     for p in sorted(HEALTH_DIR.glob('*.json')):
         d = _read_json(p)
@@ -65,10 +72,16 @@ def _scan_beats(stale_after=30):
         hb = d.get('last_heartbeat') or d.get('timestamp')
         d['age_sec'] = _age_sec(hb) if hb else float('inf')
         status = (d.get('status') or 'unknown').lower()
-        # 'degraded' (worker pausing after repeated fast failures) and 'failed'
-        # (worker stopped) are written once and then not refreshed; keep them
-        # visible instead of letting them age into 'stale'.
-        if d['age_sec'] > stale_after and status not in ('down','stale','busy','degraded','failed'):
+        # Some are written once and then not refreshed. 'failed' (worker stopped) is
+        # its last word. 'busy' holds while the queue has the job as running. A worker
+        # that pauses ('degraded' after repeated fast failures, 'parked' without a
+        # CARLA server) is silent for the length of the pause; after that it is gone.
+        limit = stale_after
+        if status in _QUIET_SEC:
+            limit = max(limit, (d.get('quiet_sec') or _QUIET_SEC[status]) + _QUIET_MARGIN_SEC)
+        elif status == 'busy' and (d.get('node') or '', d.get('gpu_id')) in running:
+            limit = float('inf')
+        if d['age_sec'] > limit and status not in ('down','stale','failed'):
             d['status'] = 'stale'
         beats.append(d)
     return beats
@@ -174,7 +187,7 @@ def _print_table(beats, nodes_hint=None):
         if st == 'busy': busy += 1
         elif st == 'idle': idle += 1
         elif st == 'stale': stale += 1
-        elif st in ('degraded', 'failed'): troubled += 1
+        elif st in ('degraded', 'failed', 'parked'): troubled += 1
 
         jobs = jobs_map.get((node, int(gpu))) if str(gpu).isdigit() else None
         if jobs is None:
@@ -193,7 +206,7 @@ def _print_table(beats, nodes_hint=None):
     for n in sorted(nodes_hint - seen_nodes):
         print(f"{n:<22} {'—':>3}  {'unknown':<8} {'—':>5}  {'—':>6}  {'—':>5}  {'—':>5}   {'—':>5} {'—':>6} {'—':>5} {'—':>5}  (no heartbeat)")
     print("-"*138)
-    trouble = f" degraded/failed={troubled}" if troubled else ""
+    trouble = f" degraded/failed/parked={troubled}" if troubled else ""
     print(f"Summary: busy={busy} idle={idle} stale={stale}{trouble} total={len(beats)}")
     print("="*138)
 

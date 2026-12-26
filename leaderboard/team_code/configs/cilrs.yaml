@@ -74,18 +74,6 @@ sensors:
 
 pipeline:
 
-  # ── Warmup ─────────────────────────────────────────────────────────────────
-  # Reference returns zero control while step < seq_len (cilrs_agent.py:155-175).
-  # With seq_len=1 that is exactly step 0; the warmup frame is never used for a
-  # later inference (seq_len=1 buffer is fully replaced next tick), so skipping
-  # all processing at step 0 is behaviourally identical.
-
-  - module: team_code.pipeline_modules
-    class: WarmupAndFrameSkip
-    args:
-      warmup_steps: 1
-      warmup_control: {steer: 0.0, throttle: 0.0, brake: 0.0}
-
   # ── Sensor extraction ──────────────────────────────────────────────────────
 
   - module: team_code.pipeline_modules
@@ -123,6 +111,18 @@ pipeline:
       min_distance: 4.0
       max_distance: 50.0
       gps_in_degrees: true
+
+  # ── Warmup ─────────────────────────────────────────────────────────────────
+  # Reference returns zero control while step < seq_len (cilrs_agent.py:155-175).
+  # With seq_len=1 that is exactly step 0. Its route planner has run by then. The
+  # warmup frame is never used for a later inference (the seq_len=1 buffer is
+  # fully replaced next tick), so the rest can be skipped.
+
+  - module: team_code.pipeline_modules
+    class: WarmupAndFrameSkip
+    args:
+      warmup_steps: 1
+      warmup_control: {steer: 0.0, throttle: 0.0, brake: 0.0}
 
   # ── Image transform ────────────────────────────────────────────────────────
   # scale_and_crop_image(scale=1, crop=256) equivalent: centre-crop 256, CHW,

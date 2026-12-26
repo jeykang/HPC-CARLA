@@ -15,9 +15,10 @@ Usage:
 Reports per-file and overall n / mean / median / p10 / p90 / min / max.
 Compare the OVERALL mean between two runs to get the co-location speedup.
 """
-import sys
-import re
 import glob
+import os
+import re
+import sys
 
 # Label, then (across the box-drawing separator) the first float.
 RATIO_RE = re.compile(r'Ratio \((?:System Time / Game Time|Game Time / System Time)\).*?([0-9]+\.[0-9]+)')
@@ -26,17 +27,11 @@ ANSI_RE = re.compile(r'\x1b\[[0-9;]*[mGKH]')
 
 def parse(path):
     vals = []
-    try:
-        with open(path, errors='ignore') as f:
-            for line in f:
-                m = RATIO_RE.search(ANSI_RE.sub('', line))
-                if m:
-                    try:
-                        vals.append(float(m.group(1)))
-                    except ValueError:
-                        pass
-    except (FileNotFoundError, IsADirectoryError):
-        pass
+    with open(path, errors='ignore') as f:
+        for line in f:
+            m = RATIO_RE.search(ANSI_RE.sub('', line))
+            if m:
+                vals.append(float(m.group(1)))
     return vals
 
 
@@ -58,12 +53,15 @@ def fmt(s):
 
 
 def main(argv):
-    files = []
-    for a in argv:
-        files.extend(sorted(glob.glob(a)) or [a])
-    if not files:
+    if not argv:
         print(__doc__)
         return 1
+    files = []
+    for a in argv:
+        found = [f for f in sorted(glob.glob(a)) if os.path.isfile(f)]
+        if not found:
+            print(f"No log file: {a}", file=sys.stderr)
+        files.extend(found)
     allv = []
     for f in files:
         v = parse(f)

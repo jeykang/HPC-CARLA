@@ -11,18 +11,18 @@ cluster never inflates or deflates an agent's score.
 Outputs report/verification_<ts>.{md,csv,json} (and prints the Markdown).
 
 Usage:
-  python3 tools/verification_report.py [--dataset DIR] [--outdir report] [--ts TAG]
+  python3 tools/verification_report.py [--dataset DIR] [--state-root DIR] [--outdir report] [--ts TAG]
 """
 import argparse
 import csv
 import json
 import os
-import re
 import sys
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import classify_outcomes as co  # noqa: E402
+from given_paths import state_root  # noqa: E402
 
 ROUTE_TYPES = ("tiny", "short", "long", "smoke")
 
@@ -52,20 +52,19 @@ def _weather_bucket(weather):
         return "?"
 
 
-def collect_rows(dataset_root, all_campaigns=False):
+def collect_rows(dataset_root, all_campaigns=False, state_dir=None):
     """One row per run dir: dims + classified outcomes + valid-route scores.
 
-    Only the current campaign's directories unless all_campaigns is set (see
-    classify_outcomes.discover_run_dirs)."""
+    Only the directories of one campaign, the current one unless `state_dir`
+    names another, or of all with all_campaigns (see classify_outcomes.discover_runs)."""
     rows = []
-    for run_dir in co.discover_run_dirs(dataset_root, all_campaigns=all_campaigns):
+    for run_dir, info in co.classified_runs(dataset_root, all_campaigns, state_dir):
         agent, town, weather, rtype, stem = _dims_from_path(run_dir, dataset_root)
-        info = co.classify_run_dir(run_dir)
         rows.append({
             "agent": agent, "town": town, "weather": weather,
             "weather_bucket": _weather_bucket(weather),
             "route_type": rtype, "route_stem": stem,
-            "outcomes": info["outcomes"], "scores": info["scores"],
+            "outcomes": info["outcomes"], "scores": info["scores"], "speeds": info["speeds"],
         })
     return rows
 
@@ -182,13 +181,15 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default=os.environ.get("DATASET_DIR", "dataset"))
+    ap.add_argument("--state-root", type=state_root,
+                    help="directory of the campaign's job_queue.json (default: $STATE_DIR or ./collection_state)")
     ap.add_argument("--outdir", default="report")
     ap.add_argument("--ts", default=None, help="timestamp tag for filenames")
     ap.add_argument("--all-campaigns", action="store_true",
                     help="include run directories that the current campaign did not write")
     args = ap.parse_args(argv)
 
-    rows = collect_rows(args.dataset, all_campaigns=args.all_campaigns)
+    rows = collect_rows(args.dataset, args.all_campaigns, args.state_root)
     if co.campaign_note():
         print(co.campaign_note(), file=sys.stderr)
     if not rows:

@@ -6,6 +6,7 @@ Runs one persistent CARLA server per GPU and a worker per GPU draining a shared
 job queue; generates and submits the SLURM job for it.
 """
 
+import fcntl
 import os
 import sys
 import json
@@ -16,10 +17,61 @@ import shutil
 import time
 import argparse
 import re
-import tempfile
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
+
+# Settings that the scripts on the compute nodes read as numbers. Bash takes one that
+# is not a number for a syntax error or for 0, in the middle of the run and on every
+# node, so `start` refuses it. Those in the first group must be whole.
+WHOLE_SETTINGS = (
+    'JOB_TIMEOUT_SEC', 'JOB_MAX_ATTEMPTS', 'JOB_MAX_LAUNCH_FAILURES', 'AGENT_GPU_PIN', 'AGENT_GPU_OFFSET',
+    'RUN_SEED', 'COVERAGE_QUOTA', 'CARLA_BOOT_ATTEMPTS', 'CARLA_BOOT_TIMEOUT_SEC',
+    'CARLA_HOME_CHECK_TIMEOUT_SEC', 'SERVER_STAGGER_SEC', 'HPC_CARLA_SHARD_SIZE', 'FAST_FAIL_LIMIT',
+    'FAST_FAIL_SEC', 'FAST_FAIL_BACKOFF_SEC', 'FAST_FAIL_BACKOFF_MAX_SEC', 'FAST_FAIL_MAX_BACKOFFS',
+    'WATCHDOG_STALL', 'GPUS_PER_NODE', 'BASE_RPC_PORT', 'PORT_SPACING', 'TM_OFFSET',
+)
+DECIMAL_SETTINGS = (
+    'LAUNCH_FAIL_SEC', 'AGENT_REST_SEC', 'DEAD_SERVER_BACKOFF_SEC', 'PARK_RETRY_SEC', 'PARK_GIVE_UP_SEC',
+    'COORDINATOR_POLL_SEC', 'STATE_FS_SETTLE_SEC', 'WATCHDOG_INTERVAL', 'WATCHDOG_COOLDOWN', 'METRICS_INTERVAL',
+    'METRICS_ROTATE_MB',
+)
+
+
+def malformed_settings(env=os.environ) -> List[str]:
+    """What is wrong with the numbers among the settings. Empty counts as not set."""
+    wrong = []
+    for names, pattern, kind in ((WHOLE_SETTINGS, r'-?(0|[1-9]\d*)', 'a whole number'),
+                                 (DECIMAL_SETTINGS, r'\d+(\.\d*)?|\.\d+', 'a number of seconds')):
+        for name in names:
+            value = env.get(name)
+            if value and not re.fullmatch(pattern, value):
+                wrong.append(f"{name}={value} is not {kind}")
+            elif value and value.startswith('-') and name != 'AGENT_GPU_OFFSET':
+                wrong.append(f"{name}={value} is negative")
+    return wrong
+
+
+def submission_environment(env=os.environ):
+    """What `sbatch` may hand on to the job that it submits.
+
+    It hands on every SLURM_* variable, whatever its --export says. Inside a job they describe
+    that one. SLURM replaces the ones that it sets for the new job, and `srun` takes the others
+    for its options there: with the SLURM_NTASKS=1 of an interactive job it starts one
+    coordinator for all nodes, and SLURM_MEM_PER_CPU contradicts --mem.
+    """
+    def of_another_job(name):
+        if 'SLURM_JOB_ID' in env and (name.startswith('SLURM_') or name == 'CUDA_VISIBLE_DEVICES'):
+            return name not in ('SLURM_CONF', 'SLURM_CLUSTERS', 'SLURM_JWT')       # how to reach SLURM
+        return name in ('SLURM_GPUS_PER_NODE', 'SLURM_GPUS_ON_NODE', 'SLURM_RESTART_COUNT')
+
+    return {name: value for name, value in env.items() if not of_another_job(name)}
+
+
+def _gpus_asked_for(value):
+    """GPUs in "8", "gpu:8", "a100:4" or "gpu:3090:4". Without a number at the end SLURM gives one."""
+    return sum(int(item.split(':')[-1]) if item.split(':')[-1].isdigit() else 1 for item in value.split(','))
+
 
 class SLURMConfig:
     """SLURM job configuration"""
@@ -29,6 +81,7 @@ class SLURMConfig:
         self.nodelist = None
         self.exclude = None
         self.gpus_per_node = None
+        self.typed_gpus = None      # the value of a --gpus-per-node given as an extra option ("a100:4")
         self.gres = None
         self.time = None
         self.partition = None
@@ -57,10 +110,10 @@ class SLURMConfig:
             directives.append(f"#SBATCH --nodelist={self.nodelist}")
         if self.exclude:
             directives.append(f"#SBATCH --exclude={self.exclude}")
-        if self.gpus_per_node:
-            directives.append(f"#SBATCH --gpus-per-node={self.gpus_per_node}")
-        elif self.gres:
+        if self.gres:
             directives.append(f"#SBATCH --gres={self.gres}")
+        if self.typed_gpus or (self.gpus_per_node and not self.gpus_in_gres()):
+            directives.append(f"#SBATCH --gpus-per-node={self.typed_gpus or self.gpus_per_node}")
         if self.time:
             directives.append(f"#SBATCH --time={self.time}")
         if self.partition:
@@ -95,6 +148,19 @@ class SLURMConfig:
             directives.append(directive)
         
         return directives
+
+    def gpus_in_gres(self):
+        """The part of --gres that asks for GPUs; it can ask for other things too ("nvme:1,gpu:8")."""
+        return ','.join(item for item in (self.gres or '').split(',') if item.split(':')[0] == 'gpu')
+
+    def gpu_count(self):
+        """GPUs per node, or None if no option asks for any. Refuses options that contradict each other."""
+        asked = {"--slurm-gpus": str(self.gpus_per_node or ''), f"--gres={self.gres}": self.gpus_in_gres(),
+                 f"--gpus-per-node={self.typed_gpus}": self.typed_gpus}
+        counts = {option: _gpus_asked_for(value) for option, value in asked.items() if value}
+        if len(set(counts.values())) > 1 or 0 in counts.values():
+            raise ValueError("; ".join(f"{option} asks for {n} GPU(s) per node" for option, n in counts.items()))
+        return next(iter(counts.values()), None)
     
     @classmethod
     def from_args(cls, args):
@@ -128,14 +194,22 @@ class SLURMConfig:
             config.mail_type = args.slurm_mail_type
         if hasattr(args, 'slurm_mail_user') and args.slurm_mail_user:
             config.mail_user = args.slurm_mail_user
-        if hasattr(args, 'slurm_extra') and args.slurm_extra:
-            config.extra_directives = args.slurm_extra
+        for option in getattr(args, 'slurm_extra', None) or ():
+            # A request for GPUs, for a certain type or for a SLURM that takes only --gres, goes in
+            # place of our own, not beside it. Of two --gres lines SLURM would use only the last.
+            given = re.fullmatch(r'(?:#SBATCH\s+)?--(gres|gpus-per-node)(?:=|\s+)(\S+)', option.strip())
+            if not given:
+                config.extra_directives.append(option)
+            elif given.group(1) == 'gres':
+                config.gres = ','.join(filter(None, (config.gres, given.group(2))))
+            else:
+                config.typed_gpus = given.group(2)
         
         return config
 
 
 class ContinuousCLI:
-    def __init__(self, project_root: str = None):
+    def __init__(self, project_root: str = None, create_dirs: bool = True):
         self.project_root = Path(project_root or os.environ.get('PROJECT_ROOT', os.getcwd())).resolve()
         # An explicit root selects its own campaign. Otherwise honor the same
         # environment paths as the workers, harvester and reporting commands.
@@ -159,16 +233,14 @@ class ContinuousCLI:
         self.worker_script = self.project_root / 'persistent_carla_worker.sh'
         self.manager_script = self.project_root / 'manage_continuous.py'
         
-        # Create state directories
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.log_dir.mkdir(parents=True, exist_ok=True)
-        
-        (self.state_dir / 'health').mkdir(parents=True, exist_ok=True)
+        if create_dirs:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            (self.state_dir / 'health').mkdir(parents=True, exist_ok=True)
     
     def check_prerequisites(self) -> bool:
         """Check if the required files exist"""
+        image = Path(os.environ.get('CARLA_SIF') or self.project_root / 'carla_official.sif').expanduser().resolve()
         required_files = [
-            Path(os.environ.get('CARLA_SIF') or self.project_root / 'carla_official.sif').expanduser().resolve(),
             'leaderboard/team_code/consolidated_agent.py',
             self.manager_script,
             'continuous_collection_persistent.sh',
@@ -177,7 +249,7 @@ class ContinuousCLI:
             'carla_health_manager.py',
         ]
         
-        missing = []
+        missing = [] if image.exists() else [image]       # an unpacked image (sandbox) is a directory
         for file in required_files:
             if not (self.project_root / file).is_file():
                 missing.append(file)
@@ -212,20 +284,11 @@ class ContinuousCLI:
         if not slurm_config.time:
             slurm_config.time = "72:00:00"
         
-        # Default GPUs if not specified
-        if not slurm_config.gpus_per_node and not slurm_config.gres:
-            slurm_config.gres = "gpu:8"
-        
-        # Calculate GPU counts for environment setup
-        if slurm_config.gpus_per_node:
-            gpus_per_node = slurm_config.gpus_per_node
-        elif slurm_config.gres:
-            # Extract number from gres (e.g., "gpu:8" -> 8)
-            import re
-            match = re.search(r'gpu:(\d+)', slurm_config.gres)
-            gpus_per_node = int(match.group(1)) if match else 8
-        else:
+        # GPUs per node, 8 if not specified
+        gpus_per_node = slurm_config.gpu_count()
+        if gpus_per_node is None:
             gpus_per_node = 8
+            slurm_config.gres = ','.join(filter(None, (slurm_config.gres, "gpu:8")))
         
         # Calculate number of nodes and total GPUs
         num_nodes = 1
@@ -239,7 +302,6 @@ class ContinuousCLI:
                 num_nodes = int(nodes_str)
         elif slurm_config.nodelist:
             # Count nodes in nodelist
-            import re
             # Parse nodelist like "node[01-04]" or "node01,node02"
             if ',' in slurm_config.nodelist:
                 num_nodes = len(slurm_config.nodelist.split(','))
@@ -260,6 +322,14 @@ class ContinuousCLI:
         total_gpus = gpus_per_node * num_nodes
         
         print(f"Configuring for {num_nodes} nodes with {gpus_per_node} GPUs per node = {total_gpus} total GPUs")
+
+        # First RPC port of the first node. Each further node starts 1000 higher.
+        first_port = int(os.environ.get('BASE_RPC_PORT') or 2000)
+        highest = (first_port + 1000 * (num_nodes - 1) + (gpus_per_node - 1) * int(os.environ.get('PORT_SPACING') or 100)
+                   + int(os.environ.get('TM_OFFSET') or 5000))
+        if highest > 65535:
+            raise ValueError(f"with BASE_RPC_PORT={first_port}, {num_nodes} nodes and {gpus_per_node} GPUs per node "
+                             f"the ports go up to {highest}, and 65535 is the highest there is")
         
         # Read the base coordinator script
         with open(self.coordinator_script, 'r') as f:
@@ -308,17 +378,18 @@ class ContinuousCLI:
             '    if [ -n "$SLURM_NNODES" ]; then',
             '        export NUM_NODES=$SLURM_NNODES',
             '    fi',
-            '    if [ -n "$SLURM_GPUS_PER_NODE" ]; then',
-            '        # Parse SLURM GPU string (e.g., "gpu:8" or just "8")',
-            '        export GPUS_PER_NODE=$(echo $SLURM_GPUS_PER_NODE | grep -oE "[0-9]+$")',
+            '    # Fewer GPUs than asked for above, if the script was submitted again with other options.',
+            '    # (More are not ours to use: an exclusive node can come with all of its GPUs. And',
+            '    # SLURM_GPUS_PER_NODE can be that of the job from inside which this one was submitted.)',
+            '    if [[ "$SLURM_GPUS_ON_NODE" =~ ^[1-9][0-9]*$ ]] && (( SLURM_GPUS_ON_NODE < GPUS_PER_NODE )); then',
+            '        export GPUS_PER_NODE=$SLURM_GPUS_ON_NODE',
             '    fi',
             '    # Recalculate total GPUs based on actual SLURM allocation',
             '    export NUM_GPUS=$((GPUS_PER_NODE * NUM_NODES))',
             '    echo "SLURM allocated: $NUM_NODES nodes × $GPUS_PER_NODE GPUs/node = $NUM_GPUS total GPUs"',
             'fi',
             "",
-            "export BASE_RPC_PORT=${BASE_RPC_PORT:-2000}",
-            "export BASE_TM_PORT=${BASE_TM_PORT:-8000}",
+            f"export CAMPAIGN_RPC_PORT={first_port}",
             ""
         ])
 
@@ -329,19 +400,25 @@ class ContinuousCLI:
         # per-node below, so they are intentionally not forwarded here.)
         _passthrough = [
             'JOB_TIMEOUT_SEC', 'JOB_MAX_ATTEMPTS', 'AGENT_GPU_PIN', 'AGENT_GPU_OFFSET',
-            'DEAD_SERVER_BACKOFF_SEC', 'CARLA_SIF', 'RUN_SEED',
+            'DEAD_SERVER_BACKOFF_SEC', 'CARLA_SIF', 'RUN_SEED', 'COVERAGE_QUOTA',
             # CARLA server render/quality/logging knobs (segfault debugging).
             'CARLA_RENDER_FLAG', 'CARLA_QUALITY', 'CARLA_UE4_STDOUT',
             # Server boot-hardening: retry/park + parked-worker backoff + stagger.
-            'CARLA_BOOT_ATTEMPTS', 'CARLA_BOOT_TIMEOUT_SEC', 'PARK_RETRY_SEC',
+            'CARLA_BOOT_ATTEMPTS', 'CARLA_BOOT_TIMEOUT_SEC', 'PARK_RETRY_SEC', 'PARK_GIVE_UP_SEC',
             'SERVER_STAGGER_SEC',
+            # Ports of one node (the base itself is computed below).
+            'PORT_SPACING', 'TM_OFFSET', 'CARLA_ADOPT_SERVERS',
             # WekaFS-friendly sensor sharding (node-local staging + tar shards).
             'HPC_CARLA_SHARD_SENSORS', 'HPC_CARLA_SHARD_SIZE', 'HPC_CARLA_STAGE_ROOT',
+            # Whether agents save sensor data, what the run is called, its samplers.
+            'HPC_CARLA_COLLECT_DATA', 'COLLECT_DATA', 'DISABLE_DATA_COLLECTION',
+            'HPC_CARLA_RUN_ID', 'HPC_CARLA_RUN_TAG', 'METRICS_INTERVAL', 'METRICS_ROTATE_MB',
+            'WATCHDOG_ENABLED', 'WATCHDOG_INTERVAL', 'WATCHDOG_STALL', 'WATCHDOG_COOLDOWN',
             # Failure handling: launch-failure budget, fast-failure back-off,
             # server restart after a simulator failure, per-GPU HOME mode.
             'JOB_MAX_LAUNCH_FAILURES', 'LAUNCH_FAIL_SEC', 'RESTART_SERVER_ON_SIM_FAILURE',
             'FAST_FAIL_LIMIT', 'FAST_FAIL_SEC', 'FAST_FAIL_BACKOFF_SEC', 'FAST_FAIL_BACKOFF_MAX_SEC',
-            'FAST_FAIL_MAX_BACKOFFS', 'CARLA_HOME_MODE', 'CARLA_HOME_CHECK_TIMEOUT_SEC',
+            'FAST_FAIL_MAX_BACKOFFS', 'AGENT_REST_SEC', 'CARLA_HOME_MODE', 'CARLA_HOME_CHECK_TIMEOUT_SEC',
             'COORDINATOR_POLL_SEC', 'KEEP_CARLA_SERVERS',
             # Pause after taking the scheduler lock, for filesystems whose
             # clients see a replaced file late (see tools/fs_lock_selftest.py),
@@ -386,7 +463,7 @@ class ContinuousCLI:
             "",
             '# Adjust port ranges per node to avoid conflicts',
             '# Each node gets a different port range',
-            'export BASE_RPC_PORT=$((2000 + NODE_ID * 1000))',
+            'export BASE_RPC_PORT=$((CAMPAIGN_RPC_PORT + NODE_ID * 1000))',
             'export BASE_TM_PORT=$((8000 + NODE_ID * 1000))',
             'echo "This node will use RPC ports ${BASE_RPC_PORT}-$((BASE_RPC_PORT + (GPUS_PER_NODE - 1) * ${PORT_SPACING:-100}))"',
             "",
@@ -431,7 +508,9 @@ class ContinuousCLI:
                 '',
                 f"export COORDINATOR_SCRIPT={shlex.quote(str(self.coordinator_script))}",
                 'echo "Launching per-node coordinators with srun..."',
-                'srun --nodes=$NUM_NODES --ntasks-per-node=1 bash -c \'',
+                '# (The number of tasks is said as well: srun would take it from SLURM_NTASKS, which can be',
+                '# that of the job from inside which this one was submitted.)',
+                'srun --nodes=$NUM_NODES --ntasks=$NUM_NODES --ntasks-per-node=1 bash -c \'',
                 '  set -e',
                 '  export NODE_ID=${SLURM_NODEID:-0}',
                 '  export NODE_NAME=${SLURMD_NODENAME:-$(hostname)}',
@@ -439,7 +518,7 @@ class ContinuousCLI:
                 '  export TOTAL_GPUS=${NUM_GPUS}',               # keep global for scheduler files                
                 '  export NUM_GPUS=${GPUS_PER_NODE}',
                 '  export LOCAL_GPUS=${GPUS_PER_NODE}',        # local count on this node
-                '  export BASE_RPC_PORT=$((2000 + ${SLURM_NODEID:-0} * 1000))',
+                '  export BASE_RPC_PORT=$((CAMPAIGN_RPC_PORT + ${SLURM_NODEID:-0} * 1000))',
                 '  export BASE_TM_PORT=$((8000 + ${SLURM_NODEID:-0} * 1000))',
                 '  bash "$COORDINATOR_SCRIPT"',
                 '\'',
@@ -476,7 +555,7 @@ class ContinuousCLI:
         """
         sif = str(Path(os.environ.get('CARLA_SIF') or self.project_root / 'carla_official.sif').expanduser().resolve())
         os.environ['CARLA_SIF'] = sif
-        if not Path(sif).is_file():
+        if not Path(sif).exists():
             print(f"[start][WARN] CARLA image not found: {sif}")
 
         # Purge stale Python bytecode so the container recompiles agent code from
@@ -545,6 +624,12 @@ class ContinuousCLI:
         if not self.check_prerequisites():
             print("\nPlease ensure all required files are in place.")
             return False
+        wrong = malformed_settings()
+        if wrong:
+            print("Cannot start: the environment holds settings that cannot be used:", file=sys.stderr)
+            for line in wrong:
+                print(f"    {line}", file=sys.stderr)
+            return False
         
         sbatch = shutil.which('sbatch')
         if use_slurm and not sbatch:
@@ -566,22 +651,30 @@ class ContinuousCLI:
             return False
         self._setup_eval_env()
 
-        # Initialize queue if needed
-        if reset_queue or smoke or limit is not None or not (self.state_dir / 'job_queue.json').exists():
-            print("Initializing job queue...")
-            if not self.reset(agents, weather, routes, smoke=smoke, limit=limit):
-                return False
-        elif not self._filters_match_queue(agents, weather, routes):
-            return False
-        
         if use_slurm:
-            print("Starting collection with SLURM...")
-            
             # Always submit a generated script. The coordinator carries no #SBATCH
             # header of its own, so submitting it raw would request no GPUs; the
             # generator applies every --slurm-* option on top of its defaults.
             slurm_config = slurm_config or SLURMConfig()
-            script_to_submit = self.generate_slurm_script(slurm_config, agents, weather, routes)
+            try:
+                script_to_submit = self.generate_slurm_script(slurm_config, agents, weather, routes)
+            except ValueError as exc:       # before a --reset replaces the queue
+                print(f"Cannot start: {exc}", file=sys.stderr)
+                return False
+
+        # Initialize queue if needed
+        if reset_queue or smoke or limit is not None or not (self.state_dir / 'job_queue.json').exists():
+            print("Initializing job queue...")
+            ready = self.reset(agents, weather, routes, smoke=smoke, limit=limit)
+        else:
+            ready = self._records_are_readable() and self._filters_match_queue(agents, weather, routes)
+        if not ready:
+            if use_slurm:
+                script_to_submit.unlink()       # it would run on whatever queue there is
+            return False
+
+        if use_slurm:
+            print("Starting collection with SLURM...")
             print(f"Generated script: {script_to_submit}")
             
             # Show configuration
@@ -592,7 +685,7 @@ class ContinuousCLI:
             
             # Submit the job
             result = subprocess.run(['sbatch', str(script_to_submit)], 
-                                  capture_output=True, text=True)
+                                  capture_output=True, text=True, env=submission_environment())
             if result.returncode == 0:
                 job_id = result.stdout.strip().split()[-1]
                 print(f"✓ Job submitted: {job_id}")
@@ -615,6 +708,8 @@ class ContinuousCLI:
                 print(f"✗ Failed to submit job: {result.stderr}")
                 return False
         else:
+            from hpc_metrics import local_gpus
+
             print("Starting collection locally...")
             log_file = self.log_dir / f'continuous_{datetime.now():%Y%m%d_%H%M%S}.log'
             
@@ -622,31 +717,130 @@ class ContinuousCLI:
             # --slurm-gpus sets it for a local run too.
             if slurm_config and slurm_config.gpus_per_node:
                 os.environ['GPUS_PER_NODE'] = str(slurm_config.gpus_per_node)
+            gpus, source = local_gpus()
+            os.environ['GPUS_PER_NODE'] = str(gpus)
+            print(f"Using {gpus} GPU{'s' if gpus > 1 else ''} ({source}); `--slurm-gpus N` sets another number")
             
+            # A coordinator that was told to stop, or whose queue is done, keeps the
+            # node until it has shut its CARLA servers down, which can take half a
+            # minute. Wait for that, but not for one that goes on running.
+            try:
+                recorded = int((self.state_dir / 'coordinator.pid').read_text().split()[0])
+                verdict = 'gone' if self._coordinator_ending(recorded) else self._coordinator_check(recorded)[0]
+            except (OSError, ValueError, IndexError):
+                verdict = 'gone'
+            patience = 0 if verdict == 'ours' else 60
+            # COORDINATOR_ALONE: it is the only one also inside a job that has more nodes.
             with open(log_file, 'w') as log:
                 process = subprocess.Popen(['bash', str(self.coordinator_script)],
+                                         env=dict(os.environ, COORDINATOR_LOCK_WAIT_SEC=str(patience),
+                                                  COORDINATOR_ALONE='1'),
                                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-                print(f"✓ Started with PID: {process.pid}")
-                print(f"✓ Log file: {log_file}")
-                print("Monitor with: python continuous_cli.py monitor")
-                
-                # Save PID for later. The pid file stays a bare number (scripts
-                # read it); the side file records which process that number
-                # meant, so `stop` never signals an unrelated program that was
-                # later given the same PID, or a process on another host.
-                pid_file = self.state_dir / 'coordinator.pid'
-                pid_file.write_text(str(process.pid))
-                try:
-                    (self.state_dir / 'coordinator.meta.json').write_text(json.dumps({
-                        'pid': process.pid,
-                        'host': os.uname().nodename,
-                        'start_ticks': self._proc_start_ticks(process.pid),
-                        'script': str(self.coordinator_script),
-                        'started_at': datetime.now().isoformat(),
-                    }))
-                except OSError as e:
-                    print(f"[start][WARN] could not record coordinator details: {e}")
+            # On record while it waits, so that `stop` finds it even if this command
+            # is ended. The record of a coordinator that may be running stays until
+            # this one has taken over: `stop` needs it.
+            if verdict not in ('ours', 'elsewhere'):
+                self._record_coordinator(process.pid)
+            try:
+                gave_up = self._coordinator_gave_up(process, log_file, patience + 10)
+            except KeyboardInterrupt:
+                os.killpg(process.pid, signal.SIGTERM)      # it would start the run later
+                self._forget_coordinator(process.pid)
+                raise
+            if gave_up:
+                self._forget_coordinator(process.pid)
+                print(f"✗ Not started: the coordinator ended at once (exit status {process.returncode}):",
+                      file=sys.stderr)
+                said = log_file.read_text(errors='replace')
+                for line in said.splitlines()[-5:]:
+                    print(f"    {line}", file=sys.stderr)
+                if 'A coordinator already owns' in said:
+                    print("  Another run owns this machine. Stop it first.", file=sys.stderr)
+                return False
+            print(f"✓ Started with PID: {process.pid}")
+            print(f"✓ Log file: {log_file}")
+            print("Monitor with: python continuous_cli.py monitor")
+            self._record_coordinator(process.pid)
         
+        return True
+
+    def _record_coordinator(self, pid: int) -> None:
+        """Put the local coordinator on record for `stop`.
+
+        The pid file stays a bare number (scripts read it); the side file records
+        which process that number meant, so `stop` never signals an unrelated
+        program that was later given the same PID, or a process on another host.
+        """
+        (self.state_dir / 'coordinator.pid').write_text(str(pid))
+        try:
+            (self.state_dir / 'coordinator.meta.json').write_text(json.dumps({
+                'pid': pid,
+                'host': os.uname().nodename,
+                'node': os.environ.get('SLURMD_NODENAME') or os.uname().nodename,
+                'slurm_job': os.environ.get('SLURM_JOB_ID'),        # `start --local` inside an allocation
+                'slurm_restarts': os.environ.get('SLURM_RESTART_COUNT') or '0',
+                'start_ticks': self._proc_start_ticks(pid),
+                'script': str(self.coordinator_script),
+                'started_at': datetime.now().isoformat(),
+            }))
+        except OSError as e:
+            print(f"[start][WARN] could not record coordinator details: {e}")
+
+    def _forget_coordinator(self, pid: int) -> None:
+        """Remove the record of the local coordinator if it names this one."""
+        try:
+            if (self.state_dir / 'coordinator.pid').read_text().split() == [str(pid)]:
+                for name in ('coordinator.pid', 'coordinator.meta.json'):
+                    (self.state_dir / name).unlink()
+        except OSError:
+            pass
+
+    def _coordinator_ending(self, pid: int) -> bool:
+        """Whether this coordinator is shutting down. It says so itself, in cleanup()."""
+        node = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
+        try:
+            return (self.state_dir / f'coordinator_{node}.ending').read_text().split() == [str(pid)]
+        except OSError:
+            return False
+
+    @staticmethod
+    def _coordinator_gave_up(process, log_file: Path, patience: float) -> bool:
+        """Whether a coordinator that was just launched has ended without a run.
+
+        It ends when another coordinator does not let go of the node's lock, or
+        when it cannot read the queue. It reports `[coordinator] ready` in its log
+        once both are done, and before that whether it has to wait for the lock.
+        One that does neither within `patience` seconds counts as started.
+        """
+        began, told = time.monotonic(), False
+        while True:
+            ended = process.poll() is not None
+            said = log_file.read_text(errors='replace')
+            if '[coordinator] ready' in said:
+                return False
+            if ended or time.monotonic() - began > patience:
+                return ended
+            if not told and '[coordinator] waiting' in said:
+                print("Waiting for an earlier coordinator on this machine to end...", flush=True)
+                told = True
+            time.sleep(0.05)
+
+    def _records_are_readable(self) -> bool:
+        """Refuse a start on a damaged queue or history. A job would end as soon as it has its nodes."""
+        # Without the scheduler's lock, for which `start` could wait without end: these files are
+        # replaced as a whole, and nothing is changed here.
+        from manage_continuous import ContinuousManager, DamagedRecord
+        manager = ContinuousManager(self.state_dir)
+        for read in (manager._read_queue, manager._read_history, manager._read_commit):
+            try:
+                read()
+            except FileNotFoundError:
+                pass                        # there need not be a history or a commit that was cut off
+            except (DamagedRecord, OSError) as exc:
+                print(f"✗ Cannot start: {exc}", file=sys.stderr)
+                if not isinstance(exc.__cause__ or exc, OSError):
+                    print("  With --reset, `start` begins with a new queue and keeps the old files.", file=sys.stderr)
+                return False
         return True
 
     def _filters_match_queue(self, agents, weather, routes) -> bool:
@@ -738,15 +932,23 @@ class ContinuousCLI:
         return 'ours', ''
 
     def _recorded_slurm_jobs(self) -> List[str]:
-        """Every SLURM job recorded for this campaign (latest submission first)."""
+        """Every SLURM job recorded for this campaign (latest submission first).
+
+        current_slurm_job.txt is kept when the job ends (reports read it), while the
+        markers are removed. So a job that is named there but has no marker has
+        nothing to do with the campaign any more. It may still be running: a session
+        opened with `salloc`, in which `start --local` did its work.
+        """
+        markers = self.state_dir / 'slurm_jobs'
+        marked = sorted(m.name.split('.', 1)[0] for m in markers.iterdir() if m.is_file()) if markers.is_dir() else None
         ids = []
         try:
-            ids.append((self.state_dir / 'current_slurm_job.txt').read_text().strip())
+            latest = (self.state_dir / 'current_slurm_job.txt').read_text().strip()
+            if marked is None or latest in marked:
+                ids.append(latest)
         except OSError:
             pass
-        markers = self.state_dir / 'slurm_jobs'
-        if markers.is_dir():
-            ids.extend(sorted(m.name.split('.', 1)[0] for m in markers.iterdir() if m.is_file()))
+        ids.extend(marked or [])
         seen, out = set(), []
         for job_id in ids:
             if re.fullmatch(r'\d+(_\d+)?', job_id) and job_id not in seen:
@@ -754,10 +956,28 @@ class ContinuousCLI:
                 out.append(job_id)
         return out
 
-    def _forget_slurm_job(self, job_id: str) -> None:
+    @staticmethod
+    def _slurm_state(job_id: str) -> Optional[List[str]]:
+        """What SLURM says about a job: its state and how often it was started over, such as
+        ['R', '0'], [] if the job has ended, and None without an answer."""
+        try:
+            reply = subprocess.run(['squeue', '-h', '-j', job_id, '-O', 'statecompact,restartcnt'],
+                                   capture_output=True, text=True)
+        except OSError:
+            return None
+        if reply.returncode == 0:
+            return (reply.stdout or '').split()
+        return [] if 'invalid job id' in (reply.stderr or '').lower() else None
+
+    def _nodes_of_slurm_job(self, job_id: str) -> set:
+        """The nodes on which a coordinator works in this SLURM job, by their markers."""
+        markers = (self.state_dir / 'slurm_jobs').glob(f'{job_id}.*')
+        return {marker.name.split('.', 1)[1] for marker in markers} - {'submitted'}
+
+    def _forget_slurm_job(self, job_id: str, is_over: bool = True) -> None:
         job_file = self.state_dir / 'current_slurm_job.txt'
         try:
-            if job_file.read_text().strip() == job_id:
+            if is_over and job_file.read_text().strip() == job_id:
                 job_file.unlink()
         except OSError:
             pass
@@ -774,19 +994,36 @@ class ContinuousCLI:
 
         Signals the local coordinator this campaign recorded (after checking the
         PID still is that coordinator) and cancels every SLURM job recorded for
-        it. A problem with one of them is reported and the rest still runs; the
-        result is False if anything could not be stopped.
+        it, but not the one that this coordinator was started in (`start --local`
+        in an `salloc` session, or in a job script of one's own), unless other nodes
+        of that job work on the campaign, too, or SLURM is about to start it again.
+        A problem with one of them is reported and the rest still runs; the result
+        is False if anything could not be stopped.
 
         Without --force a local coordinator stops taking jobs, stops the idle
         CARLA servers and the metrics daemon, and leaves evaluations that are
         already running (and their servers) to finish. --force ends those too.
+        What is left on this machine without a coordinator is ended here: the
+        workers of one that was killed, and servers whose evaluation has ended
+        since an earlier `stop`.
         """
+        from hpc_metrics import end_orphaned_workers, servers_of_campaign
+
         ok = True
         found = False
+        signalled = False
         elsewhere = None
+        session = None
         cancelled = 0
         pid_file = self.state_dir / 'coordinator.pid'
         meta_file = self.state_dir / 'coordinator.meta.json'
+        node = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
+        try:
+            meta = json.loads(meta_file.read_text())
+            job_of_coordinator, restarts = meta.get('slurm_job'), str(meta.get('slurm_restarts') or '0')
+            node = meta.get('node') or node
+        except (OSError, ValueError, AttributeError):
+            job_of_coordinator = restarts = None
 
         def forget_pid():
             for path in (pid_file, meta_file):
@@ -806,14 +1043,22 @@ class ContinuousCLI:
                 forget_pid()
             if pid is not None:
                 verdict, detail = self._coordinator_check(pid)
+                if verdict != 'elsewhere':
+                    session = job_of_coordinator
                 if verdict == 'ours':
                     try:
-                        send = os.killpg if os.getpgid(pid) == pid else os.kill
-                        send(pid, signal.SIGKILL if force else signal.SIGTERM)
+                        if not force:       # it ends the others, but not what records a running job
+                            os.kill(pid, signal.SIGTERM)
+                        elif os.getpgid(pid) == pid:
+                            os.killpg(pid, signal.SIGKILL)
+                        else:
+                            os.kill(pid, signal.SIGKILL)
                         print(f"Sent stop signal to coordinator {pid}")
+                        signalled = True
                         if not force:
                             print("  Evaluations already running are left to finish, with their CARLA "
-                                  "servers; use `stop --force` to end them now.")
+                                  "servers; use `stop --force` to end them now. Another `stop` ends the "
+                                  "servers that are idle by then.")
                         forget_pid()
                     except ProcessLookupError:
                         print("Process not running")
@@ -833,9 +1078,23 @@ class ContinuousCLI:
                     print(f"Coordinator {pid} was started on {detail}; it cannot be signalled from "
                           f"{os.uname().nodename}.")
 
+        orphans = end_orphaned_workers(self.state_dir, force)
+        for group in orphans:
+            found = True
+            print(f"Stopped workers that went on without their coordinator (process group {group})")
+
         # Every SLURM job recorded for this campaign
+        over = set()
         for job_id in self._recorded_slurm_jobs():
             found = True
+            state = self._slurm_state(job_id)
+            # If SLURM has put the job back in its queue, or has started it once more, then
+            # its script calls `start --local` again.
+            if (job_id == session and self._nodes_of_slurm_job(job_id) <= {node}
+                    and state in (None, ['R', restarts], ['S', restarts])):
+                print(f"  SLURM job {job_id}, in which it was started, goes on.")
+                self._forget_slurm_job(job_id, is_over=False)
+                continue
             try:
                 result = subprocess.run(['scancel', job_id], capture_output=True, text=True)
             except Exception as e:
@@ -843,48 +1102,77 @@ class ContinuousCLI:
                 ok = False
                 continue
             err = (getattr(result, 'stderr', '') or '').strip()
-            if result.returncode == 0:
+            if result.returncode == 0 and state != []:
                 print(f"✓ Cancelled SLURM job {job_id}")
                 cancelled += 1
+                over.add(job_id)
                 self._forget_slurm_job(job_id)
-            elif 'invalid job id' in err.lower() or 'already completing or completed' in err.lower():
+            elif (result.returncode == 0        # SLURM 23.11 does not complain about a job that is over
+                  or 'invalid job id' in err.lower() or 'already completing or completed' in err.lower()):
                 print(f"SLURM job {job_id} has already ended")
+                over.add(job_id)
                 self._forget_slurm_job(job_id)
             else:
                 print(f"Error cancelling SLURM job {job_id}: {err or 'scancel exited %s' % result.returncode}")
                 ok = False
 
-        if elsewhere and not cancelled:
+        if elsewhere and job_of_coordinator in over:
+            print(f"  It ran in SLURM job {job_of_coordinator} and ended with it.")
+            forget_pid()
+        elif elsewhere and not cancelled:
             print(f"  Run `continuous_cli.py stop` on {elsewhere} to stop it.")
             ok = False
-        if not found:
-            print(f"Nothing to stop: no coordinator or SLURM job is recorded in {self.state_dir}")
 
         # On a forced stop, also end what is left on this host and clear the
         # per-GPU health state
+        here = (os.environ.get('SLURMD_NODENAME') or os.uname().nodename) if elsewhere else node
         if force:
-            self._stop_local_processes()
+            ok = self._stop_local_processes(here) and ok
             print("Cleaning up persistent CARLA instances...")
             self.cleanup_carla()
+        elif (orphans or servers_of_campaign(self.state_dir)) and not signalled and not self._has_coordinator(here):
+            found = True
+            ok = self._stop_local_processes(here, '--idle-only') and ok
+        if not found:
+            print(f"Nothing to stop: no coordinator or SLURM job is recorded in {self.state_dir}")
         
         return ok
 
-    def _stop_local_processes(self):
-        """Forced stop, this host only: evaluators, CARLA servers, metrics daemon.
-
-        Uses what the campaign recorded for THIS host (the server state file and
-        the metrics pid file are per node). On the login node of a SLURM run
-        there is nothing recorded and nothing is done: cancelling the job ended
-        those processes.
-        """
-        node = os.environ.get('SLURMD_NODENAME') or os.uname().nodename
-        if (self.state_dir / f'carla_servers_{node}.json').exists():
-            print(f"Stopping evaluators and CARLA servers on {node}...")
+    def _has_coordinator(self, node: str) -> bool:
+        """Whether a coordinator works on this node. It holds this lock until its end, when it stops
+        its servers itself (see continuous_collection_persistent.sh)."""
+        path = self.state_dir / f'coordinator_{node}.lock'
+        if not path.exists():
+            return False
+        with open(path, 'a') as lock:
             try:
-                subprocess.run(['python3', str(self.project_root / 'carla_server_manager.py'),
-                                'stop', '--kill-clients'], timeout=600)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+
+    def _stop_local_processes(self, node: str, servers: str = '--kill-clients') -> bool:
+        """Stop this host's metrics daemon and CARLA servers, with the evaluations on
+        them or (`--idle-only`) only those without one. False if one is still there.
+
+        Uses what the campaign recorded for this host (the server state file and
+        the metrics pid file are per node), and the evaluators and servers that carry
+        its name. On the login node of a SLURM run there is neither and nothing is
+        done: cancelling the job ended those processes.
+        """
+        from hpc_metrics import evaluators_of_campaign, servers_of_campaign
+
+        ok = True
+        if ((self.state_dir / f'carla_servers_{node}.json').exists()
+                or evaluators_of_campaign(self.state_dir)       # on a server that was started by hand
+                or servers_of_campaign(self.state_dir)):
+            print(f"Stopping {'idle' if servers == '--idle-only' else 'evaluators and'} CARLA servers on {node}...")
+            try:
+                ok = subprocess.run(['python3', str(self.project_root / 'carla_server_manager.py'), 'stop', servers],
+                                    env=dict(os.environ, SLURMD_NODENAME=node), timeout=600).returncode == 0
             except Exception as e:
                 print(f"Could not stop the CARLA servers on {node}: {e}")
+                ok = False
         metrics_pid = self.state_dir / f'metrics_daemon_{node}.pid'
         if metrics_pid.exists():
             try:
@@ -898,6 +1186,7 @@ class ContinuousCLI:
                 metrics_pid.unlink()
             except OSError:
                 pass
+        return ok
     
     def cleanup_carla(self):
         """Clean up the per-GPU health state of the persistent CARLA instances"""
@@ -925,9 +1214,9 @@ class ContinuousCLI:
         except KeyboardInterrupt:
             pass
     
-    def status(self):
+    def status(self) -> int:
         """Show current status"""
-        subprocess.run(['python3', str(self.manager_script), 'status'])
+        rc = subprocess.run(['python3', str(self.manager_script), 'status']).returncode
         
         # Show current SLURM job if exists
         job_file = self.state_dir / 'current_slurm_job.txt'
@@ -954,6 +1243,7 @@ class ContinuousCLI:
         health_manager = self.project_root / 'carla_health_manager.py'
         if health_manager.exists():
             subprocess.run(['python3', str(health_manager), 'status'])
+        return rc
     
     def reset(self, agents: list = None, weather: list = None, routes: list = None,
               smoke: bool = False, limit: int = None):
@@ -974,15 +1264,15 @@ class ContinuousCLI:
 
     def reclaim(self, stale_hours: float = 6.0):
         """Recover jobs stuck in 'running' after a worker crash."""
-        subprocess.run(['python3', str(self.manager_script), 'reclaim',
-                        '--stale-hours', str(stale_hours)])
+        return subprocess.run(['python3', str(self.manager_script), 'reclaim',
+                               '--stale-hours', str(stale_hours)]).returncode
 
     def prune(self, dry_run: bool = False):
         """Report pruning policy (retain all conditions)."""
         cmd = ['python3', str(self.manager_script), 'prune']
         if dry_run:
             cmd.append('--dry-run')
-        subprocess.run(cmd)
+        return subprocess.run(cmd).returncode
 
     def validate_config(self, config: str = None, all_: bool = False):
         """Validate/introspect an agent pipeline YAML (delegates to tools/validate_config.py)."""
@@ -999,7 +1289,7 @@ class ContinuousCLI:
 
         Reuses an existing config's sensors (so they're valid) and a trivial
         FixedControl pipeline, giving a runnable skeleton to extend. Validates
-        the result before writing.
+        the result.
         """
         import yaml
         cfg_dir = self.project_root / 'leaderboard' / 'team_code' / 'configs'
@@ -1032,10 +1322,10 @@ class ContinuousCLI:
         print(f"✓ wrote {out}")
         return self.validate_config(str(out))
     
-    def retry(self, max_attempts: int = 3):
+    def retry(self, max_attempts: Optional[int] = None):
         """Retry failed jobs"""
-        subprocess.run(['python3', str(self.manager_script), 'retry',
-                       '--max-attempts', str(max_attempts)])
+        limit = [] if max_attempts is None else ['--max-attempts', str(max_attempts)]
+        return subprocess.run(['python3', str(self.manager_script), 'retry', *limit]).returncode
     
     def add_jobs(self, agent: str, weather: list = None, routes: list = None):
         """Add new jobs"""
@@ -1045,7 +1335,7 @@ class ContinuousCLI:
         if routes:
             cmd.extend(['--routes'] + routes)
         
-        subprocess.run(cmd)
+        return subprocess.run(cmd).returncode
     
     def cancel(self, agent: str = None):
         """Cancel pending jobs"""
@@ -1053,7 +1343,7 @@ class ContinuousCLI:
         if agent:
             cmd.extend(['--agent', agent])
         
-        subprocess.run(cmd)
+        return subprocess.run(cmd).returncode
     
     def export(self, output: str = 'collection_results.json'):
         """Export results"""
@@ -1062,11 +1352,11 @@ class ContinuousCLI:
     
     def optimize(self):
         """Optimize runtime estimates"""
-        subprocess.run(['python3', str(self.manager_script), 'optimize'])
+        return subprocess.run(['python3', str(self.manager_script), 'optimize']).returncode
     
     def analyze(self):
         """Show runtime analysis"""
-        subprocess.run(['python3', str(self.manager_script), 'analyze'])
+        return subprocess.run(['python3', str(self.manager_script), 'analyze']).returncode
     
     def health(self, gpu_id: Optional[int] = None):
         """Show CARLA health status"""
@@ -1093,47 +1383,43 @@ class ContinuousCLI:
     
     def logs(self, tail: bool = False, job_id: Optional[int] = None, 
         gpu_id: Optional[int] = None):
-        """View logs"""
-        # Resolve a GPU's worker log (persistent_carla_worker.sh writes
-        # worker_<NODE>_gpu<id>.log), falling back to any log for that GPU.
-        def _find_gpu_log(gid):
+        """View logs. False if there is nothing to show."""
+        # The worker logs of a GPU, on every node, the latest first (persistent_carla_worker.sh
+        # writes worker_<NODE>_gpu<id>.log), falling back to any log for that GPU.
+        def _gpu_logs(gid):
             for pattern in (f'worker_*_gpu{gid}.log', f'*gpu{gid}*.log'):
                 matches = sorted(self.log_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
                 if matches:
-                    return matches[0]
-            return None
+                    return matches
+            return []
 
         if job_id is not None:
-            # For a specific job, grep it out of the GPU's worker log
-            if gpu_id is not None:
-                log = _find_gpu_log(gpu_id)
-                if log is not None:
-                    # Search for the job's header in the worker log
-                    # Anchor the id so job 5 does not also match jobs 50-59, 500, ...
-                    result = subprocess.run(
-                        ['grep', '-A', '50', '-E', f'Job #{job_id}($|[^0-9])', str(log)],
-                        capture_output=True, text=True
-                    )
-                    if result.stdout:
-                        print(f"\n=== Job {job_id} from GPU {gpu_id} log ({log.name}) ===")
-                        print(result.stdout)
-                    else:
-                        print(f"Job {job_id} not found in GPU {gpu_id} log ({log.name})")
-                else:
-                    print(f"No log found for GPU {gpu_id}")
-            else:
-                print("Please specify GPU ID to search for job")
+            # A job can have been tried several times, each time by another worker.
+            searched = _gpu_logs('*' if gpu_id is None else gpu_id)
+            found = False
+            for log in reversed(searched):
+                shown = False
+                with open(log, errors='replace') as lines:
+                    for line in lines:
+                        heading = re.search(r'Starting Job #(\d+)', line)
+                        if heading:                     # of this job, or of the one after it
+                            shown = int(heading.group(1)) == job_id
+                            if shown:
+                                found = True
+                                print(f"\n=== Job {job_id} in {log.name} ===")
+                        if shown and line.strip('=\n'):      # without the rules around the headings
+                            print(line, end='')
+            if not found:
+                print(f"Job {job_id} not found in {', '.join(log.name for log in searched) or self.log_dir}")
+            return found
 
         elif gpu_id is not None:
-            log = _find_gpu_log(gpu_id)
-            if log is not None:
-                if tail:
-                    subprocess.run(['tail', '-f', str(log)])
-                else:
-                    # Show last portion of log
-                    subprocess.run(['tail', '-n', '100', str(log)])
-            else:
+            logs = _gpu_logs(gpu_id)
+            if not logs:
                 print(f"No log found for GPU {gpu_id}")
+                return False
+            # The last portion, or what is added from now on
+            subprocess.run(['tail', *(['-f'] if tail else ['-n', '100']), str(logs[0])])
         
         else:
             # Show summary of all GPU logs (covers both naming schemes)
@@ -1147,17 +1433,17 @@ class ContinuousCLI:
                 print("\nUse --gpu <id> to view a specific GPU log")
             else:
                 print("No GPU logs found")
+                return False
+        return True
     
     def summary(self):
-        """Generate and display summary report"""
+        """Generate and display summary report. False if there is none."""
+        from manage_continuous import ContinuousManager
+        manager = ContinuousManager(self.state_dir)
         try:
-            # Load state files
-            with open(self.state_dir / 'job_queue.json', 'r') as f:
-                queue_data = json.load(f)
-            with open(self.state_dir / 'completed_jobs.json', 'r') as f:
-                completed_data = json.load(f)
-            with open(self.state_dir / 'gpu_status.json', 'r') as f:
-                gpu_status = json.load(f)
+            queue_data = manager._read_queue()
+            completed_data = manager._read_history() if manager.completed_file.exists() else {'jobs': []}
+            gpu_status = manager._load_gpu_status()
             
             print("\n" + "="*60)
             print("CONTINUOUS COLLECTION SUMMARY")
@@ -1174,7 +1460,7 @@ class ContinuousCLI:
             pending = _n('pending')
             running = _n('assigned', 'running')
 
-            print(f"\nOverall Statistics:")
+            print("\nOverall Statistics:")
             print(f"  Total jobs: {total}")
             if total > 0:
                 print(f"  Completed: {completed} ({100*completed/total:.1f}%)")
@@ -1190,7 +1476,7 @@ class ContinuousCLI:
             if durations:
                 total_time = sum(durations)
                 avg_time = total_time / len(durations)
-                print(f"\nTime Statistics:")
+                print("\nTime Statistics:")
                 print(f"  Total job runtime: {timedelta(seconds=int(total_time))}")
                 print(f"  Average duration:  {timedelta(seconds=int(avg_time))}")
                 print(f"  Min/Max:           {timedelta(seconds=int(min(durations)))} - "
@@ -1205,6 +1491,12 @@ class ContinuousCLI:
                 nodes = {'(local)': flat} if flat else {}
             total_gpu_time = 0
             rows = []
+            # total_runtime holds the failed attempts as well, so the average comes from
+            # the history of the completed ones.
+            finished = {}
+            for j in completed_data.get('jobs', []):
+                if j.get('status') == 'completed' and j.get('duration'):
+                    finished.setdefault((str(j.get('node')), str(j.get('gpu'))), []).append(j['duration'])
             for node in sorted(nodes):
                 for gpu_id in sorted(nodes[node], key=lambda x: int(x) if str(x).isdigit() else 0):
                     gi = nodes[node][gpu_id]
@@ -1212,11 +1504,13 @@ class ContinuousCLI:
                     runtime = gi.get('total_runtime', 0)
                     total_gpu_time += runtime
                     if jobs_done > 0:
-                        rows.append((node, gpu_id, jobs_done, runtime / jobs_done))
+                        times = finished.get((str(node), str(gpu_id)))
+                        rows.append((node, gpu_id, jobs_done, times and sum(times) / len(times)))
             if rows:
-                print(f"\nGPU Performance:")
+                print("\nGPU Performance:")
                 for node, gpu_id, jobs_done, avg in rows:
-                    print(f"  {node} GPU {gpu_id}: {jobs_done} jobs, avg {timedelta(seconds=int(avg))}")
+                    print(f"  {node} GPU {gpu_id}: {jobs_done} jobs"
+                          + (f", avg {timedelta(seconds=int(avg))}" if avg else ""))
 
             # Efficiency: useful GPU-time (sum of completed-job durations) over
             # total GPU busy-time. Only meaningful with both numbers present.
@@ -1227,11 +1521,13 @@ class ContinuousCLI:
                 print(f"\nEfficiency: {efficiency:.1f}% (completed-job time / total GPU busy-time)")
 
             print("="*60)
+            return True
             
         except FileNotFoundError:
             print("No collection data found. Start a collection first.")
         except Exception as e:
             print(f"Error generating summary: {e}")
+        return False
     
     def check_mode(self):
         """Display the current configuration"""
@@ -1277,11 +1573,13 @@ def add_slurm_arguments(parser):
                             help='Mail notifications (e.g., "BEGIN,END,FAIL")')
     slurm_group.add_argument('--slurm-mail-user', type=str,
                             help='Email address for notifications')
-    slurm_group.add_argument('--slurm-extra', nargs='+',
-                            help='Extra SLURM directives')
+    slurm_group.add_argument('--slurm-extra', nargs='+', action='extend', metavar='OPTION',
+                            help='Extra sbatch option, written with "=": --slurm-extra=--constraint=v100. '
+                                 'Give it once for each option')
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)     # in a file, too, before what the programs it starts say
     parser = argparse.ArgumentParser(
         description='Unified CLI for continuous data collection with dynamic SLURM support',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1305,7 +1603,7 @@ Examples:
   
   # Add extra SLURM directives
   python continuous_cli.py start --slurm \\
-      --slurm-extra "--constraint=v100" "--gres-flags=enforce-binding"
+      --slurm-extra=--constraint=v100 --slurm-extra=--gres-flags=enforce-binding
         """
     )
     
@@ -1329,9 +1627,9 @@ Examples:
     start_parser = subparsers.add_parser('start', help='Start collection')
     start_parser.add_argument('--slurm', action='store_true', help='Use SLURM')
     start_parser.add_argument('--local', action='store_true', help='Run locally')
-    start_parser.add_argument('--agents', nargs='+', help='Agents to include')
-    start_parser.add_argument('--weather', nargs='+', type=int, help='Weather indices')
-    start_parser.add_argument('--routes', nargs='+', help='Route files')
+    start_parser.add_argument('--agents', nargs='+', help='Agents to include, such as tcp')
+    start_parser.add_argument('--weather', nargs='+', type=int, help='Weather indices, 0 to 20')
+    start_parser.add_argument('--routes', nargs='+', help='Route files, such as routes_town01_tiny.xml')
     # Queue control at start time (a reset runs only if one of these is given).
     start_parser.add_argument('--reset', action='store_true', help='Reset the queue before starting')
     start_parser.add_argument('--smoke', action='store_true', help='Reset to the tiny validation queue (implies --reset)')
@@ -1374,9 +1672,9 @@ Examples:
 
     # Reset command
     reset_parser = subparsers.add_parser('reset', help='Reset queue')
-    reset_parser.add_argument('--agents', nargs='+', help='Agents')
-    reset_parser.add_argument('--weather', nargs='+', type=int, help='Weather')
-    reset_parser.add_argument('--routes', nargs='+', help='Routes')
+    reset_parser.add_argument('--agents', nargs='+', help='Agents to include, such as tcp')
+    reset_parser.add_argument('--weather', nargs='+', type=int, help='Weather indices, 0 to 20')
+    reset_parser.add_argument('--routes', nargs='+', help='Route files, such as routes_town01_tiny.xml')
     reset_parser.add_argument('--smoke', action='store_true',
                               help='Tiny validation queue (single-route files + weather 0)')
     reset_parser.add_argument('--limit', type=int, default=None,
@@ -1403,13 +1701,14 @@ Examples:
     
     # Retry command
     retry_parser = subparsers.add_parser('retry', help='Retry failed')
-    retry_parser.add_argument('--max-attempts', type=int, default=3)
+    retry_parser.add_argument('--max-attempts', type=int, default=None,
+                              help='Only jobs with fewer attempts than this (default: every failed job)')
     
     # Add command
     add_parser = subparsers.add_parser('add', help='Add jobs')
     add_parser.add_argument('agent', help='Agent name')
-    add_parser.add_argument('--weather', nargs='+', type=int)
-    add_parser.add_argument('--routes', nargs='+')
+    add_parser.add_argument('--weather', nargs='+', type=int, help='Weather indices, 0 to 20')
+    add_parser.add_argument('--routes', nargs='+', help='Route files, such as routes_town01_tiny.xml')
     
     # Cancel command
     cancel_parser = subparsers.add_parser('cancel', help='Cancel jobs')
@@ -1453,7 +1752,8 @@ Examples:
         parser.print_help()
         return
     
-    cli = ContinuousCLI(args.project_root)
+    # These two only look at or write configuration files.
+    cli = ContinuousCLI(args.project_root, create_dirs=args.command not in ('validate-config', 'new-agent'))
     
     # Execute commands
     if args.command == 'start':
@@ -1489,7 +1789,7 @@ Examples:
         cli.monitor(args.once)
     
     elif args.command == 'status':
-        cli.status()
+        sys.exit(cli.status())
     
     elif args.command == 'check-mode':
         cli.check_mode()
@@ -1504,10 +1804,10 @@ Examples:
         sys.exit(0 if cli.reset(args.agents, args.weather, args.routes, smoke=args.smoke, limit=args.limit) else 1)
 
     elif args.command == 'reclaim':
-        cli.reclaim(args.stale_hours)
+        sys.exit(cli.reclaim(args.stale_hours))
 
     elif args.command == 'prune':
-        cli.prune(getattr(args, 'dry_run', False))
+        sys.exit(cli.prune(getattr(args, 'dry_run', False)))
 
     elif args.command == 'validate-config':
         sys.exit(cli.validate_config(getattr(args, 'config', None), getattr(args, 'all', False)))
@@ -1516,28 +1816,28 @@ Examples:
         sys.exit(cli.new_agent(args.name, getattr(args, 'force', False)))
     
     elif args.command == 'retry':
-        cli.retry(args.max_attempts)
+        sys.exit(cli.retry(args.max_attempts))
     
     elif args.command == 'add':
-        cli.add_jobs(args.agent, args.weather, args.routes)
+        sys.exit(cli.add_jobs(args.agent, args.weather, args.routes))
     
     elif args.command == 'cancel':
-        cli.cancel(args.agent)
+        sys.exit(cli.cancel(args.agent))
     
     elif args.command == 'export':
         sys.exit(cli.export(getattr(args, 'output_flag', None) or args.output))
     
     elif args.command == 'optimize':
-        cli.optimize()
+        sys.exit(cli.optimize())
     
     elif args.command == 'analyze':
-        cli.analyze()
+        sys.exit(cli.analyze())
     
     elif args.command == 'logs':
-        cli.logs(args.tail, args.job, args.gpu)
+        sys.exit(0 if cli.logs(args.tail, args.job, args.gpu) else 1)
     
     elif args.command == 'summary':
-        cli.summary()
+        sys.exit(0 if cli.summary() else 1)
     
     elif args.command == 'cleanup':
         cli.cleanup_carla()

@@ -104,18 +104,23 @@ class ExtractGNSS:
 
 
 class ExtractCompass:
-    """Extract compass from IMU (convention: last element is compass radians)."""
+    """Extract compass from IMU (convention: last element is compass radians).
 
-    def __init__(self, sensor_id: str = "imu", out_key: str = "compass"):
+    The simulator gives NaN for some frames. The original agents go on with 0 then; with
+    nan_as_zero false, the steps after this one see the NaN.
+    """
+
+    def __init__(self, sensor_id: str = "imu", out_key: str = "compass", nan_as_zero: bool = True):
         self.sensor_id = sensor_id
         self.out_key = out_key
+        self.nan_as_zero = bool(nan_as_zero)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         input_data = context["input_data"]
         raw = _get_sensor(input_data, self.sensor_id)
         arr = np.array(raw)
         compass = float(arr[-1]) if arr.size else 0.0
-        if np.isnan(compass):
+        if np.isnan(compass) and self.nan_as_zero:
             compass = 0.0
         context[self.out_key] = compass
         return context
@@ -174,9 +179,7 @@ class RoutePlannerNextCommand:
         min_distance: float = 4.0,
         max_distance: float = 50.0,
         gps_in_degrees: bool = True,
-        zero_based: bool = False,
     ):
-        self.zero_based = zero_based
         self.gps_key = gps_key
         self.out_pos_key = out_pos_key
         self.out_wp_key = out_wp_key
@@ -218,19 +221,18 @@ class RoutePlannerNextCommand:
 
         context[self.out_pos_key] = pos
         context[self.out_wp_key] = np.array(wp)
-        command = int(getattr(cmd, "value", cmd))
-        if self.zero_based:
-            command = command - 1 if command > 0 else 3  # LAV uses lane-follow for VOID
-        context[self.out_cmd_key] = command
+        context[self.out_cmd_key] = int(getattr(cmd, "value", cmd))
         return context
 
 
 class TargetPointFromNextWaypoint:
     """Compute target_point from (pos, compass, next_waypoint).
 
-    Matches the InterFuser/TCP convention:
+    Matches the InterFuser/TCP/LAV convention, x to the right and y backwards:
       theta = compass + pi/2
       target_point = R^T * (next_wp - pos)
+
+    A compass that is NaN counts as 0, or makes the target NaN if nan_as_zero is false.
 
     Writes:
       - context[out_key] = np.ndarray shape (2,)
@@ -242,22 +244,24 @@ class TargetPointFromNextWaypoint:
         compass_key: str = "compass",
         next_waypoint_key: str = "next_waypoint",
         out_key: str = "target_point",
+        nan_as_zero: bool = True,
     ):
         self.pos_key = pos_key
         self.compass_key = compass_key
         self.next_waypoint_key = next_waypoint_key
         self.out_key = out_key
+        self.nan_as_zero = bool(nan_as_zero)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
-        pos = np.array(context[self.pos_key], dtype=np.float32)
-        next_wp = np.array(context[self.next_waypoint_key], dtype=np.float32)
+        pos = np.array(context[self.pos_key], dtype=np.float64)
+        next_wp = np.array(context[self.next_waypoint_key], dtype=np.float64)
         compass = float(context.get(self.compass_key, 0.0))
-        if np.isnan(compass):
+        if np.isnan(compass) and self.nan_as_zero:
             compass = 0.0
 
         theta = compass + np.pi / 2.0
-        R = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]], dtype=np.float32)
-        local_command_point = np.array([next_wp[0] - pos[0], next_wp[1] - pos[1]], dtype=np.float32)
+        R = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+        local_command_point = np.array([next_wp[0] - pos[0], next_wp[1] - pos[1]])
         target_point = R.T.dot(local_command_point)
 
         context[self.out_key] = target_point
@@ -309,7 +313,7 @@ class LidarHistogramFromXYZ:
         compass = float(context.get(self.compass_key, 0.0))
         if np.isnan(compass):
             compass = 0.0
-        pos = np.asarray(context[self.pos_key], dtype=np.float32)
+        pos = np.asarray(context[self.pos_key], dtype=np.float64)
         if pos.shape[0] < 2:
             raise ValueError(f"pos must be a 2-vector, got {pos}")
 
@@ -431,14 +435,14 @@ class ClampControl:
         throttle_clip: float = 1.0,
         brake_clip: float = 1.0,
         zero_throttle_when_braking_over: float = 0.5,
-        brake_wins_over_throttle: bool = True,
+        zero_brake_when_throttle_larger: bool = True,
     ):
         self.control_key = control_key
         self.steer_clip = float(steer_clip)
         self.throttle_clip = float(throttle_clip)
         self.brake_clip = float(brake_clip)
         self.zero_throttle_when_braking_over = float(zero_throttle_when_braking_over)
-        self.brake_wins_over_throttle = bool(brake_wins_over_throttle)
+        self.zero_brake_when_throttle_larger = bool(zero_brake_when_throttle_larger)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         ctrl = context.get(self.control_key)
@@ -453,7 +457,7 @@ class ClampControl:
         throttle = float(np.clip(throttle, 0.0, self.throttle_clip))
         brake = float(np.clip(brake, 0.0, self.brake_clip))
 
-        if self.brake_wins_over_throttle and throttle > brake:
+        if self.zero_brake_when_throttle_larger and throttle > brake:
             brake = 0.0
         if brake > self.zero_throttle_when_braking_over:
             throttle = 0.0
@@ -598,8 +602,11 @@ class NumpyToTorch:
 class ImageHWCToTorchCHW:
     """Convert an HxWxC numpy image to torch CHW float tensor.
 
-    - Optionally resizes via PIL before cropping (resize_wh = (width, height)).
-    - Optionally center-crops to a square (center_crop = int side length).
+    - Optionally resizes via PIL before cropping (resize_wh = (width, height)),
+      with the filter named by resample ("bilinear", "bicubic", "nearest", ...).
+      PIL's own default, which an agent gets that names none, is bicubic.
+    - Optionally center-crops to a square (center_crop = int side length), with
+      the rounding of torchvision's CenterCrop when the margin is odd.
     - Optionally divides by 255.
     - Optionally normalizes with mean/std (RGB order).
     """
@@ -615,6 +622,7 @@ class ImageHWCToTorchCHW:
         add_batch_dim: bool = True,
         resize_wh: Optional[Tuple[int, int]] = None,
         center_crop: Optional[int] = None,
+        resample: str = "bilinear",
     ):
         self.in_key = in_key
         self.out_key = out_key or in_key
@@ -625,6 +633,7 @@ class ImageHWCToTorchCHW:
         self.add_batch_dim = bool(add_batch_dim)
         self.resize_wh = tuple(resize_wh) if resize_wh is not None else None
         self.center_crop = int(center_crop) if center_crop is not None else None
+        self.resample = str(resample).upper()
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         import torch
@@ -641,12 +650,12 @@ class ImageHWCToTorchCHW:
             from PIL import Image as _PILImage
             pil = _PILImage.fromarray(img.astype(np.uint8))
             if self.resize_wh is not None:
-                pil = pil.resize(self.resize_wh, _PILImage.BILINEAR)
+                pil = pil.resize(self.resize_wh, getattr(_PILImage, self.resample))
             if self.center_crop is not None:
                 w, h = pil.size
                 c = self.center_crop
-                left = (w - c) // 2
-                top = (h - c) // 2
+                left = int(round((w - c) / 2.0))
+                top = int(round((h - c) / 2.0))
                 pil = pil.crop((left, top, left + c, top + c))
             img = np.asarray(pil)
 
@@ -667,6 +676,32 @@ class ImageHWCToTorchCHW:
             t = t.to(self.device)
         context[self.out_key] = t
         return context
+
+
+def _load_weights(model: Any, weights: Dict[str, Any], strict: bool, source: str) -> None:
+    """model.load_state_dict(weights), but never without a word about what does not fit.
+
+    Unless `strict`, torch leaves out every entry that has no place in the model, and what
+    the checkpoint lacks keeps its random start value: a checkpoint of another model, or one
+    whose names have a prefix too many, gives a network that knows nothing and still drives.
+    That is an error, too; anything less is reported.
+    """
+    result = model.load_state_dict(weights, strict=strict)
+    missing = list(getattr(result, "missing_keys", None) or ())
+    unused = list(getattr(result, "unexpected_keys", None) or ())
+    if not missing and not unused:
+        return
+    parts = []
+    if missing:
+        parts.append("%d of the model's %d entries are not in it and keep random values (%s)" % (
+            len(missing), len(model.state_dict()), ", ".join(missing[:3]) + (", ..." if missing[3:] else "")))
+    if unused:
+        parts.append("%d of its %d entries have no place in the model (%s)" % (
+            len(unused), len(weights), ", ".join(unused[:3]) + (", ..." if unused[3:] else "")))
+    message = "checkpoint %s does not fit the model: %s" % (source, "; ".join(parts))
+    if len(unused) == len(weights):         # nothing of it is in the model
+        raise ValueError(message)
+    print("[pipeline] " + message, flush=True)
 
 
 class TorchModelRunner:
@@ -749,7 +784,7 @@ class TorchModelRunner:
 
             if not isinstance(state, dict):
                 raise ValueError("Checkpoint did not contain a state_dict-like mapping")
-            self._model.load_state_dict(state, strict=self.strict)
+            _load_weights(self._model, state, self.strict, self.checkpoint_path)
 
         if self.eval_mode:
             self._model.eval()
@@ -832,6 +867,29 @@ class WarmupAndFrameSkip:
             context[PIPELINE_STOP_KEY] = True
             return context
 
+        return context
+
+
+class HoldControl:
+    """Pass on a new control only every n-th tick and repeat it in between.
+
+    The steps before this one still run on every tick, and controllers with a
+    memory still get every tick; only their result is dropped. InterFuser drives
+    this way (interfuser_agent.py, end of run_step). WarmupAndFrameSkip leaves
+    the steps after it out instead.
+
+    During the first `warmup_steps` ticks every control is passed on.
+    """
+
+    def __init__(self, every_n: int = 2, warmup_steps: int = 0, control_key: str = "control"):
+        self.every_n = max(1, int(every_n))
+        self.warmup_steps = int(warmup_steps)
+        self.control_key = str(control_key)
+
+    def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        step = int(context["global_step"])
+        if step >= self.warmup_steps and step % self.every_n and context.get("last_control") is not None:
+            context[self.control_key] = context["last_control"]
         return context
 
 
@@ -1220,6 +1278,7 @@ class TCPModelRunner:
         cfg = GlobalConfig()
         cfg.pred_len = 4
         cfg.seq_len = 1
+        cfg.imagenet_weights = False     # the checkpoint replaces them, and a node may be offline
 
         model = TCP(cfg)
         ckpt = torch.load(self.checkpoint_path, map_location="cpu")
@@ -1229,7 +1288,7 @@ class TCPModelRunner:
             (k[len("model."):] if k.startswith("model.") else k): v
             for k, v in state.items()
         }
-        model.load_state_dict(cleaned, strict=False)
+        _load_weights(model, cleaned, False, self.checkpoint_path)
         model.to(self.device)
         model.eval()
         self._model = model
@@ -1253,7 +1312,7 @@ class TCPModelRunner:
 class TCPStateAssemble:
     """Build the (1, 9) state tensor for TCP: [speed/12, target_x, target_y, cmd_one_hot(6)].
 
-    Command is 0-based (TCP convention); negative commands map to index 3 (follow-lane).
+    The command counts from 1 (RoadOption); a negative one counts as lane-follow (4).
     """
 
     def __init__(
@@ -1291,35 +1350,24 @@ class TCPStateAssemble:
 
 
 class TCPBetaControl:
-    """Sample Beta-distribution action from TCP pred dict → {steer, throttle, brake}.
+    """Mode of TCP's Beta-distributed action → {steer, throttle, brake}.
 
-    Mirrors TCP.process_action() using deterministic Beta mean for evaluation.
+    Mirrors TCP.process_action(), which has no settings: throttle and brake go to
+    the blend as the network gives them. TCPBlendControl limits the throttle.
     """
 
-    def __init__(
-        self,
-        pred_key: str = "tcp_pred",
-        out_key: str = "ctrl_ctrl",
-        brake_speed: float = 0.4,
-        brake_ratio: float = 1.1,
-        clip_delta: float = 0.25,
-        max_throttle: float = 0.75,
-    ):
+    def __init__(self, pred_key: str = "tcp_pred", out_key: str = "ctrl_ctrl"):
         self.pred_key = pred_key
         self.out_key = out_key
-        self.brake_speed = brake_speed
-        self.brake_ratio = brake_ratio
-        self.clip_delta = clip_delta
-        self.max_throttle = max_throttle
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         import torch
 
         pred = context[self.pred_key]
         # mu_branches and sigma_branches are Softplus outputs → they ARE α and β directly,
-        # not mean/sigma. Implement _get_action_beta from tcp/TCP/model.py lines 231-249.
-        alpha = pred["mu_branches"][0].clamp(min=1e-4)    # shape (2,), α ∈ (0, ∞)
-        beta_p = pred["sigma_branches"][0].clamp(min=1e-4)  # shape (2,), β ∈ (0, ∞)
+        # not mean/sigma. Same cases as _get_action_beta in tcp/TCP/model.py.
+        alpha = pred["mu_branches"][0]      # shape (2,), α ∈ (0, ∞)
+        beta_p = pred["sigma_branches"][0]  # shape (2,), β ∈ (0, ∞)
 
         x = torch.full_like(alpha, 0.5)
         # mode = (α-1)/(α+β-2) when both > 1
@@ -1336,18 +1384,7 @@ class TCPBetaControl:
         acc = float(action[0])
         steer = float(np.clip(action[1], -1.0, 1.0))
 
-        if acc >= 0.0:
-            throttle = acc
-            brake = 0.0
-        else:
-            throttle = 0.0
-            brake = abs(acc)
-
-        throttle = min(throttle, self.max_throttle)
-        if brake < 0.05:
-            brake = 0.0
-
-        context[self.out_key] = {"steer": steer, "throttle": throttle, "brake": brake}
+        context[self.out_key] = {"steer": steer, "throttle": max(acc, 0.0), "brake": max(-acc, 0.0)}
         return context
 
 
@@ -1371,7 +1408,7 @@ class TCPPIDControl:
         brake_ratio: float = 1.1,
         clip_delta: float = 0.25,
         max_throttle: float = 0.75,
-        turn_KP: float = 1.25,
+        turn_KP: float = 0.75,
         turn_KI: float = 0.75,
         turn_KD: float = 0.3,
         turn_n: int = 40,
@@ -1391,37 +1428,10 @@ class TCPPIDControl:
         self.brake_ratio = brake_ratio
         self.clip_delta = clip_delta
         self.max_throttle = max_throttle
-        self._turn_KP = turn_KP
-        self._turn_KI = turn_KI
-        self._turn_KD = turn_KD
-        self._turn_n = turn_n
-        self._speed_KP = speed_KP
-        self._speed_KI = speed_KI
-        self._speed_KD = speed_KD
-        self._speed_n = speed_n
-        self._turn_window = None
-        self._speed_window = None
-
-    def _ensure_windows(self):
-        import collections
-        if self._turn_window is None:
-            self._turn_window = collections.deque(maxlen=self._turn_n)
-        if self._speed_window is None:
-            self._speed_window = collections.deque(maxlen=self._speed_n)
-
-    def _pid(self, window, KP, KI, KD, error):
-        window.append(error)
-        if len(window) >= 2:
-            integral = sum(window) / len(window)
-            derivative = window[-1] - window[-2]
-        else:
-            integral = error
-            derivative = 0.0
-        return KP * error + KI * integral + KD * derivative
+        self._turn = _SimplePID(turn_KP, turn_KI, turn_KD, turn_n)
+        self._speed = _SimplePID(speed_KP, speed_KI, speed_KD, speed_n)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
-        self._ensure_windows()
-
         pred = context[self.pred_key]
         speed = float(context[self.speed_key])
 
@@ -1455,14 +1465,10 @@ class TCPPIDControl:
         )
         angle_final = angle_target if use_target else angle
 
-        steer_delta = self._pid(self._turn_window, self._turn_KP, self._turn_KI,
-                                self._turn_KD, angle_final)
-        steer = float(np.clip(steer_delta, -1.0, 1.0))
+        steer = float(np.clip(self._turn.step(angle_final), -1.0, 1.0))
 
         delta = float(np.clip(desired_speed_dyn - speed, 0.0, self.clip_delta))
-        throttle_delta = self._pid(self._speed_window, self._speed_KP, self._speed_KI,
-                                   self._speed_KD, delta)
-        throttle = float(np.clip(throttle_delta, 0.0, self.max_throttle))
+        throttle = float(np.clip(self._speed.step(delta), 0.0, self.max_throttle))
         brake = bool(desired_speed_dyn < self.brake_speed or (
             desired_speed_dyn > 1e-3 and speed / desired_speed_dyn > self.brake_ratio
         ))
@@ -1481,13 +1487,13 @@ class TCPPIDControl:
 class TurningStatusDetector:
     """Classify current driving as turning (1) or straight (0).
 
-    Rolling 20-frame window of |steer| from the previously emitted control dict.
+    Rolling 20-frame window of |steer| from the previous tick's control.
     Status=1 when >10 of the last 20 frames have |steer| > 0.1.
     """
 
     def __init__(
         self,
-        last_control_key: str = "control",
+        last_control_key: str = "last_control",
         out_key: str = "turning_status",
         window: int = 20,
         threshold: float = 0.1,
@@ -1525,7 +1531,7 @@ class TCPBlendControl:
 
     straight (status=0): 0.3*ctrl + 0.7*traj
     turning  (status=1): 0.7*ctrl + 0.3*traj
-    Post-blend: brake > 0.5 → throttle = 0.
+    Post-blend: throttle at most 0.75, and 0 when brake > 0.5.
     """
 
     def __init__(
@@ -1570,11 +1576,11 @@ class TCPBlendControl:
 #
 # Generic modules (reusable with other models):
 #   LidarVehicleBodyFilter, HorizontalCameraConcat, MultiCameraToTorchBatch,
-#   EKFEgoLocalizer, TemporalLidarAccumulator, PointPaintingModule,
-#   BEVHeatmapNMS, WaypointTrackingPID, EmergencyBrakeOverride
+#   EKFEgoLocalizer, LidarWithPreviousTick, TemporalLidarAccumulator,
+#   PointPaintingModule, BEVHeatmapNMS, WaypointTrackingPID, EmergencyBrakeOverride
 #
 # LAV-specific wrappers (architecture-tied; noted with CAVEAT in docstrings):
-#   LAVRGBSegmentationRunner, LAVBrakePredictionRunner,
+#   LAVRoutePlanner, LAVRGBSegmentationRunner, LAVBrakePredictionRunner,
 #   LAVLiDARModelRunner, LAVUniPlannerRunner, LAVCollisionCheck
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1660,14 +1666,17 @@ class EKFEgoLocalizer:
     """Kinematic bicycle model EKF fusing GPS, compass, and speed.
 
     Outputs a smoothed ego-position and heading for use in temporal LiDAR
-    accumulation. Reads the previous frame's steer from context[last_control_key].
+    accumulation: the state before the current tick's measurements, as in
+    lav_agent.py. LAV updates its filter at the end of a tick, with the steering
+    it has just decided on. That steering reaches this step one tick later, in
+    context[last_control_key], so the update is made up for then, with the
+    measurements of the tick it belongs to.
 
-    On the first call the EKF is initialised from the GPS fix; the first output
-    position is the raw GPS position (no dynamics applied yet). The EKF state is
-    updated at the end of each call so the NEXT call reflects the current motion.
+    The first tick only sets the filter to the GPS fix and is not an update.
 
-    Note: wraps lav/ekf.py EKF implementation. The interface — GPS + compass +
-    speed → filtered pose — is generic for any kinematic bicycle model EKF.
+    Only the difference between two ticks means anything, not the position itself.
+    LAV's filter (lav/ekf.py) moves the pose in CARLA's axes. It starts from the GPS
+    fix, though, which has other axes, and is corrected by it with a weight of 0.0006.
     """
 
     def __init__(
@@ -1675,7 +1684,7 @@ class EKFEgoLocalizer:
         gps_key: str = "gps_raw",
         compass_key: str = "compass",
         speed_key: str = "speed",
-        last_control_key: str = "control",
+        last_control_key: str = "last_control",
         out_pos_key: str = "ekf_pos",
         out_compass_key: str = "ekf_compass",
         cos0: float = 1.0,
@@ -1699,6 +1708,7 @@ class EKFEgoLocalizer:
         )
         self._ekf = None
         self._initialized = False
+        self._measured = None  # the previous tick's (speed, lat, lon, compass), still to be filtered
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         import math
@@ -1713,27 +1723,46 @@ class EKFEgoLocalizer:
             compass_raw = 0.0
         # LAV offsets compass by -π/2 to align with EKF convention
         compass = compass_raw - math.pi / 2.0
-        speed = float(context[self.speed_key])
+        now = (float(context[self.speed_key]), float(gps[0]), float(gps[1]), compass)
 
         if not self._initialized:
-            self._ekf.init(float(gps[0]), float(gps[1]), compass)
+            self._ekf.init(*now[1:])
             self._initialized = True
-
-        # Output current (previous-step-updated) state
-        pos = self._ekf.x[:2].copy()
-        ori = float(self._ekf.x[2])
-        context[self.out_pos_key] = pos
-        context[self.out_compass_key] = ori
-
-        # Get previous steer for motion model update
-        ctrl = context.get(self.last_control_key)
-        if ctrl is not None:
-            steer = float(ctrl.get("steer", 0.0) if isinstance(ctrl, dict) else getattr(ctrl, "steer", 0.0))
         else:
-            steer = 0.0
+            if self._measured is not None:
+                speed, lat, lon, heading = self._measured
+                ctrl = context.get(self.last_control_key)
+                if ctrl is None:
+                    steer = 0.0
+                else:
+                    steer = float(ctrl.get("steer", 0.0) if isinstance(ctrl, dict) else getattr(ctrl, "steer", 0.0))
+                self._ekf.step(speed, steer, lat, lon, heading)
+            self._measured = now
 
-        # Update EKF with current measurements (available for NEXT frame)
-        self._ekf.step(speed, steer, float(gps[0]), float(gps[1]), compass)
+        context[self.out_pos_key] = self._ekf.x[:2].copy()
+        context[self.out_compass_key] = float(self._ekf.x[2])
+        return context
+
+
+class LidarWithPreviousTick:
+    """Append the previous tick's LiDAR points to the current ones.
+
+    The LiDAR turns ten times a second and a tick lasts 0.05 s, so one tick holds
+    half a turn. The previous half is added as it was measured. Everything after
+    this step takes both halves as current, as lav_agent.py does: its camera
+    images are projected on both.
+    """
+
+    def __init__(self, lidar_key: str = "lidar_raw", out_key: str = "lidar_two_ticks"):
+        self.lidar_key = lidar_key
+        self.out_key = out_key
+        self._previous = None
+
+    def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        lidar = np.asarray(context[self.lidar_key])
+        both = lidar if self._previous is None else np.concatenate([lidar, self._previous], axis=0)
+        self._previous = lidar
+        context[self.out_key] = both
         return context
 
 
@@ -1745,9 +1774,6 @@ class TemporalLidarAccumulator:
     points are transformed to the current ego-frame via rotation+translation.
     A one-hot time channel (length = num_frame_stack + 1) is appended to each
     frame's feature columns, then all frames are concatenated into a single array.
-
-    When concat_with_prev=True, the current and previous raw lidar arrays are
-    concatenated before being stored, doubling density per step (LAV behaviour).
     """
 
     def __init__(
@@ -1758,7 +1784,6 @@ class TemporalLidarAccumulator:
         out_key: str = "lidar_stacked",
         num_frame_stack: int = 2,
         gap: int = 5,
-        concat_with_prev: bool = True,
     ):
         self.lidar_key = lidar_key
         self.pos_key = pos_key
@@ -1766,14 +1791,10 @@ class TemporalLidarAccumulator:
         self.out_key = out_key
         self.num_frame_stack = num_frame_stack
         self.gap = gap
-        self.concat_with_prev = concat_with_prev
 
         num_frame_keep = (num_frame_stack + 1) * gap
-        self._fifo_lidar: "collections.deque" = None
-        self._fifo_pos: "collections.deque" = None
-        self._fifo_compass: "collections.deque" = None
+        self._fifo_lidar = self._fifo_pos = self._fifo_compass = None       # deques
         self._num_frame_keep = num_frame_keep
-        self._prev_lidar = None
 
     def _ensure_fifos(self):
         import collections
@@ -1801,18 +1822,11 @@ class TemporalLidarAccumulator:
         return lidar_xyz
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
-        import collections
         self._ensure_fifos()
 
         lidar = np.asarray(context[self.lidar_key])
         pos = np.asarray(context[self.pos_key])
         compass = float(context[self.compass_key])
-
-        # Double density: concatenate current with previous frame
-        if self.concat_with_prev:
-            if self._prev_lidar is not None:
-                lidar = np.concatenate([lidar, self._prev_lidar], axis=0)
-            self._prev_lidar = np.asarray(context[self.lidar_key])
 
         self._fifo_lidar.append(lidar)
         self._fifo_pos.append(pos.copy())
@@ -1919,8 +1933,8 @@ class BEVHeatmapNMS:
     (kernel_size × kernel_size) neighbourhood and exceeds min_score.
 
     Returns context[out_key] as a list of lists:
-      [[(x, y, w, h, cos, sin), ...],   # class 0 (vehicles)
-       [(x, y, w, h, cos, sin), ...]]   # class 1 (pedestrians)
+      [[(x, y, w, h, cos, sin), ...],   # class 0 (pedestrians)
+       [(x, y, w, h, cos, sin), ...]]   # class 1 (vehicles)
 
     Mirrors lav_agent.py det_inference() / extract_peak().
     """
@@ -2004,7 +2018,8 @@ class WaypointTrackingPID:
     aim_point: list of waypoint indices per command (length = num_cmds).
     speed_ratio: per-command speed scaling applied to desired_speed before delta
                  computation (length = num_cmds).
-    pixels_per_meter: scale factor — UniPlanner waypoints are in pixel space.
+    pixels_per_meter: scale factor. The waypoints are in metres, LAV's controller
+                 works with pixels.
     """
 
     def __init__(
@@ -2044,7 +2059,6 @@ class WaypointTrackingPID:
         self._speed_ctrl = None
 
     def _ensure_controllers(self):
-        import collections
         if self._turn_ctrl is None:
             KP, KI, KD, n = self._turn_params
             self._turn_ctrl = _SimplePID(KP, KI, KD, n)
@@ -2085,7 +2099,11 @@ class WaypointTrackingPID:
 
 
 class _SimplePID:
-    """Internal stateful PID used by WaypointTrackingPID."""
+    """Stateful PID of WaypointTrackingPID and TCPPIDControl.
+
+    The same as the PIDController of LAV and TCP: the average runs over all n
+    errors, which are 0 at the start of a route.
+    """
     def __init__(self, KP, KI, KD, n):
         import collections
         self.KP, self.KI, self.KD = KP, KI, KD
@@ -2103,6 +2121,8 @@ class EmergencyBrakeOverride:
 
     Handles: brake-prediction threshold, collision flag, max speed, and
     stuck-vehicle recovery (force-throttle after stop_counter exceeds a limit).
+    Ticks that the pipeline answered before this step ran count as standing: a
+    route begins with the car at rest.
     """
 
     def __init__(
@@ -2128,7 +2148,7 @@ class EmergencyBrakeOverride:
         self.stop_limit = stop_limit
         self.force_throttle = force_throttle
         self.force_frames = force_frames
-        self._stop_counter = 0
+        self._stop_counter = None
         self._force_move = 0
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -2149,6 +2169,8 @@ class EmergencyBrakeOverride:
         if speed * 3.6 > self.max_speed_kmh:
             throt = 0.0
 
+        if self._stop_counter is None:
+            self._stop_counter = int(context.get("global_step", 0))
         if speed < 0.1:
             self._stop_counter += 1
         else:
@@ -2166,7 +2188,88 @@ class EmergencyBrakeOverride:
         return context
 
 
-# ── LAV-specific model wrappers ───────────────────────────────────────────────
+# ── LAV-specific wrappers ─────────────────────────────────────────────────────
+
+class LAVRoutePlanner:
+    """Command and next route point from LAV's own two planners.
+
+    Takes the place of RoutePlannerNextCommand, which gives the command of the
+    route point ahead and drops it 4 m before that point, as the original
+    InterFuser and TCP agents do. LAV needs a turn's command while it drives
+    through the turn: its Waypointer takes over the command of a point 4.5 m
+    before the point and keeps it until the next one. Its RoutePlanner picks the
+    route point to aim for, at most 75 m ahead.
+
+    Mirrors lav_agent.py, "High-level commands": commands are counted from 0
+    (left, right, straight, follow, change left, change right), and a lane change
+    is taken as completed after 300 ticks in a row.
+
+    Writes:
+      - context[out_pos_key] = position in metres (north, east)
+      - context[out_wp_key] = route point to aim for, in the same coordinates
+      - context[out_cmd_key] = int
+    """
+
+    LANE_FOLLOW = 3
+    LANE_CHANGES = (4, 5)
+    LANE_CHANGE_TICKS = 300
+
+    def __init__(
+        self,
+        gps_key: str = "gps_raw",
+        out_pos_key: str = "pos",
+        out_wp_key: str = "next_waypoint",
+        out_cmd_key: str = "next_command",
+    ):
+        self.gps_key = gps_key
+        self.out_pos_key = out_pos_key
+        self.out_wp_key = out_wp_key
+        self.out_cmd_key = out_cmd_key
+        self._waypointer = None
+        self._planner = None
+        self._lane_change_counter = 0
+        self._lane_changed = None  # the completed lane change, while its command goes on
+
+    def _ensure_planners(self, agent: Any, gnss: Tuple[float, float, float]) -> None:
+        # On the first tick: the Leaderboard calls set_global_plan() after setup().
+        if self._planner is not None:
+            return
+        from team_code.lav.planner import RoutePlanner
+        from team_code.lav.waypointer import Waypointer
+
+        global_plan = getattr(agent, "_global_plan", None)
+        if global_plan is None:
+            raise RuntimeError("Global plan not set yet; LAVRoutePlanner needs set_global_plan()")
+        self._waypointer = Waypointer(global_plan, gnss, pop_lane_change=True)
+        self._planner = RoutePlanner(global_plan)
+
+    def _without_completed_lane_change(self, command: int) -> int:
+        if command not in self.LANE_CHANGES:
+            self._lane_change_counter = 0
+            self._lane_changed = None
+            return command
+        if self._lane_changed is not None and command != self._lane_changed:
+            self._lane_change_counter = 0
+        self._lane_change_counter += 1
+        self._lane_changed = command if self._lane_change_counter > self.LANE_CHANGE_TICKS else None
+        return self.LANE_FOLLOW if command == self._lane_changed else command
+
+    def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        lat, lon = (float(value) for value in context[self.gps_key][:2])
+        gnss = (lat, lon, 0.0)  # both planners ignore the height
+        self._ensure_planners(context["agent"], gnss)
+
+        _, _, option = self._waypointer.tick(gnss)
+        command = option.value - 1
+        if command < 0:  # VOID
+            command = self.LANE_FOLLOW
+        self._planner.run_step(gnss)
+
+        context[self.out_pos_key] = np.array(self._planner.latlon_to_xy(lat, lon))
+        context[self.out_wp_key] = np.array(self._planner.checkpoint)
+        context[self.out_cmd_key] = self._without_completed_lane_change(command)
+        return context
+
 
 class LAVRGBSegmentationRunner:
     """Run LAV's ERFNet segmentation model on a batch of camera images.
@@ -2217,10 +2320,10 @@ class LAVRGBSegmentationRunner:
 
 
 class LAVBrakePredictionRunner:
-    """Run LAV's cross-attention brake predictor.
+    """Run LAV's brake predictor.
 
     CAVEAT: wraps team_code.lav.models.rgb.RGBBrakePredictionModel — architecture
-    is LAV-specific (dual ResNet18 + 8-head cross-attention).
+    is LAV-specific (one ResNet18 for both pictures, 8-head attention for each).
 
     Concatenates in_keys images horizontally for the wide-view input; applies
     crop_tel_bottom row crop to the telephoto image. No per-pixel normalization
@@ -2411,9 +2514,6 @@ class LAVUniPlannerRunner:
         )
         self.device = device
         self._model = None
-        # Lane-change state machine (mirrors lav_agent.py lines 157-160, 301-312)
-        self._lane_change_counter = 0
-        self._lane_changed = None  # set to cmd value once counter exceeds threshold
 
     def _load(self):
         import torch
@@ -2437,21 +2537,10 @@ class LAVUniPlannerRunner:
         cmd = int(context[self.cmd_key])
         cmd = max(0, min(cmd, self.num_cmds - 1))
 
-        # Lane-change state machine: mirrors lav_agent.py lines 301-312.
-        # Hold lane-change commands for 300 frames before reverting to LANEFOLLOW (3).
-        if cmd in [4, 5]:
-            if self._lane_changed is not None and cmd != self._lane_changed:
-                self._lane_change_counter = 0
-            self._lane_change_counter += 1
-            self._lane_changed = cmd if self._lane_change_counter > 300 else None
-        else:
-            self._lane_change_counter = 0
-            self._lane_changed = None
-        if cmd == self._lane_changed:
-            cmd = 3  # revert to LANEFOLLOW once lane change is completed
-
         tp = np.asarray(context[self.target_point_key], dtype=np.float32).flatten()[:2]
-        nxps = torch.from_numpy(np.array([-tp[0], -tp[1]], dtype=np.float32)).to(self.device)
+        # lav_agent.py negates its target here, because its rotation is 180 degrees
+        # off. TargetPointFromNextWaypoint already gives LAV's frame.
+        nxps = torch.from_numpy(tp).to(self.device)
 
         with torch.no_grad():
             ego_plan, ego_cast, other_cast, other_cmds = self._model.infer(
@@ -2478,7 +2567,7 @@ class LAVCollisionCheck:
     """Check if any high-confidence other-vehicle trajectory intersects the ego plan.
 
     CAVEAT: input format (other_cast_locs, other_cast_cmds) is specific to
-    LAVUniPlannerRunner's output — trajectories are in pixel space, cmd scores
+    LAVUniPlannerRunner's output — trajectories are in metres, cmd scores
     are confidences in [0, 1].
 
     Mirrors lav_agent.py plan_collide() with configurable thresholds.

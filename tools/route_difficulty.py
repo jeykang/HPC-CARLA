@@ -13,7 +13,14 @@ _TYPE_WEIGHT = {'Scenario1': 1.0, 'Scenario3': 3.0, 'Scenario4': 2.0,
                 'Scenario7': 2.5, 'Scenario8': 3.5, 'Scenario9': 4.5, 'Scenario10': 2.0}
 
 
+class NoScenarios(ValueError):
+    """The scenario file names none for the town."""
+
+
 class DifficultyModel:
+    """`strict` refuses a route without scenarios; otherwise its scenario part is 0. A file
+    that is missing or damaged is an error in both cases."""
+
     def __init__(self, routes_dir, scenarios_dir, strict=False):
         self.routes_dir = Path(routes_dir)
         self.scenarios_dir = Path(scenarios_dir)
@@ -29,11 +36,11 @@ class DifficultyModel:
                 groups = json.load(src)['available_scenarios']
             scenarios = [s for group in groups for s in group.get(town, [])]
             if not scenarios:
-                raise ValueError(f"{annotation_file} has no scenarios for {town}")
+                raise NoScenarios(f"{annotation_file} has no scenarios for {town}")
             positions = {(round(float(e['transform']['x']), 1), round(float(e['transform']['y']), 1))
                          for s in scenarios for e in s['available_event_configurations']}
             if not positions:
-                raise ValueError(f"{annotation_file} has no triggers for {town}")
+                raise NoScenarios(f"{annotation_file} has no triggers for {town}")
             weight = sum(_TYPE_WEIGHT.get(s['scenario_type'], 2.0) for s in scenarios) / len(scenarios)
             self._towns[key] = positions, weight
         return self._towns[key]
@@ -57,7 +64,7 @@ class DifficultyModel:
                 continue
             try:
                 positions, weight = self._triggers(route.attrib['town'], annotation_file)
-            except (OSError, ValueError, KeyError):
+            except NoScenarios:
                 if self.strict:
                     raise
                 continue
@@ -69,19 +76,13 @@ class DifficultyModel:
 
     def route_terms(self, route_name):
         if route_name not in self._routes:
-            try:
-                self._routes[route_name] = self._measure(route_name)
-            except (OSError, ValueError, KeyError, ET.ParseError):
-                if self.strict:
-                    raise
-                self._routes[route_name] = 0.0, 0.0
+            self._routes[route_name] = self._measure(route_name)
         return self._routes[route_name]
 
     def waypoint_trigger_sites(self, route_name, route_id):
         """Approximate exposure from annotated sites near this episode's XML waypoints."""
         self.route_terms(route_name)
         return self._episode_sites.get((route_name, route_id))
-
 
     def route_difficulty(self, route_name):
         return self.route_terms(route_name)[0]

@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -7,13 +8,22 @@ import pytest
 from audit_support import ROOT, ROUTE
 
 
+# All that a test sees of the shell that the suite runs in. On a cluster some of the many
+# settings that the pipeline reads from the environment may be exported there.
+KEPT = re.compile(r"PATH|HOME|USER|LANG|TMPDIR|(LC_|LD_|PYTHON|PYTEST|CONDA|VIRTUAL_ENV)\w*")
+
+
+@pytest.fixture
+def clean_environment():
+    """Also undoes what the code under test sets: the launcher does so for its children."""
+    with patch.dict(os.environ, {k: v for k, v in os.environ.items() if KEPT.fullmatch(k)}, clear=True):
+        yield
+
+
 @pytest.fixture(autouse=True)
-def isolated_campaign(monkeypatch, tmp_path):
+def isolated_campaign(clean_environment, monkeypatch, tmp_path):
     for path in (ROOT, ROOT / "tools", ROOT / "leaderboard", ROOT / "scenario_runner"):
         monkeypatch.syspath_prepend(str(path))
-    for key in list(os.environ):
-        if key.startswith(("SLURM_", "SLURMD_", "CARLA_", "COVERAGE_", "EVAL_CMD_", "SMOKE_")):
-            monkeypatch.delenv(key)
     for key, value in {
         "PROJECT_ROOT": ROOT,
         "STATE_DIR": tmp_path / "state",
@@ -25,6 +35,11 @@ def isolated_campaign(monkeypatch, tmp_path):
         "SLURMD_NODENAME": "node-A",
     }.items():
         monkeypatch.setenv(key, str(value))
+    # The scheduler looks for evaluators on its CARLA port, 2000 by default. Tests
+    # must not see one that really runs there; test_busy_server.py uses its own port.
+    import manage_continuous
+
+    monkeypatch.setattr(manage_continuous, "evaluations_on_port", lambda port: {})
 
 
 @pytest.fixture
@@ -55,7 +70,7 @@ def agent_type():
     pytest.importorskip("numpy")
     dependencies = {
         "carla": MagicMock(),
-        "cv2": SimpleNamespace(imwrite=Mock(return_value=True)),
+        "cv2": SimpleNamespace(imencode=Mock(return_value=(True, b"png"))),
         "leaderboard.autoagents.autonomous_agent": SimpleNamespace(AutonomousAgent=object, Track=Mock()),
         "leaderboard.envs.sensor_interface": SimpleNamespace(
             CallBack=Mock(), OpenDriveMapReader=Mock(), SpeedometerReader=Mock(),

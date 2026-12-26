@@ -10,10 +10,12 @@
 #
 # What it does:
 #   Monitors whether new sensor data is still being written for the job that is
-#   currently running on THIS GPU. If nothing new appears for WATCHDOG_STALL
-#   seconds, it kills the stuck Leaderboard client and CARLA server for this
-#   GPU's port and writes the restart flag that persistent_carla_worker.sh
-#   already consumes, which brings up a fresh server and moves on.
+#   currently running on THIS GPU, to its dataset directory or to its stage on
+#   this node (sensor_stager.py), or the agent notes that it could not write any
+#   (consolidated_agent.py). If neither happens for WATCHDOG_STALL
+#   seconds, it writes the restart flag that persistent_carla_worker.sh
+#   already consumes and kills the stuck evaluation. The worker then brings
+#   up a fresh server and moves on.
 #
 # Why "data growth" instead of log timestamps:
 #   Long routes on big maps can be quiet in the logs for minutes while still
@@ -64,7 +66,9 @@ if (( collect_off )); then
 fi
 
 # Print "<SAVE_PATH><TAB><attempt id>" of the job currently running on THIS
-# node+GPU, or nothing. Path layout mirrors manage_continuous.py:
+# node+GPU, or nothing. A job whose worker died can still be listed as running
+# next to the current one, which is the one that started last. Path layout
+# mirrors manage_continuous.py:
 #   <DATASET>/<agent>/weather_<w>/map_<NN>/<route_stem>[_rep<NN>]
 _current_job() {
   python3 - "$QUEUE_FILE" "$NODE_NAME" "$GPU_ID" "$DATASET_DIR" <<'PY'
@@ -74,14 +78,12 @@ try:
     q = json.load(open(qf))
 except Exception:
     sys.exit(0)
-for j in q.get('jobs', []):
-    if j.get('status') != 'running':
-        continue
-    if str(j.get('node')) != node or str(j.get('gpu')) != str(gpu):
-        continue
+mine = [j for j in q.get('jobs', []) if j.get('status') == 'running'
+        and str(j.get('node')) == node and str(j.get('gpu')) == str(gpu)]
+for j in sorted(mine, key=lambda j: str(j.get('start_time') or ''))[-1:]:
     agent = str(j.get('agent', ''))
     route = str(j.get('route', ''))
-    stem = route[:-4] if route.endswith('.xml') else route
+    stem = os.path.splitext(os.path.basename(route))[0]
     try:    wlabel = "weather_%d" % int(j.get('weather', 0))
     except Exception: wlabel = "weather_%s" % j.get('weather', 0)
     try:    mlabel = "map_%02d" % int(j.get('town'))
@@ -91,16 +93,25 @@ for j in q.get('jobs', []):
         try:    path = "%s_rep%02d" % (path, int(j['repeat']))
         except Exception: pass
     print("%s\t%s" % (path, j.get('attempt_id') or ''))
-    break
 PY
 }
 
-# Count files under a directory (0 if missing).
-_count() { find "$1" -type f 2>/dev/null | wc -l | tr -d ' '; }
+STAGE_ROOT=${HPC_CARLA_STAGE_ROOT:-/dev/shm/hpc_carla_stage_$(id -u)}      # as node_stage_root() has it
+
+# What changes for as long as a job drives: the number of its files, and the time of
+# the agent's last note about a failed write. The frames that wait on the node to be
+# packed into a shard belong to the job, and with a full disk there may be nothing but
+# the notes. That is a storage failure and not a stalled drive.
+_progress() {
+  local name       # as _safe_name() in leaderboard/team_code/sensor_stager.py gives it
+  name=$(sed 's#^/*##; s#/*$##; s#/#__#g; s# #_#g' <<<"$1")
+  echo "$(find "$1" "$STAGE_ROOT/$name" -type f 2>/dev/null | wc -l)" \
+       "$(stat -c %Y "$STAGE_ROOT/.storage_errors/$name.json" 2>/dev/null)"
+}
 
 echo "[watchdog] start node=$NODE_NAME gpu=$GPU_ID rpc=$RPC_PORT interval=${WATCHDOG_INTERVAL}s stall=${WATCHDOG_STALL}s" | tee -a "$log"
 
-cur=""; cur_attempt=""; last_count=0; last_change=$(date +%s)
+cur=""; cur_attempt=""; last_seen=""; last_change=$(date +%s)
 while true; do
   sleep "$WATCHDOG_INTERVAL"
   info="$(_current_job)"
@@ -117,26 +128,33 @@ while true; do
   # away and the count starts again from almost nothing, so comparing against
   # the old attempt's count would read a healthy re-run as a stall.
   if [[ "$sp" != "$cur" || "$attempt" != "$cur_attempt" ]]; then
-    cur="$sp"; cur_attempt="$attempt"; last_count=$(_count "$sp"); last_change=$now; continue
+    cur="$sp"; cur_attempt="$attempt"; last_seen=$(_progress "$sp"); last_change=$now; continue
   fi
 
   # Any change is activity, a drop included (the directory was replaced).
-  cnt=$(_count "$sp")
-  if (( cnt != last_count )); then
-    last_count=$cnt; last_change=$now; continue
+  seen=$(_progress "$sp")
+  if [[ "$seen" != "$last_seen" ]]; then
+    last_seen=$seen; last_change=$now; continue
   fi
 
   # No new data since last_change.
   age=$(( now - last_change ))
   if (( age > WATCHDOG_STALL )); then
     echo "[watchdog] $(date -u +%FT%TZ) STALL: no new data for ${age}s on gpu${GPU_ID} (job dir: $sp) -> restarting CARLA" | tee -a "$log"
-    # Kill the stuck Leaderboard client and CARLA server for THIS GPU's port so
-    # the worker's `manage_continuous.py run` returns and re-ensures CARLA.
-    pkill -9 -f "leaderboard_evaluator.*--port[ =]${RPC_PORT}($|[^0-9])" 2>/dev/null || true
-    pkill -9 -f "carla-rpc-port=${RPC_PORT}($|[^0-9])" 2>/dev/null || true
-    # The flag makes the worker replace the server even if the kill above missed
-    # it and its port still answers (ensure --force); its text is the reason logged.
+    # The flag makes the worker replace the server even if its port still answers
+    # (ensure --force); its text is the reason logged. It has to be there when the
+    # worker's `manage_continuous.py run` returns.
     echo "watchdog: no new data for ${age}s" > "$STATE_DIR/restart/${NODE_NAME}_gpu${GPU_ID}.restart" || true
+    # Only the evaluation of this job is ended. The port does not say whose a process is:
+    # another campaign can have it by now.
+    python3 - "$PROJECT_ROOT" "$sp" <<'PY' 2>&1 | tee -a "$log"
+import sys
+sys.path.insert(0, sys.argv[1])
+from hpc_metrics import evaluators_of, kill_evaluators
+pids = sorted(evaluators_of(sys.argv[2]))
+kill_evaluators(pids)
+print("[watchdog] ended the evaluation, pid(s) %s" % pids if pids else "[watchdog] found no evaluation of this job")
+PY
     last_change=$(date +%s)
     sleep "$WATCHDOG_COOLDOWN"
   fi

@@ -23,7 +23,7 @@ if [ -f "${DEST}" ]; then
     exit 0
 fi
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d -p "${HERE}" .fetch.XXXXXX)"      # here, so that the last step is a rename
 trap 'rm -rf "${TMP}"' EXIT
 
 echo "[fetch_weights] downloading models bundle (~697 MB) via proxy ..."
@@ -32,6 +32,7 @@ curl -fSL --retry 3 -o "${TMP}/models.zip" "${URL}"
 
 echo "[fetch_weights] extracting cilrs/best_model.pth ..."
 # -j: flatten (drop the leading cilrs/ dir) so the file lands directly here.
-unzip -o -j "${TMP}/models.zip" 'cilrs/best_model.pth' -d "${HERE}"
+unzip -o -j "${TMP}/models.zip" 'cilrs/best_model.pth' -d "${TMP}"
+mv -f "${TMP}/best_model.pth" "${DEST}"
 
 echo "[fetch_weights] done -> ${DEST} ($(du -h "${DEST}" | cut -f1))"

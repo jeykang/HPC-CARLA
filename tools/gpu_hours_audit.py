@@ -8,19 +8,17 @@ wall-clock). This recomputes every number from the raw queue state with explicit
 definitions, so a caption can cite a defensible figure.
 
 Stdlib only. Run against the original-campaign backup (default) or any queue state:
-  python3 tools/gpu_hours_audit.py \
-      --queue collection_state/job_queue.prezerowsmoke_20260715.json \
-      --completed collection_state/completed_jobs.prezerowsmoke_20260715.json
+  python3 tools/gpu_hours_audit.py --queue collection_state/job_queue.json
+The attempts before the last one of each job come from the completed_jobs file beside the queue.
 """
-import argparse, json, statistics
+import argparse, collections, json, os, statistics, sys
 from datetime import datetime
 try:
-    from .attempt_history import attempt_key
+    from .attempt_history import archive_of, attempt_key
+    from .given_paths import file
 except ImportError:
-    from attempt_history import attempt_key
-
-CAP_S = 3600  # JOB_TIMEOUT
-
+    from attempt_history import archive_of, attempt_key
+    from given_paths import file
 
 def _load(p):
     d = json.load(open(p))
@@ -37,22 +35,28 @@ def _parse(s):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--queue", default="collection_state/job_queue.prezerowsmoke_20260715.json")
-    ap.add_argument("--completed", default="collection_state/completed_jobs.prezerowsmoke_20260715.json")
+    ap.add_argument("--completed", type=file, help="the campaign's finished attempts (default: completed_jobs.json "
+                    "beside job_queue.json, completed_jobs.<tag>.json beside job_queue.<tag>.json)")
     ap.add_argument("--boots", type=int, help="Observed successful boots for the supplied campaign")
+    ap.add_argument("--time-limit", type=int, default=int(os.environ.get("JOB_TIMEOUT_SEC") or 3600), metavar="SECONDS",
+                    help="time limit of the attempts that have none on record (default: $JOB_TIMEOUT_SEC or 3600)")
     a = ap.parse_args()
     if a.boots is not None and a.boots < 0:
         ap.error("--boots must be nonnegative")
 
+    if not os.path.exists(a.queue):
+        ap.error("%s does not exist: name the campaign's job_queue.json with --queue" % a.queue)
+
     q = _load(a.queue)
     byid = {attempt_key(j): j for j in q}
-    try:
-        for j in _load(a.completed):
+    completed = a.completed or archive_of(a.queue)
+    if os.path.exists(completed):
+        for j in _load(completed):
             byid[attempt_key(j)] = j
-    except FileNotFoundError:
-        pass
+    else:
+        print("NOTE: there is no %s: of each job only the last attempt is counted" % completed, file=sys.stderr)
     allj = list(byid.values())
 
-    import collections
     status = collections.Counter(j["status"] for j in q)
     term = [j for j in allj if j.get("status") in ("completed", "failed")]
 
@@ -60,26 +64,32 @@ def main():
     print("ATTEMPTS EXECUTED (terminal) = %d ; running = %d ; pending = %d"
           % (len(term), status.get("running", 0), status.get("pending", 0)))
 
-    # duration field (failed jobs carry it; completed are null)
+    # duration field (in July 2026 the failed jobs had it and the completed ones did not)
     durs = [j["duration"] for j in term if isinstance(j.get("duration"), (int, float))]
     if durs:
         print("\n'duration' field: present on %d/%d terminal attempts, "
               "mean=%.0fs median=%.0fs" % (len(durs), len(term),
                                            statistics.mean(durs), statistics.median(durs)))
 
-    # DEFENSIBLE active compute: per job = min(duration or span, CAP)
-    comp = []
+    # DEFENSIBLE active compute: per attempt = min(duration or span, time limit)
+    comp, died, limits = [], [], []
     for j in term:
-        d = j.get("duration")
+        d, limit = j.get("duration"), j.get("timeout_sec") or a.time_limit
+        s, e, seen = (_parse(j.get(key)) for key in ("start_time", "end_time", "reclaimed_at"))
+        limits.append(limit)
         if isinstance(d, (int, float)):
-            comp.append(min(d, CAP_S))
-        else:
-            s, e = _parse(j.get("start_time")), _parse(j.get("end_time"))
-            if s and e and e > s:
-                comp.append(min((e - s).total_seconds(), CAP_S))
-    print("\n>>> ACTIVE GPU-COMPUTE = %.1f GPU-h  (sum of observed attempt walltimes capped at 1h; "
-          "mean %.2f h/attempt over %d timed attempts; ceiling %d h)"
-          % (sum(comp) / 3600, (statistics.mean(comp) if comp else 0) / 3600, len(comp), len(term)))
+            comp.append(min(d, limit))
+        elif s and e and e > s:
+            comp.append(min((e - s).total_seconds(), limit))
+        elif s and seen and seen > s:
+            died.append(min((seen - s).total_seconds(), limit))
+    print("\n>>> ACTIVE GPU-COMPUTE = %.1f GPU-h  (sum of observed attempt walltimes capped at %s; "
+          "mean %.2f h/attempt over %d timed attempts; ceiling %.0f h)"
+          % (sum(comp) / 3600, " or ".join("%.3gh" % (limit / 3600) for limit in sorted(set(limits))) or "their limit",
+             (statistics.mean(comp) if comp else 0) / 3600, len(comp), sum(limits) / 3600))
+    if died:
+        print("    and at most %.1f GPU-h more in %d attempts whose worker died, so that their end is not known"
+              % (sum(died) / 3600, len(died)))
 
     # raw spans (the ~1006 occupancy proxy) + campaign wall-clock
     spans = []

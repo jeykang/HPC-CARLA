@@ -19,6 +19,12 @@ Everything below is driven by one script: [`run_cluster.sh`](run_cluster.sh).
   ```bash
   singularity build carla_official.sif carla_official_u2004.def
   ```
+- **Town06, Town07 and Town10HD**, which this image lacks, although the default set of routes includes
+  them. Install CARLA's additional maps in the image first, as
+  [*Additional towns*](../README.md#additional-towns) in the README describes. **Do not copy only their `Maps`
+  folder:** Town07 then has no roads, and every route in it scores 0. The other two very probably crash the
+  simulator while it loads them. Without these towns the campaign runs, and the jobs in them fail within a
+  minute, as `map`.
 - **Agent weights** — fetched automatically from the published model sources by each
   agent's fetch script during setup. For an offline installation or an expired
   public link, set `TCP_WEIGHTS_SOURCE` or `INTERFUSER_WEIGHTS_SOURCE` to a
@@ -43,6 +49,7 @@ section for your cluster:
 | `SLURM_TIME` | walltime (e.g. `48:00:00`) |
 | `SLURM_PARTITION` / `SLURM_ACCOUNT` / `SLURM_QOS` | your scheduler's requirements (leave `""` if not needed) |
 | `SLURM_NODELIST` | pin specific nodes, or `""` to let SLURM choose |
+| `SLURM_EXTRA` | any other `sbatch` options, one per entry: `(--constraint=l40s --reservation=mine)` |
 | `CARLA_SIF` | path to the image if not at the repo root |
 
 **Keep `AGENTS` and `ROUTES_KIND` at their defaults** (`tcp interfuser cilrs neat
@@ -67,8 +74,14 @@ comparison fair.
 > the same way, and the worker log says so.
 >
 > **`--gres` vs `--gpus-per-node`:** the CLI emits `--gpus-per-node=N`. If your SLURM
-> only accepts `--gres=gpu:N`, add it via `--slurm-extra` in `_slurm_args`, or use the
-> hand-written [`example_slurm_job.sh`](example_slurm_job.sh) as a template.
+> only accepts `--gres=gpu:N`, put `"--gres=gpu:$SLURM_GPUS_PER_NODE"` into `SLURM_EXTRA`
+> (for `continuous_cli.py start`: `--slurm-extra=--gres=gpu:8`). It then replaces the
+> `--gpus-per-node` line. The same goes for a GPU type: `"--gres=gpu:a100:4"` or
+> `"--gpus-per-node=a100:4"`, with the number from the block.
+>
+> **From inside an interactive job** (`salloc`, `srun --pty bash`) the script ignores the
+> variables `SLURM_NODELIST` and `SLURM_GPUS_PER_NODE`, because SLURM sets them to what that
+> job has. Set them in the block instead.
 
 ---
 
@@ -129,7 +142,8 @@ found and which pause is in force. The settings are read where `start` is typed:
 - `FS_PREFLIGHT=off` skips the check.
 - `FS_PREFLIGHT=strict` stops the job before any worker starts (exit status 78) when the lock
   failed, when the second run still showed stale reads with the pause, or when the pause could
-  not be stored. Without it the check never stops a job, also not when the check itself fails.
+  not be stored or is overridden by a shorter `STATE_FS_SETTLE_SEC`. Without it the check never
+  stops a job, also not when the check itself fails.
 - `STATE_FS_SETTLE_SEC`, when set, takes precedence over the stored pause (`0` turns it off).
   To drop a stored pause, delete `fs_settle.json`: a later clean check keeps it.
 
@@ -146,9 +160,9 @@ is stored.
 python3 tools/fs_preflight.py --state-dir collection_state --nodes 2
 ```
 
-**This check has not run on a cluster.** Its tests use a stand-in for `srun` that starts every
-node's tasks on one host. After the first multi-node job, read the `[fs-check]` lines at the
-top of the job's output file.
+**This check has not run on a cluster's shared filesystem.** With the real SLURM 23.11.4 it worked on
+two simulated nodes that shared the disk of one computer. After the first multi-node job, read the
+`[fs-check]` lines at the top of the job's output file.
 
 **If `stale_reads` is not 0**, a node that takes the lock right after another node's update
 can still open the queue as it was before that update. `longest_stale_ms` says how long
@@ -212,23 +226,31 @@ Finished jobs stay finished, and jobs that were cut off mid-run are put back in 
 queue. Do **not** use `run` for this: `run` builds a fresh queue, so every job would be
 scheduled again.
 
-**If a run ends early.** A worker whose jobs fail within seconds (a container that does
-not start, a GPU that cannot be used) pauses and, after about 45 minutes of that, stops.
-Once no worker is left on any node while jobs are still pending, the coordinator ends the
-allocation and leaves the queue as it is. The reason is in `logs/worker_<node>_gpu<N>.log`,
-and `python3 continuous_cli.py status` shows those GPUs as `degraded` or `failed`. Fix the
-cause, then `resume`.
+**If a run ends early.** A worker whose jobs fail within seconds or drive no route (a
+container that does not start, a GPU that cannot be used) pauses and, after about 45
+minutes of that, stops. A GPU on which no CARLA server starts is parked: its worker tries
+again every five minutes, and after 45 minutes (`PARK_GIVE_UP_SEC=2700`) it counts as gone
+too. So does one whose servers start but die before each job, once its worker has paused as
+above. Once no worker of any node can take a job while jobs are still pending, the
+coordinator ends the allocation and leaves the queue as it is. The reason is in
+`logs/worker_<node>_gpu<N>.log`, and `python3 continuous_cli.py status` shows those GPUs as
+`degraded`, `parked` or `failed`. Fix the cause, then `resume`.
+
+**If other people's jobs run on your nodes.** Servers use the ports from
+`BASE_RPC_PORT=2000` upwards. A GPU whose port belongs to another campaign or program is
+parked, and the worker log says so; nothing of theirs is stopped. Export another
+`BASE_RPC_PORT` (3000, for instance) before `run` or `resume`.
 
 ---
 
 ## 4. Export & compare
 
 **What you're actually collecting.** Each route *file* is a **suite** of many short
-routes (a `_tiny` file can hold 300–450), run in sequence and **checkpointed per
-route**. On unstable hardware a server may crash after a handful of routes, so whole
-*files* rarely finish — but every route completed before that is saved. **The metric
-is per-route, not per-file.** `tools/harvest_results.py` pulls those per-route scores
-out of every job's `results.json` (including crashed/timed-out files), so your real
+routes (a `_tiny` file holds 117 to 442, many of them repeats of each other), run in
+sequence and **checkpointed per route**. A job can end before its file is finished, at its
+time limit or because its server crashed, but every route completed before that is saved.
+**The metric is per-route, not per-file.** `tools/harvest_results.py` pulls those per-route
+scores out of every job's `results.json` (including crashed/timed-out files), so your real
 yield is the **route-eval count** — far higher than the queue's "completed jobs"
 number. Track that, not file-completions.
 
@@ -248,11 +270,14 @@ A100-vs-your-cluster comparison.
 
 ## 5. What to expect on L40S vs A100 (the interesting part)
 
+*(Written before the L40S campaigns; what they showed is in
+[`README.md`](../README.md#l40s-cross-hardware-run).)*
+
 | Dimension | A100 (baseline) | L40S (expected) |
 |---|---|---|
 | **CARLA server stability** | intermittent `Signal 11` at GL init; the resilience layer (kill/health-check/park) fires often | RTX rasteriser → should boot & render cleanly; parks/restarts rarely if ever |
 | **Throughput** | sim ~8–12× slower than real-time; low route-evals/GPU-hr | should be markedly faster |
-| **Routes completed per file** | a few before a server crash → whole files rarely finish; the harvester recovers the per-route data | a stable server can run whole suites → many more route-evals, and actual full-file completions |
+| **Routes completed per file** | whole files rarely finished, mostly because the stall watchdog ended jobs that were still working (corrected on 2026-11-22), partly because of server crashes; the harvester recovers the per-route data | a stable server can run whole suites → many more route-evals, and actual full-file completions |
 | **`LAV`** | crashes the server on `load_world` → excluded | may run — add `lav` to `AGENTS` to test (a real comparison finding) |
 | **Agent driving scores** | the baseline `score_composed` per agent/route/weather | should be *similar* (agent skill is hardware-independent); large divergence would flag a rendering-timing artifact worth investigating |
 

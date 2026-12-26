@@ -119,7 +119,7 @@ class CarlaMVDetDataset(BaseIODataset):
         self.route_frames = []
 
         dataset_indexs = self._load_text(os.path.join(root, 'dataset_index.txt')).split('\n')
-        pattern = re.compile('weather-(\d+).*town(\d\d)')
+        pattern = re.compile(r'weather-(\d+).*town(\d\d)')
         for line in dataset_indexs:
             if len(line.split()) != 2:
                 continue

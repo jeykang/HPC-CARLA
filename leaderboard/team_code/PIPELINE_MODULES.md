@@ -2,8 +2,12 @@
 
 All agents in this repo run through `ConsolidatedAgent` in one of two modes:
 
-- **Legacy mode** — delegates to an original agent class unchanged (e.g. the original `lav_agent.py`).
+- **Legacy mode** — delegates to an original agent class unchanged (e.g. the original `lav_agent.py`),
+  named in an `agent_config:` block. The class brings its own sensors, so such a config has neither
+  `sensors:` nor `pipeline:`. The headers of `tcp.yaml`, `lav.yaml` and `interfuser.yaml` show the block.
 - **Pipeline mode** — runs a list of modular classes defined in a YAML `pipeline:` block.
+
+[`configs/template.yaml.dev`](configs/template.yaml.dev) lists every key a config can have.
 
 This document covers pipeline mode. Each module implements `run(context) -> context`. The context
 dict flows through the list in order; modules read and write named keys. The final module must
@@ -15,6 +19,11 @@ write `context['control']`.
 - `dict` with keys `steer`, `acc` (acc ≥ 0 → throttle, acc < 0 → brake)
 - `tuple/list` of length 3
 
+The values are clamped to their ranges and otherwise reach the car as they are, also when throttle
+and brake are both positive. `ClampControl` with `zero_throttle_when_braking_over: 0` rules that out.
+A control of which any part is not a number (NaN) is replaced by a full stop, and the log says so. Until
+2026-12-24 it was given to the simulator.
+
 **Fixed context keys injected before pipeline runs:**
 
 | Key | Type | Description |
@@ -22,9 +31,29 @@ write `context['control']`.
 | `input_data` | dict | Raw Leaderboard sensor dict `{sensor_id: (frame, raw)}` |
 | `timestamp` | float | Simulation timestamp |
 | `global_step` | int | Step counter (0-based) |
-| `last_control` | carla.VehicleControl | Previous step's output control |
+| `last_control` | carla.VehicleControl | The control the pipeline gave on the previous tick, before extensions and clamping. `None` on the first tick |
 | `config` | dict | Parsed YAML config |
 | `agent` | ConsolidatedAgent | Agent instance (carries `_global_plan`) |
+
+---
+
+## Sensors
+
+A pipeline config lists its sensors under `sensors:`. Every entry has a `type` and an `id`:
+
+| Type | Has to be given | If left out |
+|------|-----------------|-------------|
+| `sensor.camera.rgb` | `x`, `y`, `z` | `width: 800`, `height: 600`, `fov: 90` |
+| `sensor.lidar.ray_cast` | `x`, `y`, `z` | the Leaderboard's LiDAR: 64 channels, 85 m, 600,000 points per second, 10 Hz, +10° to −30° |
+| `sensor.other.radar` | `x`, `y`, `z`, `fov` | |
+| `sensor.other.gnss`, `sensor.other.imu`, `sensor.speedometer` | | |
+
+`roll`, `pitch` and `yaw`, and the position of the last three, are 0 when they are left out. A LiDAR also
+takes `channels`, `range`, `points_per_second`, `rotation_frequency`, `upper_fov`, `lower_fov`,
+`atmosphere_attenuation_rate` and the three `dropoff_*` settings of CARLA. A setting the sensor does not
+have, a missing one, or one that is not a number stops the agent at start-up. Until 2026-12-24 a misspelled
+setting was ignored, and a missing one surfaced in the simulator, where the route counted as a crash of
+the simulator.
 
 ---
 
@@ -51,8 +80,9 @@ Extract GNSS lat/lon (or x/y) into a 2-vector.
 ### `ExtractCompass`
 Extract compass heading (radians) from the IMU sensor (last element of the IMU array).
 
-- **Args**: `sensor_id='imu'`, `out_key='compass'`
-- **Writes**: `context[out_key]` — `float`
+- **Args**: `sensor_id='imu'`, `out_key='compass'`, `nan_as_zero=True`
+- **Writes**: `context[out_key]` — `float`. The simulator gives NaN for some frames; it becomes 0, as in
+  the reference agents of TCP and InterFuser, unless `nan_as_zero` is false.
 
 ### `ExtractLidarXYZ`
 Extract a LiDAR point cloud and keep the first `num_cols` columns.
@@ -85,8 +115,11 @@ Convert absolute next waypoint + current pose into a vehicle-frame target point.
 $$\text{target} = R^T(\theta)\,(wp - pos), \quad \theta = \text{compass} + \pi/2$$
 
 - **Args**: `pos_key='pos'`, `compass_key='compass'`, `next_waypoint_key='next_waypoint'`,
-  `out_key='target_point'`
-- **Writes**: `context[out_key]` — `np.ndarray (2,)` in vehicle-frame metres
+  `out_key='target_point'`, `nan_as_zero=True`
+- A compass that is NaN counts as 0. With `nan_as_zero=False` the target is NaN, which LAV needs: its
+  reference agent then has no plan and lets the car roll.
+- **Writes**: `context[out_key]` — `np.ndarray (2,)` in vehicle-frame metres, x to the right and
+  y **backwards**: a point 20 m ahead is `(0, -20)`
 
 ---
 
@@ -96,8 +129,13 @@ $$\text{target} = R^T(\theta)\,(wp - pos), \quad \theta = \text{compass} + \pi/2
 Convert an HxWxC numpy image to a (1, C, H, W) float32 CUDA tensor with optional resize, crop, and ImageNet normalisation.
 
 - **Args**: `in_key`, `out_key=None` (defaults to `in_key`), `device='cuda'`, `divide_by_255=True`,
-  `mean=None`, `std=None`, `add_batch_dim=True`, `resize_wh=None`, `center_crop=None`
+  `mean=None`, `std=None`, `add_batch_dim=True`, `resize_wh=None`, `center_crop=None`,
+  `resample='bilinear'`
 - **Writes**: `context[out_key]` — `torch.Tensor (1, C, H, W)` float32
+
+`resample` names the filter for `resize_wh` (`bilinear`, `bicubic`, `nearest`, ...). An agent whose own
+code calls PIL's `resize` without a filter, like InterFuser's, needs `bicubic`, PIL's default. When the
+crop's margin is odd, the crop is rounded as in torchvision's `CenterCrop`.
 
 ### `HorizontalCameraConcat`
 Concatenate multiple camera images horizontally (along axis 1) into one wide array.
@@ -139,15 +177,30 @@ Default bounds match LAV's `preprocess()` ego-body footprint.
 - **Writes**: `context[out_key]` — filtered point cloud `np.ndarray (N', num_cols)`
 
 ### `EKFEgoLocalizer`
-Kinematic bicycle model EKF fusing GPS, compass, and vehicle speed. Outputs the previous-step
-corrected pose (used for LiDAR ego-motion compensation) and updates internal state for the next
-tick.
+Kinematic bicycle model EKF fusing GPS, compass, and vehicle speed. Outputs the pose before the
+current tick's measurements (used for LiDAR ego-motion compensation), as in the reference agent. That
+agent updates its filter at the end of a tick, with the steering the tick has decided on. The step only
+learns that steering on the next tick, from `last_control`, and makes up for the update then. The first
+tick only sets the filter to the GPS position.
+
+Use only the difference between two ticks, not the position itself. LAV's filter moves the pose in CARLA's
+axes. It starts from the GPS fix, though, which has other axes, and is corrected by it with a weight of
+0.0006.
 
 - **Args**: `gps_key='gps_raw'`, `compass_key='compass'`, `speed_key='speed'`,
-  `last_control_key='control'`, `out_pos_key='ekf_pos'`, `out_compass_key='ekf_compass'`,
+  `last_control_key='last_control'`, `out_pos_key='ekf_pos'`, `out_compass_key='ekf_compass'`,
   `lf=1.477531`, `lr=1.3936`, `gnss_noise=5e-6`, `compass_noise=1e-7`,
   `max_steer_angle=70.0`, `freq=20.0`
 - **Writes**: `context[out_pos_key]` `(x, y)`, `context[out_compass_key]` float radians
+
+### `LidarWithPreviousTick`
+Append the previous tick's LiDAR points to the current ones. At 10 turns and 20 ticks a second, one tick
+holds half a turn. Put this step before the ones that filter and paint the points: LAV projects its
+current camera images on both halves.
+
+- **Args**: `lidar_key='lidar_raw'`, `out_key='lidar_two_ticks'`
+- **Writes**: `context[out_key]` — `np.ndarray (N + N_previous, num_cols)`; only the current points on
+  the first tick it runs
 
 ### `PointPaintingModule`
 Project LiDAR points onto semantic segmentation maps from multiple cameras and append the painted
@@ -164,18 +217,18 @@ temporal encoding of length `num_frame_stack + 1` to each frame's features, then
 retained frames into a single array.
 
 - **Args**: `lidar_key='lidar_fused'`, `pos_key='ekf_pos'`, `compass_key='ekf_compass'`,
-  `out_key='lidar_stacked'`, `num_frame_stack=2`, `gap=5`, `concat_with_prev=True`
+  `out_key='lidar_stacked'`, `num_frame_stack=2`, `gap=5`
 - **Writes**: `context[out_key]` — `np.ndarray (N_all, feat_dim)` float32
 
 ### `BEVHeatmapNMS`
 Non-maximum suppression on Bird's-Eye-View heatmaps from `LAVLiDARModelRunner`. Returns detections
-as a list-of-lists `[[vehicles...], [pedestrians...]]` where each detection is `(x, y, w, h, cos, sin)`
-in BEV pixel coordinates.
+as a list-of-lists `[[pedestrians...], [vehicles...]]` where each detection is `(x, y, w, h, cos, sin)`
+in BEV pixel coordinates; `w` and `h` are half the sides of the box on the ground.
 
 Filters applied (replicating `lav_agent.det_inference` exactly):
 - Ego-proximity filter: removes peaks within `ego_filter_radius` pixels of `(ego_pixel_x, ego_pixel_y)`
-- Size filter: `(i==1 and w < 0.1*ppm) or h < 0.2*ppm` — removes tiny-footprint pedestrians AND
-  any detection with unrealistically small height regardless of class.
+- Size filter: `(i==1 and w < 0.1*ppm) or h < 0.2*ppm` — removes vehicles whose `w` is below 0.1 m and
+  detections of either class whose `h` is below 0.2 m.
 
 - **Args**: `heatmaps_key`, `sizemaps_key`, `orimaps_key`, `out_key='lav_detections'`,
   `kernel_size=7`, `min_score=0.1`, `max_det=15`, `pixels_per_meter=4.0`,
@@ -213,7 +266,12 @@ Mirrors `lav_agent.pid_control()`.
 Clamp and sanitise a control dict in-place.
 
 - **Args**: `control_key='control'`, `steer_clip=1.0`, `throttle_clip=1.0`, `brake_clip=1.0`,
-  `zero_throttle_when_braking_over=0.5`, `brake_wins_over_throttle=True`
+  `zero_throttle_when_braking_over=0.5`, `zero_brake_when_throttle_larger=True`
+- First, unless `zero_brake_when_throttle_larger` is false, a throttle larger than the brake sets the
+  brake to 0, however strong it is. Then a brake above `zero_throttle_when_braking_over` sets the
+  throttle to 0.
+  (The second option was called `brake_wins_over_throttle` until 2026-12-24, which is the opposite of
+  what it does. The old name is refused.)
 
 ### `BlendControls`
 Blend two control dicts: `out = alpha*a + (1-alpha)*b`.
@@ -246,35 +304,38 @@ Derive a control action from the Beta-distribution head of TCP.
 
 `mu_branches` and `sigma_branches` are Softplus outputs (range (0,∞)) — they are the α and β
 parameters directly, not mean/sigma. Implements `_get_action_beta` from the original model: mode
-`= (α-1)/(α+β-2)` when both > 1, scaled to [-1, 1].
+`= (α-1)/(α+β-2)` when both > 1, scaled to [-1, 1]. Throttle and brake are passed on as they are;
+`TCPBlendControl` limits the result.
 
-- **Args**: `pred_key='tcp_pred'`, `out_key='ctrl_ctrl'`, `brake_speed=0.4`,
-  `brake_ratio=1.1`, `clip_delta=0.25`, `max_throttle=0.75`
+- **Args**: `pred_key='tcp_pred'`, `out_key='ctrl_ctrl'`
 - **Writes**: `context[out_key]` — `{steer, throttle, brake}` dict
 
 ### `TCPPIDControl`
 PID control on TCP's predicted waypoints. Faithful reimplementation of `TCP.control_pid()`,
 including the three-angle outlier-rejection logic that suppresses noisy waypoints on straight roads
-by falling back to the GPS-derived angle.
+by falling back to the GPS-derived angle. Both controllers average over their whole window from the
+first tick on, with zeros for the ticks before, as the original's do.
 
 - **Args**: `pred_key='tcp_pred'`, `speed_key='speed'`, `target_point_key='target_point'`,
   `out_key='ctrl_traj'`, `aim_dist=4.0`, `angle_thresh=0.3`, `dist_thresh=10.0`,
   `brake_speed=0.4`, `brake_ratio=1.1`, `clip_delta=0.25`, `max_throttle=0.75`,
-  `turn_KP=1.25`, `turn_KI=0.75`, `turn_KD=0.3`, `turn_n=40`,
+  `turn_KP=0.75`, `turn_KI=0.75`, `turn_KD=0.3`, `turn_n=40`,
   `speed_KP=5.0`, `speed_KI=0.5`, `speed_KD=1.0`, `speed_n=40`
 - **Writes**: `context[out_key]` — `{steer, throttle, brake}` dict
 
 ### `TurningStatusDetector`
 Classify the current driving situation as turning (1) or straight (0) using a rolling window of
-the previous control's steer magnitude.
+the previous control's steer magnitude: turning when more than `count_thresh` of the last `window`
+ticks steered by more than `threshold`.
 
-- **Args**: `last_control_key='control'`, `out_key='turning_status'`, `window=20`,
+- **Args**: `last_control_key='last_control'`, `out_key='turning_status'`, `window=20`,
   `threshold=0.1`, `count_thresh=10`
 - **Writes**: `context[out_key]` — `int` (0 or 1)
 
 ### `TCPBlendControl`
 Blend the Beta-distribution control and the PID-trajectory control based on turning status.
-Straight: 0.3×Beta + 0.7×PID. Turning: 0.7×Beta + 0.3×PID. Clamps all outputs to valid ranges.
+Straight: 0.3×Beta + 0.7×PID. Turning: 0.7×Beta + 0.3×PID. The throttle is limited to 0.75 and dropped
+when the brake exceeds 0.5.
 
 - **Args**: `ctrl_key='ctrl_ctrl'`, `traj_key='ctrl_traj'`, `status_key='turning_status'`,
   `out_key='control'`
@@ -285,8 +346,27 @@ Straight: 0.3×Beta + 0.7×PID. Turning: 0.7×Beta + 0.3×PID. Clamps all output
 ## LAV-specific Modules
 
 These modules implement the [LAV](https://github.com/dotchen/LAV) agent's inference pipeline:
-segmentation → point painting → temporal LiDAR accumulation → PointPillar detection →
-UniPlanner trajectory → collision check → PID control.
+route planning → segmentation → point painting → temporal LiDAR accumulation → PointPillar
+detection → UniPlanner trajectory → collision check → PID control.
+
+### `LAVRoutePlanner`
+Give LAV its command and the route point to aim for, from LAV's own two planners. It takes the place
+of `RoutePlannerNextCommand`, which gives the command of the point ahead and drops it 4 m before
+that point: the command of a turn is then over before the turn begins. LAV's `Waypointer` takes the
+command over 4.5 m before the turn and keeps it to the end. Its `RoutePlanner` picks a route point at
+most 75 m ahead; `TargetPointFromNextWaypoint` turns that point into the target.
+
+A lane change (4 or 5) is taken as completed after 300 ticks in a row and becomes lane-follow, for
+the network and the controller alike, as in the reference agent.
+
+- **Args**: `gps_key='gps_raw'`, `out_pos_key='pos'`, `out_wp_key='next_waypoint'`,
+  `out_cmd_key='next_command'`
+- **Reads**: `context['agent']._global_plan`
+- **Writes**:
+  - `context[out_pos_key]` — position in metres `(north, east)`
+  - `context[out_wp_key]` — route point to aim for, same coordinates
+  - `context[out_cmd_key]` — int command, counted from 0 (0=Left, 1=Right, 2=Straight,
+    3=LaneFollow, 4=ChangeLeft, 5=ChangeRight)
 
 ### `LAVRGBSegmentationRunner`
 Run LAV's ERFNet semantic segmentation model on a batch of camera images. Lazy-loads on first call.
@@ -296,8 +376,8 @@ Run LAV's ERFNet semantic segmentation model on a batch of camera images. Lazy-l
 - **Writes**: `context[out_key]` — `np.ndarray (N_cams, C_seg, H, W)` float32
 
 ### `LAVBrakePredictionRunner`
-Run LAV's cross-attention brake prediction model (dual ResNet18 + attention) on concatenated wide
-and telephoto RGB. Lazy-loads on first call.
+Run LAV's brake prediction model on the wide and the telephoto RGB picture: one ResNet-18 for both, and an
+attention layer with a learned query for each. Lazy-loads on first call.
 
 - **Args**: `checkpoint_path`, `wide_key='rgb_wide_raw'`, `tel_key='rgb_tel_raw'`,
   `out_key='brake_pred'`, `crop_tel_bottom=96`, `device='cuda'`
@@ -321,9 +401,9 @@ painted(4) + time_one_hot(3) = 11, so `num_input = 16`.
 
 ### `LAVUniPlannerRunner`
 Run LAV's GRU-based multi-command UniPlanner. Produces an ego trajectory, cast (predicted future)
-locations for other agents, and their predicted commands. Handles the lane-change state machine:
-a lane-change command (4 or 5) takes effect immediately and reverts to lane-follow after 300 consecutive frames, matching the
-reference agent.
+locations for other agents, and their predicted commands. Expects commands counted from 0
+(`LAVRoutePlanner`) and the target as `TargetPointFromNextWaypoint` writes it. During a lane change
+(command 4 or 5) the cast trajectory takes the place of the plan, as in the reference agent.
 
 - **Args**: `checkpoint_path`, `bev_checkpoint_path`, `features_key='lav_features'`,
   `detections_key='lav_detections'`, `cmd_key='next_command'`,
@@ -346,7 +426,8 @@ within a distance threshold. Outputs a boolean collision flag used by `Emergency
 
 ### `EmergencyBrakeOverride`
 Apply safety overrides on top of a base control output: brake on collision flag, cap max speed,
-recover from prolonged stops.
+recover from prolonged stops. Ticks that the pipeline answered before this step first ran
+(`WarmupAndFrameSkip`) count as standing.
 
 - **Args**: `control_key='control_base'`, `brake_pred_key='brake_pred'`,
   `collision_key='lav_collision'`, `speed_key='speed'`, `out_key='control'`,
@@ -370,7 +451,8 @@ Unpack the 6-element tuple output of the `interfuser_baseline` forward pass into
 
 ### `TrafficMetaTracker`
 Apply InterFuser's agent Tracker to spatially-stabilise object detections, then apply exponential
-moving average smoothing. Updates every `update_every_n` steps (skips updates during warmup).
+moving average smoothing. Updates on every step during the first `warmup_always_update` steps, then on
+every `update_every_n`-th; in between it gives out the last result.
 
 - **Args**: `traffic_meta_key='traffic_meta_raw'`, `gps_key='pos'`, `compass_key='compass'`,
   `out_key='traffic_meta'`, `momentum=0.0`, `update_every_n=2`, `warmup_always_update=4`
@@ -383,7 +465,7 @@ for use in the modular pipeline.
   `traffic_meta_key`, `out_key='control'`, `turn_KP=1.25`, `turn_KI=0.75`, `turn_KD=0.3`,
   `turn_n=40`, `speed_KP=5.0`, `speed_KI=0.5`, `speed_KD=1.0`, `speed_n=40`,
   `max_throttle=0.75`, `brake_speed=0.1`, `brake_ratio=1.1`, `clip_delta=0.35`,
-  `max_speed=5.0`, `detect_threshold=0.04`
+  `max_speed=5.0`, `collision_buffer=(2.5, 1.2)`, `detect_threshold=0.04`
 
 ---
 
@@ -405,6 +487,11 @@ fully YAML-driven inference pipelines without writing any Python.
   - Runtime: `device='cuda'`, `eval_mode=True`, `strict=False`, `no_grad=True`
   - Wiring: `inputs` (dict mapping model kwarg name → context key)
   - Outputs: `output_key` (store whole output) or `output_map` (map output dict keys to context keys)
+- **A checkpoint that does not fit.** With `strict: true` any difference between the checkpoint and the
+  model is an error. With `strict: false` the model's entries that the checkpoint lacks keep their random
+  start values, and the log lists how many and which. A checkpoint that has nothing for the model at all
+  is an error in either case; the usual reason is a prefix such as `module.`, which `checkpoint_prefix_strip`
+  removes. `TCPModelRunner` follows the same rules.
 
 ---
 
@@ -413,9 +500,18 @@ fully YAML-driven inference pipelines without writing any Python.
 ### `WarmupAndFrameSkip`
 Optionally short-circuit the rest of the pipeline for a warmup period or on every-N-steps
 frame-skipping. Sets `context['control']` to a hold value and sets `context[stop_key] = True`,
-which causes `PipelineEngine` to stop processing the remaining modules for that tick.
+which causes `PipelineEngine` to stop processing the remaining modules for that tick. The steps before it
+run on every tick, so its place in the list decides what a skipped tick still updates.
 
 - **Args**: `warmup_steps=0`, `every_n=1`, `warmup_control=None`, `stop_key='__pipeline_stop__'`
+
+### `HoldControl`
+Pass on a new control only every `every_n`-th tick and repeat it in between; during the first
+`warmup_steps` ticks every control is passed on. Unlike `WarmupAndFrameSkip` it leaves nothing out: as the
+last step it lets networks, trackers and controllers run on every tick and replaces only the result.
+InterFuser drives this way (`every_n: 2`, `warmup_steps: 5`).
+
+- **Args**: `every_n=2`, `warmup_steps=0`, `control_key='control'`
 
 ---
 
@@ -425,7 +521,8 @@ which causes `PipelineEngine` to stop processing the remaining modules for that 
 Convert `next_command` to a one-hot float32 vector (1-based by default, 6-way).
 
 - **Args**: `cmd_key='next_command'`, `out_key='cmd_one_hot'`, `num_cmds=6`,
-  `one_based=True`, `clamp=True`, `negative_to=4`
+  `one_based=True`, `clamp=True`, `negative_to=4` (the command that a negative one, `VOID`, counts as:
+  4 in TCP's code, 5 in InterFuser's)
 
 ### `NormalizeScalar`
 Normalize a scalar: `out = float(in) / denom`.
@@ -543,7 +640,11 @@ python3 continuous_cli.py new-agent myagent          # scaffold a starter config
 `validate-config` hard-fails on malformed shape, a missing `module`/`class`, bad
 `args`, or a step whose class doesn't exist in its module (catching typos before
 a cluster round-trip), and prints each step with its args so the key flow is
-reviewable. The same checks run in CI via `tests/test_config_schema.py`.
+reviewable. It checks `extensions:` the same way, and each sensor by the rules
+[above](#sensors) and by the Leaderboard's limits: how many of a type, no id twice, no
+map on this track. A legacy config is valid if its files exist and hold the class it
+names. Top-level keys that nothing reads are listed, without failing the check.
+`tests/test_config_schema.py` runs the same checks on every config.
 
 A step's `args` are passed to its class's constructor by name and have to match it.
 An argument the constructor does not declare (a misspelled name, for instance) or a

@@ -71,10 +71,12 @@ def test_actual_weight_fetch_scripts_install_from_local_mirror(tmp_path, agent, 
             archive.writestr("fixture/data.pkl", name)
     source = mirror if agent == "lav" else mirror / names[0]
     env = dict(os.environ, **{agent.upper() + "_WEIGHTS_SOURCE": str(source)})
-    subprocess.run(["bash", str(target / "fetch_weights.sh")], check=True, env=env)
+    subprocess.run(["bash", "-c", f"umask 022; bash {target}/fetch_weights.sh"], check=True, env=env)
     for name in names:
         path = target / "weights" / name if agent == "lav" else target / name
         assert path.read_bytes() == (mirror / name).read_bytes()
+        # Nobody but the one who had fetched them could load the weights.
+        assert path.stat().st_mode & 0o777 == 0o644
 
 
 def test_ratio_report_requires_a_measurement(tmp_path):
@@ -84,6 +86,13 @@ def test_ratio_report_requires_a_measurement(tmp_path):
     assert main([str(log)]) != 0
     log.write_text("Ratio (Game Time / System Time) | 0.250\n")
     assert main([str(log)]) == 0
+
+
+# A name that fits no file was listed as a log without data.
+def test_ratio_report_says_when_there_is_no_log(tmp_path, capsys):
+    from tools.parse_sim_ratio import main
+    assert main([str(tmp_path / "worker_*.log")]) != 0
+    assert f"No log file: {tmp_path}/worker_*.log" in capsys.readouterr().err
 
 
 def test_harvest_survives_retry_reservation_before_output_move(manager, tmp_path):

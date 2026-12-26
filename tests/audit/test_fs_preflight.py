@@ -160,17 +160,17 @@ def test_no_argument_of_the_step_is_empty(tool, state, launcher, tmp_path, setti
     tool.measure(state / "run", nodes=2, tasks_per_node=2, rounds=5, timeout=60, launcher=recorder, **settings)
     count, *arguments = (tmp_path / "bin" / "arguments").read_text().split("\n")[:-1]
     script = arguments.index(tool.NODE_SCRIPT)
-    expect(arguments[:script], ["--nodes=2", "--ntasks-per-node=1", "bash", "-c"], "launcher options")
+    expect(arguments[:script], ["--nodes=2", "--ntasks=2", "--ntasks-per-node=1", "bash", "-c"], "launcher options")
     expect((int(count), len(arguments[script + 1:]), all(arguments[script + 1:])), (len(arguments), 9, True),
            f"arguments counted by the launcher, arguments after the script, none empty ({arguments[script + 1:]})")
 
 
-def test_step_on_a_part_of_the_allocation_names_its_tasks(tool, state, launcher, tmp_path):
-    tool.measure(state / "whole", nodes=3, tasks_per_node=1, rounds=2, timeout=60, launcher=launcher(), allocation=3)
-    expect((tmp_path / "bin" / "step_tasks").exists(), False, "--ntasks given for a step on every node")
-    found = tool.measure(state / "part", nodes=2, tasks_per_node=1, rounds=2, timeout=60, launcher=launcher(), allocation=3)
+# The environment of the job can carry the number of tasks of another one, and `srun` takes
+# it from there. The check then ran on one node, and compared nothing.
+def test_step_names_its_tasks(tool, state, launcher, tmp_path):
+    found = tool.measure(state / "run", nodes=2, tasks_per_node=1, rounds=2, timeout=60, launcher=launcher())
     expect(((tmp_path / "bin" / "step_tasks").read_text().strip(), found["hosts"]), ("2", ["node-1", "node-2"]),
-           "--ntasks and hosts of a step on two of three nodes")
+           "--ntasks and hosts of the step")
 
 
 # A slow filesystem gives a shorter measurement, not a longer wait before the job starts.
@@ -465,7 +465,7 @@ def staged(tool, state, monkeypatch, capsys):
         queue = list(runs)
 
         def measure(directory, nodes, tasks_per_node, rounds, timeout, launcher="srun", settle=None, timed=5,
-                    no_lock=False, seconds=None, allocation=None):
+                    no_lock=False, seconds=None):
             calls.append({"nodes": nodes, "rounds": rounds, "settle": settle, "timeout": timeout, "timed": timed})
             return queue[0][0]
 
@@ -555,6 +555,21 @@ def test_setting_that_overrides_the_stored_pause_is_pointed_out(staged, monkeypa
     monkeypatch.setenv("STATE_FS_SETTLE_SEC", "0")
     done = staged(STALE, CLEAN_SHORT)
     assert "STATE_FS_SETTLE_SEC=0 is set and takes precedence" in done.out, done.out
+
+
+# A strict job that found stale reads started all the same when STATE_FS_SETTLE_SEC=0
+# turned the stored pause off: nothing protected its queue.
+@pytest.mark.parametrize("mode, setting, status, warned", [
+    ("strict", "0", 78, True), ("strict", "1", 78, True), ("strict", "1.5", 0, False), ("strict", "4", 0, False),
+    ("strict", "", 0, False), ("strict", "fast", 0, False), ("on", "0", 0, True),
+])
+def test_the_pause_in_force_decides_for_a_strict_job(staged, state, monkeypatch, mode, setting, status, warned):
+    monkeypatch.setenv("STATE_FS_SETTLE_SEC", setting)
+    done = staged(STALE, CLEAN_SHORT, mode=mode)
+    expect(done.status, status, f"exit status ({done.out})")
+    expect(("WARNING: STATE_FS_SETTLE_SEC=" in done.out, "pause_in_force_sec" in record(state)), (warned, warned),
+           f"warning and record ({done.out})")
+    expect(json.loads((state / "fs_settle.json").read_text())["settle_sec"], 1.5, "pause stored for later jobs")
 
 
 @pytest.mark.parametrize("mode, status", [("on", 0), ("strict", 78)])
@@ -708,6 +723,17 @@ def test_status_warns_when_stale_reads_were_found_and_no_pause_is_in_force(manag
     monkeypatch.delenv("STATE_FS_SETTLE_SEC")
     (manager.state_dir / "fs_settle.json").unlink()          # ... and so does removing the file
     assert "No pause is in force" in status_output(manager, monkeypatch, capsys)
+
+
+# `status` runs in another shell than the job, which does not know the job's setting.
+def test_status_warns_when_the_job_did_not_wait_long_enough(manager, monkeypatch, capsys):
+    monkeypatch.delenv("STATE_FS_SETTLE_SEC", raising=False)
+    (manager.state_dir / "fs_check.json").write_text(json.dumps({
+        "verdict": "stale", "reasons": ["STATE_FS_SETTLE_SEC=0 overrides the pause of 1.5 s"],
+        "run_with_pause": {"verdict": "clean"}, "pause_in_force_sec": 0.0}))
+    store(manager, {"settle_sec": 1.5})
+    out = status_output(manager, monkeypatch, capsys)
+    assert "That job did not wait as long as was found necessary, so queue updates can be lost." in out, out
 
 
 def test_status_names_the_setting_when_it_decides_the_pause(manager, monkeypatch, capsys):

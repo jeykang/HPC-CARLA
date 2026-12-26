@@ -28,13 +28,15 @@ preserving near-original behaviour for InterFuser, LAV, TCP, etc.
 """
 
 import gc
+import inspect
+import io
+import math
 import os
 import json
-import time
 import datetime
-import pathlib
+import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 import importlib
 import importlib.util
@@ -46,22 +48,12 @@ import yaml
 import carla
 from leaderboard.autoagents.autonomous_agent import AutonomousAgent, Track
 
-# Pipeline support (used only when config contains `pipeline:`).
-# Keep this import resilient across environments and Python versions.
-PipelineEngine = None  # type: ignore
-_instantiate_configured = None  # type: ignore
 try:
     # Preferred when imported as team_code.consolidated_agent
-    from .pipeline_engine import PipelineEngine  # type: ignore
-    from .pipeline_engine import instantiate as _instantiate_configured  # type: ignore
-except Exception:  # pragma: no cover
-    try:
-        # Fallback when team_code is directly on PYTHONPATH
-        from team_code.pipeline_engine import PipelineEngine  # type: ignore
-        from team_code.pipeline_engine import instantiate as _instantiate_configured  # type: ignore
-    except Exception:
-        PipelineEngine = None  # type: ignore
-        _instantiate_configured = None  # type: ignore
+    from .pipeline_engine import PipelineEngine, build_sensor, config_problems, instantiate
+except ImportError:
+    # The Leaderboard imports the agent by its file name, as a module without a package.
+    from team_code.pipeline_engine import PipelineEngine, build_sensor, config_problems, instantiate
 
 STORAGE_ERRORS_FILE = "storage_errors.json"
 storage_error_note = None  # type: ignore
@@ -117,6 +109,21 @@ def _dynamic_import(module_path: str, class_name: str):
 def _load_yaml(path: str) -> Dict[str, Any]:
     with open(path, "r") as f:
         return yaml.safe_load(f)
+
+
+def _accepts(fn, *args) -> bool:
+    """Whether `fn` can be called with these arguments, as far as its signature tells.
+
+    Trying the call and catching its TypeError cannot tell a refused argument from a
+    mistake inside the function, which then ran a second time.
+    """
+    try:
+        inspect.signature(fn).bind(*args)
+    except TypeError:
+        return False
+    except ValueError:                  # no signature to read
+        pass
+    return True
 
 
 def _now_string() -> str:
@@ -293,7 +300,7 @@ class ConsolidatedAgent(AutonomousAgent):
             sensors = self._inner_agent.sensors()
         else:
             # Build sensors from YAML's generic list
-            sensors = self._build_sensors_from_config(sensor_specs or [])
+            sensors = self._build_sensors_from_config(sensor_specs)
 
         if not isinstance(sensors, list):
             raise TypeError(f"Agent sensors() must return a list, got {type(sensors)!r}")
@@ -323,7 +330,7 @@ class ConsolidatedAgent(AutonomousAgent):
         """
         Convert YAML sensor specs into the Leaderboard-compatible list.
 
-        YAML entries are assumed to look like:
+        YAML entries look like:
 
             - id: rgb
               type: sensor.camera.rgb
@@ -336,46 +343,14 @@ class ConsolidatedAgent(AutonomousAgent):
               width: 800
               height: 600
               fov: 90
-              sensor_tick: 0.05
 
-        Only a subset is strictly required; reasonable defaults are used.
+        See build_sensor for what may be left out. The LiDAR settings a YAML does not
+        give are the Leaderboard's to set (agent_wrapper.py), so that the agents get the
+        LiDAR of its benchmark.
         """
-        sensors: List[Dict[str, Any]] = []
-
-        for spec in sensor_specs:
-            if "type" not in spec or "id" not in spec:
-                raise ValueError(f"Invalid sensor spec (missing type/id): {spec}")
-
-            sensor: Dict[str, Any] = {
-                "type": spec["type"],
-                "id": spec["id"],
-            }
-
-            # Positional parameters (if provided)
-            for key in ["x", "y", "z", "roll", "pitch", "yaw"]:
-                if key in spec:
-                    sensor[key] = spec[key]
-
-            # Sampling / tick
-            if "sensor_tick" in spec:
-                sensor["sensor_tick"] = spec["sensor_tick"]
-
-            # Camera- or LiDAR-specific parameters
-            if "camera" in spec["type"]:
-                sensor["width"] = spec.get("width", 800)
-                sensor["height"] = spec.get("height", 600)
-                sensor["fov"] = spec.get("fov", 90)
-            elif "lidar" in spec["type"]:
-                sensor["channels"] = spec.get("channels", 32)
-                sensor["range"] = spec.get("range", 50.0)
-                sensor["points_per_second"] = spec.get("points_per_second", 100000)
-                sensor["rotation_frequency"] = spec.get("rotation_frequency", 10.0)
-                sensor["upper_fov"] = spec.get("upper_fov", 10.0)
-                sensor["lower_fov"] = spec.get("lower_fov", -30.0)
-
-            sensors.append(sensor)
-
-        return sensors
+        if not isinstance(sensor_specs, list) or not sensor_specs:
+            raise ValueError("'sensors' must be a non-empty list, not %r" % (sensor_specs,))
+        return [build_sensor(spec) for spec in sensor_specs]
 
     def _setup_sensor_directories(self, sensors: List[Dict[str, Any]]) -> None:
         """
@@ -485,7 +460,14 @@ class ConsolidatedAgent(AutonomousAgent):
 
         control = self._coerce_control(control)
         if self._pipeline is not None:
-            self._pipeline_last_control = control
+            control = self._brake_on_nan(control)
+            # A copy: an extension may change the control it is given in place,
+            # and some pipelines give out the previous control once more.
+            self._pipeline_last_control = carla.VehicleControl(
+                throttle=control.throttle, steer=control.steer, brake=control.brake,
+                hand_brake=control.hand_brake, reverse=control.reverse,
+                manual_gear_shift=control.manual_gear_shift, gear=control.gear,
+            )
 
         # Optional: allow extensions to postprocess control with access to inputs.
         control = (
@@ -551,21 +533,7 @@ class ConsolidatedAgent(AutonomousAgent):
             # Best-effort run summary for plotting / joining dataset to job logs.
             if self.collect_data and self.save_path is not None:
                 try:
-                    summary = {
-                        "run_id": os.environ.get("HPC_CARLA_RUN_ID") or os.environ.get("SLURM_JOB_ID"),
-                        "job_id": os.environ.get("HPC_CARLA_JOB_ID"),
-                        "run_tag": os.environ.get("HPC_CARLA_RUN_TAG"),
-                        "node": os.environ.get("SLURMD_NODENAME") or os.uname().nodename,
-                        "gpu_id": os.environ.get("GPU_ID"),
-                        "global_steps": int(self._global_step),
-                        "frames_saved_by_sensor": dict(self._frames_saved_by_sensor),
-                        "storage_errors": int(getattr(self, "_storage_errors", 0) or 0),
-                        "data_collection_started_at": self._data_collection_started_at,
-                        "data_collection_ended_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    }
-                    out_path = os.path.join(self.save_path, "run_summary.json")
-                    with open(out_path, "w") as f:
-                        json.dump(summary, f, indent=2)
+                    self._write_run_summary()
                 except OSError as exc:
                     self._note_storage_error("writing run_summary.json", exc)
                 except Exception:
@@ -573,12 +541,54 @@ class ConsolidatedAgent(AutonomousAgent):
 
         finally:
             try:
-                self._call_extension_hook("on_destroy")
-                if self._inner_agent is not None and hasattr(self._inner_agent, "destroy"):
-                    self._inner_agent.destroy()
+                # The route is over and its result known. An error in here would end the
+                # evaluator as if the simulator had failed, and the job be driven again.
+                for finish in (lambda: self._call_extension_hook("on_destroy"),
+                               getattr(self._inner_agent, "destroy", None)):
+                    try:
+                        if finish is not None:
+                            finish()
+                    except Exception:
+                        print("[consolidated_agent] the agent failed to clean up after the route; "
+                              "the route's result stands:", flush=True)
+                        traceback.print_exc()
             finally:
                 self._write_storage_note()
                 self._release_models()
+
+    # What the routes that this process has finished add up to, by job directory.
+    _finished_routes: Dict[str, Dict[str, Any]] = {}
+
+    def _write_run_summary(self) -> None:
+        """Write run_summary.json: the counts of all routes of the job so far.
+
+        Every route of a route file has an agent of its own, but one directory and one
+        evaluator process serve them all.
+        """
+        total = self._finished_routes.setdefault(self.save_path, {
+            "routes": 0, "global_steps": 0, "storage_errors": 0, "frames": {},
+            "started_at": self._data_collection_started_at,
+        })
+        total["routes"] += 1
+        total["global_steps"] += max(0, int(self._global_step))
+        total["storage_errors"] += int(getattr(self, "_storage_errors", 0) or 0)
+        for sensor, frames in self._frames_saved_by_sensor.items():
+            total["frames"][sensor] = total["frames"].get(sensor, 0) + frames
+        summary = {
+            "run_id": os.environ.get("HPC_CARLA_RUN_ID") or os.environ.get("SLURM_JOB_ID"),
+            "job_id": os.environ.get("HPC_CARLA_JOB_ID"),
+            "run_tag": os.environ.get("HPC_CARLA_RUN_TAG") or Path(self.save_path).name,
+            "node": os.environ.get("SLURMD_NODENAME") or os.uname().nodename,
+            "gpu_id": os.environ.get("GPU_ID"),
+            "routes": total["routes"],
+            "global_steps": total["global_steps"],
+            "frames_saved_by_sensor": total["frames"],
+            "storage_errors": total["storage_errors"],
+            "data_collection_started_at": total["started_at"],
+            "data_collection_ended_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        with open(os.path.join(self.save_path, "run_summary.json"), "w") as f:
+            json.dump(summary, f, indent=2)
 
     def _release_models(self) -> None:
         """Let go of this route's pipeline / wrapped agent and their networks.
@@ -631,6 +641,13 @@ class ConsolidatedAgent(AutonomousAgent):
                   % (count, message), flush=True)
         if count == 1:
             self._write_storage_note()
+        elif storage_error_note is not None and getattr(self, "save_path", None):
+            # When nothing can be saved at all, only a note that keeps changing
+            # tells carla_watchdog.sh that the drive goes on.
+            try:
+                os.utime(storage_error_note(self.save_path))
+            except OSError:
+                pass
 
     def _write_storage_note(self) -> None:
         """Write the storage-error note (best-effort); nothing when there were none.
@@ -638,6 +655,8 @@ class ConsolidatedAgent(AutonomousAgent):
         Two copies: next to the data, as the record, and on node-local storage
         (beside the sensor stage, which the scheduler on this node can read),
         because a note written to the failing filesystem may not land either.
+        A full disk often still takes an empty file: the note then says that
+        writes failed, only not which.
         """
         count = int(getattr(self, "_storage_errors", 0) or 0)
         save_path = getattr(self, "save_path", None)
@@ -669,14 +688,18 @@ class ConsolidatedAgent(AutonomousAgent):
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         for path in paths:
+            tmp = "%s.%d.tmp" % (path, os.getpid())
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                tmp = "%s.%d.tmp" % (path, os.getpid())
+                open(path, "a").close()
                 with open(tmp, "w") as f:
                     json.dump(note, f, indent=2)
                 os.replace(tmp, path)
             except OSError:
-                pass
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _coerce_control(self, control) -> carla.VehicleControl:
         """Coerce pipeline/agent output into carla.VehicleControl.
@@ -888,15 +911,11 @@ class ConsolidatedAgent(AutonomousAgent):
             not in ("0", "false", "no", "off")
         if self.collect_data and shard_enabled and SensorStager is not None:
             try:
-                stage_root = os.environ.get("HPC_CARLA_STAGE_ROOT") or "/dev/shm/hpc_carla_stage"
                 try:
                     shard_size = int(os.environ.get("HPC_CARLA_SHARD_SIZE", "64"))
                 except (TypeError, ValueError):
                     shard_size = 64
-                stager = SensorStager(
-                    self.save_path, stage_root=stage_root,
-                    shard_size=shard_size, logger=print,
-                )
+                stager = SensorStager(self.save_path, shard_size=shard_size, logger=print)
                 self._stager = stager if getattr(stager, "enabled", False) else None
             except Exception as exc:  # never let staging break collection
                 print("[consolidated_agent] sensor staging disabled (%s)" % exc)
@@ -917,26 +936,34 @@ class ConsolidatedAgent(AutonomousAgent):
         if not self.collect_data or self.save_path is None:
             return
 
-        for sensor_id, (frame, raw) in input_data.items():
-            if sensor_id not in self.sensor_data_paths:
-                # This can happen if the sensor list was overridden by the
-                # agent; in that case, we lazily create a directory.
-                sensor_type = self._sensor_type_by_id.get(sensor_id, "")
-                folder_name = self._get_sensor_folder_name(sensor_type, sensor_id)
-                self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
+        failed = None
+        try:
+            for sensor_id, (frame, raw) in input_data.items():
+                try:
+                    if sensor_id not in self.sensor_data_paths:
+                        # This can happen if the sensor list was overridden by the
+                        # agent; in that case, we lazily create a directory.
+                        sensor_type = self._sensor_type_by_id.get(sensor_id, "")
+                        folder_name = self._get_sensor_folder_name(sensor_type, sensor_id)
+                        self.sensor_data_paths[sensor_id] = self._sensor_dir(folder_name)
 
-            sensor_dir = self.sensor_data_paths[sensor_id]
-            if self._save_single_sensor(sensor_id, sensor_dir, frame, raw, timestamp):
-                self._frames_saved_by_sensor[sensor_id] = self._frames_saved_by_sensor.get(sensor_id, 0) + 1
+                    sensor_dir = self.sensor_data_paths[sensor_id]
+                    self._save_single_sensor(sensor_id, sensor_dir, frame, raw, timestamp)
+                    self._frames_saved_by_sensor[sensor_id] = self._frames_saved_by_sensor.get(sensor_id, 0) + 1
 
-            # Optional: extensions can save additional representations.
-            self._call_extension_hook("on_save_sensor", sensor_id, sensor_dir, frame, raw, timestamp)
-
-        # One tick complete: let the stager roll a tar shard to /scratch every
-        # shard_size ticks (turns the per-frame small-file storm into a few large
-        # sequential writes — WekaFS-friendly; see sensor_stager.py).
-        if self._stager is not None:
-            self._stager.after_tick()
+                    # Optional: extensions can save additional representations.
+                    self._call_extension_hook("on_save_sensor", sensor_id, sensor_dir, frame, raw, timestamp)
+                except OSError as exc:      # where an image does not fit, a speed still may
+                    failed = failed or exc
+            if failed is not None:
+                raise failed
+        finally:
+            # One tick complete: let the stager roll a tar shard to /scratch every
+            # shard_size ticks (turns the per-frame small-file storm into a few large
+            # sequential writes — WekaFS-friendly; see sensor_stager.py). Also after
+            # a tick that could not be saved: a full stage is emptied by nothing else.
+            if self._stager is not None:
+                self._stager.after_tick()
 
     def _save_single_sensor(
         self,
@@ -945,39 +972,55 @@ class ConsolidatedAgent(AutonomousAgent):
         frame: int,
         raw: Any,
         timestamp: float,
-    ) -> bool:
+    ) -> None:
         """
-        Save a single sensor observation.
+        Save a single sensor observation, or raise OSError.
 
         - RGB: PNG
         - LIDAR: NPY (float32)
         - Speedometer / dict-like: JSON
         - GNSS/IMU: JSON (position / compass / accel/gyro)
         - Fallback: NPY via numpy.array(raw)
+
+        cv2.imwrite and numpy.save given a file name can leave a file that a full
+        disk cut short without a word, so the encoded frame is written here.
         """
+        def write(extension: str, data) -> None:
+            path = os.path.join(sensor_dir, base_name + extension)
+            try:
+                with open(path, "wb") as f:
+                    f.write(data)
+            except OSError:     # part of a frame would go into the dataset like a whole one
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
+
+        def as_npy(array) -> bytes:
+            encoded = io.BytesIO()
+            np.save(encoded, array)
+            return encoded.getvalue()
+
         # Use frame number in filename for easier alignment; timestamp is
         # kept in a small JSON sidecar if needed.
         base_name = f"{frame:06d}"
 
         # Camera-like: numpy array with shape (H, W, C)
         if isinstance(raw, np.ndarray) and raw.ndim == 3:
-            # CARLA gives BGRA; drop alpha. cv2.imwrite expects BGR — no conversion needed.
-            img_bgr = raw[:, :, :3]
-            out_path = os.path.join(sensor_dir, base_name + ".png")
-            return bool(cv2.imwrite(out_path, img_bgr))
+            # CARLA gives BGRA; drop alpha. OpenCV expects BGR — no conversion needed.
+            encoded, png = cv2.imencode(".png", raw[:, :, :3])
+            if not encoded:
+                raise OSError("no PNG could be made of %s" % sensor_id)
+            write(".png", png)
 
         # LIDAR: we assume an (N, 3 or 4) numpy array
         elif isinstance(raw, np.ndarray) and raw.ndim == 2:
-            out_path = os.path.join(sensor_dir, base_name + ".npy")
-            np.save(out_path, raw.astype(np.float32))
+            write(".npy", as_npy(raw.astype(np.float32)))
 
         # Dict-like measurements (speedometer etc.)
         elif isinstance(raw, dict):
-            out_path = os.path.join(sensor_dir, base_name + ".json")
-            payload = dict(raw)
-            payload["_timestamp"] = float(timestamp)
-            with open(out_path, "w") as f:
-                json.dump(payload, f)
+            write(".json", json.dumps(dict(raw, _timestamp=float(timestamp))).encode())
 
         # CARLA GNSS / IMU types
         elif isinstance(raw, carla.GnssMeasurement):
@@ -987,9 +1030,7 @@ class ConsolidatedAgent(AutonomousAgent):
                 "alt": raw.altitude,
                 "_timestamp": float(timestamp),
             }
-            out_path = os.path.join(sensor_dir, base_name + ".json")
-            with open(out_path, "w") as f:
-                json.dump(payload, f)
+            write(".json", json.dumps(payload).encode())
 
         elif isinstance(raw, carla.IMUMeasurement):
             payload = {
@@ -998,22 +1039,16 @@ class ConsolidatedAgent(AutonomousAgent):
                 "compass": raw.compass,
                 "_timestamp": float(timestamp),
             }
-            out_path = os.path.join(sensor_dir, base_name + ".json")
-            with open(out_path, "w") as f:
-                json.dump(payload, f)
+            write(".json", json.dumps(payload).encode())
 
         # Fallback: try to cast to numpy and save
         else:
             try:
-                arr = np.array(raw)
-                out_path = os.path.join(sensor_dir, base_name + ".npy")
-                np.save(out_path, arr)
+                extension, data = ".npy", as_npy(np.array(raw))
             except Exception:
                 # Last resort: write repr() for debugging
-                out_path = os.path.join(sensor_dir, base_name + ".txt")
-                with open(out_path, "w") as f:
-                    f.write(repr(raw))
-        return True
+                extension, data = ".txt", repr(raw).encode()
+            write(extension, data)
 
     # ------------------------------------------------------------------
     # Stage 3 – Inner agent loading and inference
@@ -1038,8 +1073,12 @@ class ConsolidatedAgent(AutonomousAgent):
                 "via Leaderboard --agent-config or AGENT_CONFIG env var."
             )
 
+        config = _load_yaml(cfg_path)
+        problems = config_problems(config)
+        if problems:
+            raise ValueError("%s: %s" % (cfg_path, "; ".join(problems)))
         self._config_path = cfg_path
-        self._config = _load_yaml(cfg_path)
+        self._config = config
 
         # Optional external config block (for advanced use).
         ext_cfg_spec = self._config.get("external_config")
@@ -1064,7 +1103,8 @@ class ConsolidatedAgent(AutonomousAgent):
                 class_name: SomeExtension
                 args: { ... }
 
-        Each extension may implement any of these methods (all optional):
+        Each extension may implement any of these methods (all optional; one that
+        takes one argument more is given this agent first):
             - on_setup(self)
             - on_sensors(self, sensors) -> sensors
             - on_before_run_step(self, input_data, timestamp) -> input_data
@@ -1102,11 +1142,7 @@ class ConsolidatedAgent(AutonomousAgent):
             # Arguments must fit the constructor (a misspelled name used to
             # build the extension with defaults); an extension without a
             # constructor of its own is still configured by attribute.
-            if _instantiate_configured is not None:
-                ext = _instantiate_configured(ExtClass, args, what="extension")
-            else:
-                ext = ExtClass(**args)
-            loaded.append(ext)
+            loaded.append(instantiate(ExtClass, args, what="extension"))
 
         self._extensions = loaded
 
@@ -1116,11 +1152,7 @@ class ConsolidatedAgent(AutonomousAgent):
         for ext in self._extensions:
             fn = getattr(ext, hook_name, None)
             if callable(fn):
-                try:
-                    fn(self, *args)
-                except TypeError:
-                    # Back-compat with extensions that don't accept agent.
-                    fn(*args)
+                fn(self, *args) if _accepts(fn, self, *args) else fn(*args)
         return None
 
     def _call_extension_hook_chain(self, hook_name: str, value, *args):
@@ -1132,10 +1164,7 @@ class ConsolidatedAgent(AutonomousAgent):
             fn = getattr(ext, hook_name, None)
             if not callable(fn):
                 continue
-            try:
-                res = fn(self, out, *args)
-            except TypeError:
-                res = fn(out, *args)
+            res = fn(self, out, *args) if _accepts(fn, self, out, *args) else fn(out, *args)
             if res is not None:
                 out = res
         return out
@@ -1204,11 +1233,9 @@ class ConsolidatedAgent(AutonomousAgent):
         # Instantiate the inner agent.
         # Prefer passing the config path first since most Leaderboard agents
         # inherit AutonomousAgent and require it in __init__.
-        initialized_with_conf = True
-        try:
+        if _accepts(AgentClass, inner_conf):
             self._inner_agent = AgentClass(inner_conf)
-        except TypeError:
-            initialized_with_conf = False
+        else:
             self._inner_agent = AgentClass()
             if hasattr(self._inner_agent, "setup"):
                 self._inner_agent.setup(inner_conf)
@@ -1246,11 +1273,6 @@ class ConsolidatedAgent(AutonomousAgent):
         # If 'pipeline' is present, we treat this config as a composed/new agent.
         # Otherwise we preserve existing behavior and load the legacy agent.
         if pipeline_specs is not None:
-            if PipelineEngine is None:
-                raise RuntimeError(
-                    "Pipeline mode requested but PipelineEngine is unavailable. "
-                    "This usually indicates a Python version/import-path mismatch."
-                )
             self._pipeline = PipelineEngine(pipeline_specs)
             self._pipeline.setup(self, self._config)
             return
@@ -1261,16 +1283,33 @@ class ConsolidatedAgent(AutonomousAgent):
     # Stage 4 – Global control post-processing
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _postprocess_control(control: Optional[carla.VehicleControl]) -> carla.VehicleControl:
+    def _brake_on_nan(self, control: carla.VehicleControl) -> carla.VehicleControl:
+        """The control itself, or a full stop when a part of it is not a number.
+
+        No range check catches such a value, and nobody can say what the simulator
+        makes of it. The car stands until the agent gives numbers again.
+        """
+        if any(math.isnan(float(v)) for v in (control.steer, control.throttle, control.brake)):
+            self._nan_controls = count = getattr(self, "_nan_controls", 0) + 1
+            if count == 1 or count % 1000 == 0:
+                print("[consolidated_agent] control #%d that is not a number (steer %s, throttle %s, "
+                      "brake %s) at step %d: braking instead" % (
+                          count, control.steer, control.throttle, control.brake, self._global_step), flush=True)
+            control.steer, control.throttle, control.brake = 0.0, 0.0, 1.0
+        return control
+
+    def _postprocess_control(self, control: Optional[carla.VehicleControl]) -> carla.VehicleControl:
         """
         Apply global safety/sanity adjustments to the returned control.
 
         The idea is to preserve the underlying agent's behaviour as much
         as possible while guarding against NaNs and out-of-range values.
+        Throttle and brake may both be positive: each agent has its own rule
+        for that (TCP drops the throttle above a brake of 0.5, for example).
         """
         if control is None:
             control = carla.VehicleControl()
+        control = self._brake_on_nan(control)
 
         # Clamp basic ranges
         control.steer = float(np.clip(control.steer, -1.0, 1.0))
@@ -1279,10 +1318,6 @@ class ConsolidatedAgent(AutonomousAgent):
 
         # Ensure automatic gear
         control.manual_gear_shift = False
-
-        # If both throttle and brake are positive, prefer brake.
-        if control.throttle > 0.0 and control.brake > 0.0:
-            control.throttle = 0.0
 
         return control
 

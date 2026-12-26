@@ -33,8 +33,9 @@ the same filesystem is measured, and acts on what the tasks report:
 Exit status 0, whatever happened, so that a fault in this check cannot cost an
 allocation. Only --mode strict (FS_PREFLIGHT=strict) returns 78: for 'broken',
 for stale reads that the pause did not remove, and for a pause that could not
-be stored. FS_PREFLIGHT=off skips the check. The result is kept in
-<state>/fs_check.json and shown by `status`.
+be stored or is not in force because STATE_FS_SETTLE_SEC asks for a shorter one.
+FS_PREFLIGHT=off skips the check. The result is kept in <state>/fs_check.json
+and shown by `status`.
 
 By hand, inside any allocation of two or more nodes (salloc, or a job step):
 
@@ -126,22 +127,19 @@ def stop(step):
 
 
 def measure(directory, nodes, tasks_per_node, rounds, timeout, launcher="srun", settle=None, timed=5,
-            no_lock=False, seconds=None, allocation=None):
+            no_lock=False, seconds=None):
     """Run the self-test in `directory` on `nodes` nodes. Returns what the tasks reported.
 
     `timed`: how many of a task's stale reads are followed until the file
     catches up (the task holds the lock meanwhile; none in a control run).
     `seconds`: a task starts no new round after that long, so a slow filesystem
     gives a shorter measurement and not a longer wait. `timeout` ends the step.
-    `allocation`: how many nodes the job has, when that can be more than `nodes`.
     """
     directory = os.path.abspath(str(directory))
     os.makedirs(directory)            # here, before any node looks the name up
-    # The step that starts the coordinators has this shape. On a part of the
-    # allocation the number of step tasks is said too, in case the job carries one.
-    step_shape = ["--nodes=%d" % nodes, "--ntasks-per-node=1"]
-    if allocation and nodes < allocation:
-        step_shape.insert(1, "--ntasks=%d" % nodes)
+    # The step that starts the coordinators has this shape. The number of tasks is
+    # said, because the environment of the job can carry another one.
+    step_shape = ["--nodes=%d" % nodes, "--ntasks=%d" % nodes, "--ntasks-per-node=1"]
     command = [launcher] + step_shape + [
         "bash", "-c", NODE_SCRIPT, "fs-check",
         os.path.abspath(selftest.__file__), directory, str(tasks_per_node), str(rounds),
@@ -277,6 +275,17 @@ def stored_pause(state_dir):
     return value if value > 0 else 0.0
 
 
+def pause_set_by_hand():
+    """Seconds that STATE_FS_SETTLE_SEC asks for, None if it holds no number.
+
+    The scheduler reads it the same way (manage_continuous.py: _settle_setting).
+    """
+    try:
+        return max(0.0, float(os.environ.get("STATE_FS_SETTLE_SEC", "")))
+    except ValueError:
+        return None
+
+
 def write_json(path, data):
     temporary = "%s.%d.tmp" % (path, os.getpid())
     with open(temporary, "w") as handle:
@@ -393,7 +402,7 @@ def check(args):
             % (pause, tasks, nodes, rounds, int(tasks * rounds * pause)))
         again = measure(scratch / "paused", nodes, args.tasks_per_node, rounds,
                         max(args.timeout or 180.0, 3 * tasks * rounds * pause), args.launcher, settle=pause,
-                        timed=max(1, 20 // tasks), allocation=args.nodes)
+                        timed=max(1, 20 // tasks))
         second, second_reasons = assess(again, read_totals(scratch / "paused", again["rounds"], settle=pause),
                                         least_handoffs=3)
         record["run_with_pause"] = dict(again, pause_sec=pause, verdict=second, reasons=second_reasons)
@@ -414,10 +423,18 @@ def check(args):
             return conclude("stale", reasons + ["pause not stored"], STRICT_FAILURE if strict else 0)
         say("stored in %s: every scheduler process now waits %g s after taking the lock, on every node "
             "and for commands on the login node." % (state / "fs_settle.json", pause))
-        override = os.environ.get("STATE_FS_SETTLE_SEC", "").strip()
-        if override:
-            say("NOTE: STATE_FS_SETTLE_SEC=%s is set and takes precedence over the stored pause wherever "
-                "it is set." % override)
+        by_hand = pause_set_by_hand()
+        if by_hand is not None:
+            say("%s: STATE_FS_SETTLE_SEC=%g is set and takes precedence over the stored pause wherever "
+                "it is set." % ("NOTE" if by_hand >= pause else "WARNING", by_hand))
+            if by_hand < pause:
+                record["pause_in_force_sec"] = by_hand
+                reasons = reasons + ["STATE_FS_SETTLE_SEC=%g overrides the pause of %g s" % (by_hand, pause)]
+                say("  This job waits %g s instead of %g s, so queue updates can still be lost between "
+                    "nodes. Unset it before the next start." % (by_hand, pause))
+                if strict:
+                    say("  FS_PREFLIGHT=strict: stopping here.")
+                    return conclude("stale", reasons, STRICT_FAILURE)
         if confirmed:
             say("the pause removed the stale reads in the second run.")
             return conclude("stale", reasons + ["a pause of %g s removed them" % pause])

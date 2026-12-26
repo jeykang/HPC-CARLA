@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -96,7 +96,7 @@ def test_final_shard_failure_preserves_frames_through_worker_cleanup(tmp_path, m
         stager.finalize()
     ContinuousManager(tmp_path / "state")._purge_sensor_stage(final_dir)
     sensor_stager.SensorStager(final_dir, stage_root=str(stage))
-    assert (Path(stager.stage) / "rgb/image").read_bytes() == b"frame"
+    assert [path.read_bytes() for path in stage.glob("*.recovery-*/rgb/image")] == [b"frame"]
     assert not (Path(final_dir) / "shard_manifest.json").exists()
 
 
@@ -115,13 +115,16 @@ def test_legacy_geometry_and_grouped_folds(tmp_path):
         for i, name in enumerate(names, 1):
             writer.writerow(dict(route_file=name, route_id=f"RouteScenario_{i}", status="Completed",
                                  weather=i, agent=f"agent{i}"))
-    rows = comparison.load(path, DifficultyModel(tmp_path, tmp_path))
+    rows = comparison.load(path, DifficultyModel(tmp_path, ROOT / "leaderboard/data/scenarios"))
     assert rows[0]["geometry"] == rows[1]["geometry"] != rows[2]["geometry"]
     assert rows[0]["fold"] == rows[1]["fold"]
 
     (tmp_path / "town07_all_scenarios.json").write_text(json.dumps({"available_scenarios": [{"Town02": []}]}))
     with pytest.raises(ValueError, match="no scenarios for Town07"):
         DifficultyModel(tmp_path, tmp_path, strict=True).route_terms(names[0])
+    assert DifficultyModel(tmp_path, tmp_path).scenario_difficulty(names[0]) == 0
+    with pytest.raises(FileNotFoundError):
+        DifficultyModel(tmp_path, tmp_path / "mistyped").scenario_difficulty(names[0])
     town03 = geometry_ids(ROOT / "leaderboard/data/training_routes/routes_town03_tiny.xml")
     assert (len(town03), len(set(town03.values()))) == (442, 104)
 
@@ -190,6 +193,81 @@ def test_active_lease_blocks_reset_and_reclaim(tmp_path, monkeypatch):
     assert manager.reclaim_stale(0) == (0, 1)
 
 
+# A damaged queue ends every other command, and `reset` as well, which is there to replace it.
+@pytest.mark.parametrize("damaged", ['{"jobs": [', '{"jobs": [{"status": "running"}]}', '{}'])
+def test_a_damaged_queue_can_be_replaced(tmp_path, monkeypatch, damaged):
+    monkeypatch.setenv("PROJECT_ROOT", str(ROOT))
+    monkeypatch.setattr("manage_continuous.time.sleep", lambda seconds: None)    # between two reads of it
+    manager = ContinuousManager(tmp_path / "state")
+    manager.queue_file.write_text(damaged)
+    with manager._attempt_lock(7) as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="Cannot reset while workers own"):
+            manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"])
+        assert manager.queue_file.read_text() == damaged
+    assert manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"]) == 1
+    assert [job["status"] for job in json.loads(manager.queue_file.read_text())["jobs"]] == ["pending"]
+    kept, = (tmp_path / "state" / "previous_queues").iterdir()
+    assert (kept / "job_queue.json").read_text() == damaged
+
+
+def cut_off_while_it_was_recorded(tmp_path, monkeypatch):
+    """A campaign whose only job was completed. The process was killed while it recorded that."""
+    monkeypatch.setenv("PROJECT_ROOT", str(ROOT))
+    monkeypatch.setattr("manage_continuous.time.sleep", lambda seconds: None)
+    manager = ContinuousManager(tmp_path / "state")
+    manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"])
+    queue = json.loads(manager.queue_file.read_text())
+    done = dict(queue["jobs"][0], status="completed", attempt_id="first", node="node-A", gpu=0, duration=60)
+    queue["jobs"][0].update(status="running", attempt_id="first")
+    manager.queue_file.write_text(json.dumps(queue))
+    with patch.object(manager, "_publish_terminal"):
+        manager._commit_terminal(queue, [done], [done])
+    assert manager.journal.exists()
+    return manager
+
+
+# `reset` then carried the record out on the queue that it was there to replace, and could not
+# replace a damaged one. The job numbers of a new queue begin at 0 again: carried out there,
+# the record would settle a job that was never driven.
+def test_reset_carries_out_what_was_being_recorded(tmp_path, monkeypatch):
+    manager = cut_off_while_it_was_recorded(tmp_path, monkeypatch)
+    assert manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"]) == 1
+    kept, = (tmp_path / "state" / "previous_queues").iterdir()
+    assert [job["status"] for job in json.loads((kept / "job_queue.json").read_text())["jobs"]] == ["completed"]
+    assert [job["attempt_id"] for job in json.loads((kept / "completed_jobs.json").read_text())["jobs"]] == ["first"]
+    assert [job["status"] for job in json.loads(manager.queue_file.read_text())["jobs"]] == ["pending"]
+
+
+@pytest.mark.parametrize("name", ["job_queue.json", "completed_jobs.json", ".terminal-commit.json"])
+@pytest.mark.parametrize("damaged", ["{", '{"jobs": 1}', None])
+def test_reset_replaces_a_queue_whose_records_are_damaged(tmp_path, monkeypatch, capsys, name, damaged):
+    manager = cut_off_while_it_was_recorded(tmp_path, monkeypatch)
+    path = manager.state_dir / name
+    if damaged is None:
+        path.unlink()
+    else:
+        path.write_text(damaged)
+    assert manager.reset_queue(["tcp"], [0], ["routes_town07_tiny.xml"]) == 1
+    if damaged is not None:
+        assert str(path) in capsys.readouterr().out
+        kept, = (tmp_path / "state" / "previous_queues").iterdir()
+        assert (kept / name).read_text() == damaged and (kept / ".terminal-commit.json").exists()
+    assert not manager.journal.exists()
+    assert manager.reclaim_stale(0) == (0, 0)
+    assert [job["status"] for job in json.loads(manager.queue_file.read_text())["jobs"]] == ["pending"]
+    assert json.loads(manager.completed_file.read_text()) == {"jobs": []}
+
+
+# Every other command ended with "Expecting value: line 1 column 1" and named no file.
+@pytest.mark.parametrize("name", ["completed_jobs.json", ".terminal-commit.json"])
+def test_a_damaged_record_is_named(tmp_path, monkeypatch, name):
+    manager = cut_off_while_it_was_recorded(tmp_path, monkeypatch)
+    (manager.state_dir / name).write_text("")
+    with pytest.raises(ValueError, match=f"{name} is damaged: .*`reset`"):
+        manager.reclaim_stale(0)
+
+
 def test_launcher_checks_selected_image_before_reset_and_propagates_failures(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
@@ -203,7 +281,8 @@ def test_launcher_checks_selected_image_before_reset_and_propagates_failures(tmp
     sif = tmp_path / "external image.sif"
     state = project / "collection_state"
     state.mkdir()
-    (state / "job_queue.json").write_text("original")
+    original = '{"jobs": []}'
+    (state / "job_queue.json").write_text(original)
     submit = tmp_path / "sbatch"
     submit.write_text("#!/bin/sh\necho 'submission rejected' >&2\nexit 17\n")
     submit.chmod(0o755)
@@ -212,7 +291,7 @@ def test_launcher_checks_selected_image_before_reset_and_propagates_failures(tmp
                "start", "--slurm", "--sif", str(sif)]
     result = subprocess.run(command + ["--reset"], capture_output=True, text=True, env=env)
     assert result.returncode and "Missing required files" in result.stdout
-    assert (state / "job_queue.json").read_text() == "original"
+    assert (state / "job_queue.json").read_text() == original
     sif.touch()
     result = subprocess.run(command + ["--reset"], capture_output=True, text=True, env=env)
     assert result.returncode and "prerequisites found" in result.stdout
@@ -273,7 +352,7 @@ def test_evaluator_checkpoints_tick_errors_and_uses_night_lights(tmp_path, monke
         "srunner.scenariomanager.carla_data_provider": {},
         "srunner.scenariomanager.timer": {"GameTime": Mock()},
         "srunner.scenariomanager.watchdog": {"Watchdog": Mock()},
-        "leaderboard.scenarios.scenario_manager": {"ScenarioManager": Mock()},
+        "leaderboard.scenarios.scenario_manager": {"ScenarioManager": Mock(), "MapMissing": LookupError},
         "leaderboard.scenarios.route_scenario": {"RouteScenario": Mock(return_value=scenario)},
         "leaderboard.envs.sensor_interface": {"SensorInterface": Mock(), "SensorConfigurationInvalid": ValueError},
         "leaderboard.autoagents.agent_wrapper": {"AgentWrapper": Mock(), "AgentError": AgentError},

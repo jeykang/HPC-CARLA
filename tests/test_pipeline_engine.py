@@ -13,7 +13,7 @@ _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "leaderboard"))
 
 from team_code.pipeline_engine import (  # noqa: E402
-    PipelineEngine, FixedControl, dynamic_import, instantiate, PIPELINE_STOP_KEY,
+    PipelineEngine, dynamic_import, instantiate, PIPELINE_STOP_KEY,
 )
 
 

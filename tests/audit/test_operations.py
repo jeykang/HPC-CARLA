@@ -33,18 +33,21 @@ def test_node_range(tmp_path, monkeypatch, request_nodes):
     cfg.nodes, cfg.gpus_per_node = request_nodes, 1
     script = cli.generate_slurm_script(cfg)
     # Execute the generated payload once per *requested* node in the grant.
+    # It takes the number of tasks from the environment unless it is told one, and needs no
+    # more nodes than tasks. The job was submitted from inside another one, which had one task.
     launcher = tmp_path / "srun"
     launcher.write_text(
-        "#!/bin/bash\nset -eu\nnodes=$SLURM_NNODES\n"
+        "#!/bin/bash\nset -eu\nnodes=$SLURM_NNODES tasks=$SLURM_NTASKS\n"
         "while [[ $1 == --* ]]; do\n"
-        '  case "$1" in --nodes=*) nodes=${1#*=} ;; --ntasks-per-node=1) ;; *) exit 91 ;; esac\n'
+        '  case "$1" in --nodes=*) nodes=${1#*=} ;; --ntasks=*) tasks=${1#*=} ;; --ntasks-per-node=1) ;; *) exit 91 ;; esac\n'
         "  shift\ndone\n"
-        'for ((n=0; n<nodes; n++)); do SLURM_NODEID=$n "$@"; done\n'
+        'for ((n=0; n<nodes && n<tasks; n++)); do SLURM_NODEID=$n "$@"; done\n'
     )
     launcher.chmod(0o755)
     env = dict(
         os.environ,
         SLURM_NNODES="2",
+        SLURM_NTASKS="1",
         SLURM_JOB_ID="101",
         SLURM_GPUS_PER_NODE="1",
         PATH=str(tmp_path) + ":" + os.environ["PATH"],
@@ -212,14 +215,15 @@ def test_default_evaluator_cap(tmp_path, monkeypatch):
     child = MagicMock()
     child.wait.return_value = 1
     with (
-        patch("socket.create_connection", return_value=MagicMock()),
+        patch("manage_continuous.is_port_open", return_value=True),
+        patch("manage_continuous._SERVER_CHECK_SEC", float("inf")),
         patch.object(manager, "_git_provenance", return_value=("fixture", False)),
         patch("subprocess.Popen", return_value=child),
         contextlib.redirect_stdout(io.StringIO()),
     ):
-        assert manager.run_next_job() == 1
+        assert manager.run_next_job() == 5
     actual = child.wait.call_args.kwargs["timeout"]
-    expect(actual, 3600, "published one-hour wall-clock cap")
+    expect(round(actual), 3600, "published one-hour wall-clock cap")
 
 
 # Audit #9: preserve a park decision on the no-listener branch.
@@ -235,6 +239,7 @@ def test_no_boot_after_unkillable_server_loses_rpc(tmp_path, server, monkeypatch
     monkeypatch.setattr(server, "is_port_open", lambda *_: False)
     monkeypatch.setattr(server, "_pids_on_port", lambda *_: [999999])
     monkeypatch.setattr(server.os, "getpgid", lambda pid: pid)
+    server._write_state({"servers": {"0": {"gpu": 0, "rpc_port": 2000, "tm_port": 7000, "pid": 999999}}})
     sigs = []
     monkeypatch.setattr(server.os, "killpg", lambda _pid, sig: sigs.append(sig))
     monkeypatch.setattr(server, "_find_gpucomp", lambda: None)
@@ -300,6 +305,7 @@ def test_wedged_incumbent_is_isolated_on_startup(server, monkeypatch):
     ticks = itertools.count(0, 10)
     monkeypatch.setattr(server, "is_port_open", lambda *args: True)
     monkeypatch.setattr(server, "_pids_on_port", lambda rpc: [111])
+    server._write_state({"servers": {"0": {"gpu": 0, "rpc_port": 2000, "tm_port": 7000, "pid": 111}}})
     monkeypatch.setattr(server, "_proc_state", lambda pid: "D")
     monkeypatch.setattr(server.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(server.time, "time", lambda: next(ticks))
@@ -311,9 +317,7 @@ def test_wedged_incumbent_is_isolated_on_startup(server, monkeypatch):
     )
     assert server._wedged_pid_on_port(2000) == 111
     server.start_pool([0], 2000, 100, 5000)
-    expect(
-        server._park_path(0).exists(), True, "worker-visible isolation of the surviving D-state owner"
-    )
+    assert "unkillable CARLA" in server._park_path(0).read_text(), "worker-visible isolation of the D-state owner"
 
 
 # Audit #10: simultaneous starts must retain both registry entries and stop targets.
@@ -359,7 +363,7 @@ def test_concurrent_starts_retain_every_server(server):
                 child.kill()
             child.join()
     registered = set(server._read_state()["servers"])
-    with patch.object(server, "_kill_gpu_server") as stop:
+    with patch.object(server, "_kill_gpu_server") as stop, patch.object(server, "_servers_on_port", return_value=([1], {})):
         server.stop_pool()
     expect(
         (registered, {call.args[0] for call in stop.call_args_list}),

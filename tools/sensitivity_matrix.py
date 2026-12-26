@@ -6,31 +6,44 @@ axes that hit different architectures differently — see the A100 finding that 
 single difficulty washes out to Spearman +0.036), this fits, PER AGENT, a
 noisy-OR / competing-hazards model of route failure:
 
-    P(fail | route, agent) = 1 - exp( - sum_j  lambda_j(agent) * x_j )
+    P(fail | route, agent) = 1 - exp( - lambda_0(agent) - sum_j  lambda_j(agent) * x_j )
 
 where x_j are the normalised difficulty axes (route geometry, scenario density,
 and the physically-decomposed weather axes illum_dark / precip / road_water /
 cloud / fog from tools/weather_axes.py). Each lambda_j(agent) >= 0 is that axis's
 hazard weight for that agent. The fit (Newton MLE + inverse-Hessian CIs) was
-validated on synthetic data with known ground truth: it recovers per-model axis
-sensitivity and cleanly separates, e.g., illumination-sensitive camera models
-from illumination-insensitive LiDAR models — the property a scalar cannot show.
+validated on synthetic data with known ground truth (tools/noisy_or_sanity.py):
+it recovers per-model axis sensitivity and cleanly separates, e.g.,
+illumination-sensitive camera models from illumination-insensitive LiDAR models
+— the property a scalar cannot show.
+
+THE BASE lambda_0 holds the failures that no axis explains. Before 2026-12-23
+the model had none. Clear daylight, where every weather axis is close to 0, then
+left hardly any room for failures, and the fit spread the agent's general failure
+rate over the axes: darkness came out as significant for every agent, also in
+simulated campaigns in which weather had no effect at all.
+
+THE INTERVALS allow for routes, and for weathers, that fail more or less often than
+the axes explain. An agent drives each route in up to 21 weathers, mostly with the same
+result. Before 2026-12-24 every drive counted as independent. Junction and scenario
+counts drawn at random then came out as significant in 20 to 45% of simulated campaigns
+(instead of 2.5%); now it is 0 to 6%.
 
 WHAT COUNTS AS A FAILURE. Only driving outcomes enter the fit: a route the agent
 completed (success) or failed by driving (timed out, blocked, deviated, ...).
 Route records that are simulator crashes or agent code/config errors say nothing
 about how difficulty affects driving and are left out (same split as
-tools/classify_outcomes.py). Earlier versions counted every non-Completed record
-as a failure; --count-crashes-as-failures restores that, to reproduce numbers
-computed before the change.
+tools/classify_outcomes.py). Versions before 2026-11-22 counted every non-Completed
+record as a failure, and --count-crashes-as-failures does so again. It does not
+reproduce their weights, which came from a fit without the base.
 
 IDENTIFIABILITY IS REPORTED FIRST. An axis with ~zero variance in the sample
 (e.g. illum_dark when every eval is at night) is UNIDENTIFIABLE and excluded from
 the fit. Axes that co-move almost perfectly (|r|>0.95, e.g. precip and fog when
 only heavy-rain-night presets ran) are CONFOUNDED: a fitted weight is really the
-group's joint effect, not that axis's. On the current night-only sample most
-weather axes fall into one of these buckets — which is exactly why the scheduler
-needs illumination-stratified coverage (see manage_continuous.py).
+group's joint effect, not that axis's. In a night-only sample most weather axes
+fall into one of these buckets, which is why the scheduler covers noon, sunset and
+night first (see manage_continuous.py).
 
 Pure stdlib (no numpy/scipy). Reuses DifficultyModel (geometry/scenario) from
 tools/difficulty_validation.py and the axis table from tools/weather_axes.py.
@@ -46,10 +59,12 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import weather_axes  # noqa: E402
 from classify_outcomes import is_driving_outcome  # noqa: E402
-from difficulty_validation import DifficultyModel  # noqa: E402
+from given_paths import directory, file  # noqa: E402
+from route_difficulty import DifficultyModel  # noqa: E402
+from route_geometry import geometry_ids  # noqa: E402
 
 # Fit axes: route geometry + scenario density (from the route XML), then the
-# physical weather axes (already normalised [0,1] by the harvester).
+# physical weather axes (normalised to [0,1] in tools/weather_axes.py).
 GEOM_AXES = ["geom", "scen"]
 WX_AXES = ["illum_dark", "precip", "road_water", "cloud", "fog"]
 FIT_AXES = GEOM_AXES + WX_AXES
@@ -99,19 +114,20 @@ def episode_axes(row, table, model):
 
 
 def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=None):
-    """Read the harvested per-route CSV -> list of {agent, feat{axis:val}, fail}.
+    """Read the harvested per-route CSV -> list of {agent, feat{axis:val}, fail, route, weather}.
 
-    Geometry and scenario exposure are joined by episode. The weather axes are
-    read from the harvester's columns, falling back to recomputing from the
-    weather index if an older CSV lacks them.
+    Geometry and scenario exposure are joined by episode. The weather axes come from
+    tools/weather_axes.py by the number of the weather. The harvester's columns hold
+    what that table said when the harvest was made, and it has been corrected since.
 
     Rows that are not driving outcomes (simulator crash, agent error, unknown
     status) are skipped unless count_crashes is set, in which case every
     non-Completed row is a failure (the pre-fix behaviour). If a `stats` dict is
-    given, stats["excluded_non_driving"] receives the number skipped.
+    given, stats["excluded_non_driving"] receives the number skipped, and
+    stats["unknown_routes"] that of the rows whose route is in no route file.
     """
     rows = []
-    excluded = 0
+    excluded = unknown = 0
     table = reconstruction_table(csv_path, features_path)
     with open(csv_path, newline="") as f:
         for r in csv.DictReader(f):
@@ -120,26 +136,24 @@ def load_rows(csv_path, model, count_crashes=False, stats=None, features_path=No
                 continue
             measured, source = episode_axes(r, table, model)
             feat = dict(zip(GEOM_AXES, measured or (0.0, 0.0)))
-            have_wx = all(r.get(k) not in (None, "") for k in WX_AXES)
-            if have_wx:
-                for k in WX_AXES:
-                    feat[k] = _num(r.get(k))
-            else:  # older CSV: recompute from the weather index
-                try:
-                    ax = weather_axes.axes(int(r.get("weather")))
-                    for k in WX_AXES:
-                        feat[k] = ax[k]
-                except Exception:
-                    for k in WX_AXES:
-                        feat[k] = None
+            try:
+                feat.update(weather_axes.axes(int(r.get("weather"))))
+            except (KeyError, TypeError, ValueError):       # a weather that is none of ours
+                feat.update({k: _num(r.get(k)) for k in WX_AXES})
             if any(feat[k] is None for k in FIT_AXES):
                 continue
             status = (r.get("status") or "").strip().lower()
             fail = 0.0 if status.startswith("completed") else 1.0
-            rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail, "reconstruction": source})
+            # Route files have the same route under several numbers.
+            name = r.get("route_file") or "", r.get("route_id")
+            route = r.get("route_geometry_id") or geometry_ids(Path(model.routes_dir) / name[0]).get(name[1])
+            unknown += route is None
+            rows.append({"agent": r.get("agent", "?"), "feat": feat, "fail": fail, "reconstruction": source,
+                         "route": route, "weather": r.get("weather")})
     rows = reconstruction_sample(rows, stats, features_path is not None or bool(table))
     if stats is not None:
         stats["excluded_non_driving"] = excluded
+        stats["unknown_routes"] = unknown
     return rows
 
 
@@ -191,32 +205,35 @@ def _solve_inv(H, g):
 
 
 # --------------------------------------------------------- noisy-OR Newton MLE
-def fit_noisy_or(X, y, iters=100, ridge=1e-8):
-    """Bound-constrained Newton fit. A zero coefficient can re-enter the fit."""
-    size = len(X[0])
-    grouped = Counter((tuple(x), outcome) for x, outcome in zip(X, y))
+def fit_noisy_or(X, y, iters=100, ridge=1e-8, alike=()):
+    """Bound-constrained Newton fit of P(fail) = 1 - exp(-(base + sum_j lam_j * x_j)).
+
+    Returns (lam, their standard errors, (base, its standard error)). All weights
+    are >= 0; one that is zero can re-enter the fit. `alike` holds lists of labels, one
+    label per row: rows with the same label, such as the drives of one route, are not
+    independent. The standard error is the largest that any of these lists, or taking
+    all rows for independent, gives.
+    """
+    size = 1 + len(X[0])
+    grouped = Counter(((1.0, *x), outcome) for x, outcome in zip(X, y))
     lam = [0.3] * size
 
     def objective(weights):
         loss = 0.0
         for (x, failed), n in grouped.items():
             hazard = sum(a * b for a, b in zip(x, weights))
-            if failed and any(x):
-                if hazard <= 0:
-                    return math.inf
-                loss -= n * math.log(-math.expm1(-hazard))
-            elif not failed:
+            if not failed:
                 loss += n * hazard
-            # A failure with all-zero predictors has the same likelihood under
-            # every candidate. It contributes no derivative.
+            elif hazard > 0:
+                loss -= n * math.log(-math.expm1(-hazard))
+            else:
+                return math.inf
         return loss
 
     def derivatives(weights):
         gradient = [0.0] * size
         hessian = [[0.0] * size for _ in weights]
         for (x, failed), n in grouped.items():
-            if not any(x):
-                continue
             hazard = sum(a * b for a, b in zip(x, weights))
             survival = math.exp(-hazard)
             prob = -math.expm1(-hazard)
@@ -258,7 +275,29 @@ def fit_noisy_or(X, y, iters=100, ridge=1e-8):
             break
     _, h = derivatives(lam)
     _, inv = _solve_inv(h, [0.0] * size)
-    return lam, [math.sqrt(max(inv[i][i], 0)) for i in range(size)]
+
+    def clustered(labels):
+        """Cluster-robust ("sandwich") standard errors."""
+        first, gradients, varies = {}, {}, [False] * size
+        for label, row, failed in zip(labels, X, y):
+            x = (1.0, *row)
+            hazard = sum(a * b for a, b in zip(x, lam))
+            slope = math.exp(-hazard) / math.expm1(-hazard) if failed else 1.0
+            start = first.setdefault(label, x)
+            gradient = gradients.setdefault(label, [0.0] * size)
+            for i, xi in enumerate(x):
+                gradient[i] += slope * xi
+                varies[i] = varies[i] or xi != start[i]
+        # A weight whose axis is the same for all rows of a label uses up one of the labels.
+        spare = len(gradients) - varies.count(False)
+        if spare <= 0:
+            return [math.inf] * size
+        return [math.sqrt(len(gradients) / spare * sum(sum(a * b for a, b in zip(line, gradient)) ** 2
+                                                       for gradient in gradients.values())) for line in inv]
+
+    se = [math.sqrt(max(inv[i][i], 0)) for i in range(size)]
+    se = [max(errors) for errors in zip(se, *map(clustered, alike))]
+    return lam[1:], se[1:], (lam[0], se[0])
 
 
 # ------------------------------------------------------------- diagnostics
@@ -311,7 +350,8 @@ def analyze_agent(rows, min_n):
     # fit on active axes only (keeps the Hessian well-conditioned)
     X = [[r["feat"][a] for a in active] for r in rows]
     y = [r["fail"] for r in rows]
-    lam, se = fit_noisy_or(X, y)
+    lam, se, (base, base_se) = fit_noisy_or(X, y, alike=[[r[same] for r in rows] for same in ("route", "weather")])
+    out["base"] = {"lambda": base, "ci": (base - 1.96 * base_se, base + 1.96 * base_se)}
     for idx, a in enumerate(active):
         mxr, partner = confound[a]
         entry = {"lambda": lam[idx], "max_r": mxr, "partner": partner}
@@ -345,20 +385,21 @@ def render(results, out_path=None, sample_note=None):
     P("Fitted hazard weights **λ_axis(agent)** from a per-agent noisy-OR failure "
       "model (higher λ = that axis drives *this* agent's failures harder). "
       "`—` = unidentifiable (axis constant in the sample); `*` = confounded "
-      "(|r|>0.95 with another axis — the weight is the group's joint effect).\n")
+      "(|r|>0.95 with another axis — the weight is the group's joint effect). "
+      "`base` is the hazard of failures that no axis explains.\n")
 
     agents = sorted(results)
-    header = "| agent | n | fail% | " + " | ".join(FIT_AXES) + " |"
+    header = "| agent | n | fail% | base | " + " | ".join(FIT_AXES) + " |"
     P(header)
-    P("|" + "---|" * (len(FIT_AXES) + 3))
+    P("|" + "---|" * (len(FIT_AXES) + 4))
     for ag in agents:
         r = results[ag]
         if r.get("skip"):
             P(f"| {ag} | {r['n']} | {r['fail_rate']*100:.0f} | "
-              + " | ".join([f"_{r['skip']}_"] + [""] * (len(FIT_AXES) - 1)) + " |")
+              + " | ".join([f"_{r['skip']}_"] + [""] * len(FIT_AXES)) + " |")
             continue
         cells = [_cell(r["axes"][a]) for a in FIT_AXES]
-        P(f"| {ag} | {r['n']} | {r['fail_rate']*100:.0f} | " + " | ".join(cells) + " |")
+        P(f"| {ag} | {r['n']} | {r['fail_rate']*100:.0f} | {r['base']['lambda']:.2f} | " + " | ".join(cells) + " |")
 
     # identifiability + significance summary
     P("\n## Identifiability & significance in this sample\n")
@@ -379,19 +420,21 @@ def render(results, out_path=None, sample_note=None):
                ("confounded" if n_conf else "unidentified"))
         P(f"- `{a}`: {tag} — ok={n_ok} (**significant={n_sig}**), confounded={n_conf}, unident={n_uni}")
     if not any_sig:
-        P("\n> **No axis is significant for any agent yet.** The axes are now estimable "
-          "(illumination-stratified coverage broke the night-only collinearity), but the "
-          "per-agent samples are still too small — CIs straddle 0. More coverage, especially "
-          "for the thinly-sampled LiDAR agent(s), is needed before any per-model claim.")
+        P("\n> **No axis is significant for any agent.** Either none of them affects the failures, "
+          "or the runs are too few or too alike to show it. The wider the intervals below, the "
+          "less this sample can tell.")
 
     # per-agent CIs (detail)
     P("\n## λ with 95% CIs on identifiable axes\n")
+    P("The intervals allow for routes and weathers that fail more or less often than the axes explain. They are "
+      "infinite if there are too few of them to tell.\n")
     for ag in agents:
         r = results[ag]
         if r.get("skip"):
             P(f"- **{ag}**: skipped ({r['skip']})")
             continue
-        parts = []
+        lo, hi = r["base"]["ci"]
+        parts = [f"base={r['base']['lambda']:.2f} [{lo:.2f},{hi:.2f}]"]
         for a in FIT_AXES:
             e = r["axes"][a]
             if e.get("status") == "ok":
@@ -399,13 +442,13 @@ def render(results, out_path=None, sample_note=None):
                 parts.append(f"{a}={e['lambda']:.2f} [{lo:.2f},{hi:.2f}]")
             elif e.get("status") == "confounded":
                 parts.append(f"{a} confounded with {e['partner']} (r={e['max_r']:.2f})")
-        P(f"- **{ag}** (n={r['n']}, fail={r['fail_rate']*100:.0f}%): "
-          + ("; ".join(parts) if parts else "_no identifiable axis_"))
+        P(f"- **{ag}** (n={r['n']}, fail={r['fail_rate']*100:.0f}%): " + "; ".join(parts))
 
     if sample_note:
         P("\n" + sample_note)
     text = "\n".join(lines) + "\n"
     if out_path:
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
         with open(out_path, "w") as f:
             f.write(text)
     return text
@@ -415,20 +458,19 @@ def render(results, out_path=None, sample_note=None):
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    proj = os.environ.get("PROJECT_ROOT", os.getcwd())
-    ap.add_argument("--route-features", help="Per-episode route_map_density.csv (default: sibling of harvest)")
+    data = Path(os.environ.get("PROJECT_ROOT") or Path(__file__).resolve().parents[1]) / "leaderboard/data"
+    ap.add_argument("--route-features", type=file, help="Per-episode route_map_density.csv (default: sibling of harvest)")
     ap.add_argument("--csv", default="paper_artifacts/per_route_results.csv",
                     help="harvested per-route CSV (tools/harvest_results.py output)")
-    ap.add_argument("--routes-dir", default=os.path.join(proj, "leaderboard/data/training_routes"))
-    ap.add_argument("--scenarios-dir", default=os.path.join(proj, "leaderboard/data/scenarios"))
+    ap.add_argument("--routes-dir", type=directory, default=str(data / "training_routes"))
+    ap.add_argument("--scenarios-dir", type=directory, default=str(data / "scenarios"))
     ap.add_argument("--out", default="paper_artifacts/sensitivity_matrix.md",
                     help="markdown output (default: paper_artifacts/sensitivity_matrix.md)")
     ap.add_argument("--min-n", type=int, default=20,
                     help="skip agents with fewer than this many route-evals")
     ap.add_argument("--count-crashes-as-failures", action="store_true",
                     help="count every non-Completed record as a failure, including simulator "
-                         "crashes and agent errors (the behaviour before those were excluded; "
-                         "use it to reproduce earlier numbers)")
+                         "crashes and agent errors (as before 2026-11-22)")
     ap.add_argument("--no-write", action="store_true", help="print only; do not write")
     args = ap.parse_args(argv)
 
@@ -438,13 +480,21 @@ def main(argv):
 
     model = DifficultyModel(args.routes_dir, args.scenarios_dir)
     stats = {}
-    rows = load_rows(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats, features_path=args.route_features)
+    try:
+        rows = load_rows(args.csv, model, count_crashes=args.count_crashes_as_failures, stats=stats, features_path=args.route_features)
+    except OSError as error:
+        print(f"error: {error}. Name the campaign's directories with --routes-dir and --scenarios-dir.", file=sys.stderr)
+        return 1
     if stats.get("excluded_non_driving"):
         print(f"Excluded {stats['excluded_non_driving']} route-evals that are not driving outcomes "
               f"(simulator crash / agent error); --count-crashes-as-failures counts them as failures.",
               file=sys.stderr)
     if not rows:
         print("No usable rows in the CSV.", file=sys.stderr)
+        return 1
+    if stats["unknown_routes"]:     # the intervals allow for the same route driven several times
+        print(f"error: {args.routes_dir} does not have the routes of {stats['unknown_routes']} results. "
+              f"Name the campaign's directory with --routes-dir.", file=sys.stderr)
         return 1
     normalize_geom(rows)
 
